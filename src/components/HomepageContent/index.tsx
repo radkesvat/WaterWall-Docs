@@ -232,14 +232,6 @@ function Icon({ kind }: { kind: string }): ReactElement {
   );
 }
 
-function Arrow(): ReactElement {
-  return (
-    <span className={styles.linkArrow} aria-hidden="true">
-      ↗
-    </span>
-  );
-}
-
 function RouteExplorer(): ReactElement {
   const [selected, setSelected] = useState(0);
   const route = routes[selected];
@@ -355,7 +347,6 @@ function RouteExplorer(): ReactElement {
                 <Translate id="homepage.explorer.guide">
                   See the complete configuration
                 </Translate>
-                <Arrow />
               </Link>
             </div>
           </div>
@@ -382,7 +373,6 @@ function RouteExplorer(): ReactElement {
             <Translate id="homepage.platforms.guide">
               Build from source
             </Translate>
-            <Arrow />
           </Link>
         </div>
       </div>
@@ -420,7 +410,6 @@ function Toolbox(): ReactElement {
             <Translate id="homepage.toolbox.all">
               Browse all 80+ nodes
             </Translate>
-            <Arrow />
           </Link>
         </div>
         <div className={styles.toolboxGrid}>
@@ -454,13 +443,10 @@ function Toolbox(): ReactElement {
           className={styles.layerGuide}
           to="/docs/getting-started/tutorial-part4"
         >
-          <span>
-            <Translate id="homepage.toolbox.layerGuide">
-              Not sure which nodes fit together? Start with the node selection
-              guide.
-            </Translate>
-          </span>
-          <Arrow />
+          <Translate id="homepage.toolbox.layerGuide">
+            Not sure which nodes fit together? Start with the node selection
+            guide.
+          </Translate>
         </Link>
       </div>
     </section>
@@ -527,7 +513,6 @@ function ProjectShowcase(): ReactElement {
                 <Translate id="homepage.community.projectLink">
                   Explore the project
                 </Translate>
-                <Arrow />
               </Link>
               <Link
                 to="https://testflight.apple.com/join/A1tAaYW4"
@@ -536,7 +521,6 @@ function ProjectShowcase(): ReactElement {
                 <Translate id="homepage.community.testflight">
                   Try the iOS beta
                 </Translate>
-                <Arrow />
               </Link>
             </div>
           </div>
@@ -607,7 +591,6 @@ function GettingStarted(): ReactElement {
             className={styles.textLink}
           >
             <Translate id="homepage.start.source">Explore the source</Translate>
-            <Arrow />
           </Link>
         </div>
         <div className={styles.startGrid}>
@@ -616,7 +599,6 @@ function GettingStarted(): ReactElement {
               <span className={styles.startNumber}>{item.number}</span>
               <Heading as="h3">{translate(item.title)}</Heading>
               <p>{translate(item.description)}</p>
-              <Arrow />
             </Link>
           ))}
         </div>
