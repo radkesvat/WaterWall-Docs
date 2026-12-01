@@ -3,6 +3,7 @@ import clsx from "clsx";
 import Link from "@docusaurus/Link";
 import Translate, { translate } from "@docusaurus/Translate";
 import Heading from "@theme/Heading";
+import WaveShowcase from "./WaveShowcase";
 
 import styles from "./styles.module.css";
 
@@ -488,6 +489,7 @@ function ProjectShowcase(): ReactElement {
             </Translate>
           </p>
         </div>
+        <WaveShowcase />
         <article className={styles.projectCard}>
           <div className={styles.projectVisual} aria-hidden="true">
             <div className={styles.projectOrbit} />
