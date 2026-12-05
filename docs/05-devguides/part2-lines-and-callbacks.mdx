@@ -559,7 +559,19 @@ After any of these returns:
 - this tunnel's line state may already be destroyed and zeroed,
 - any code that touches `line` or `ls` is unsafe unless you protected the line.
 
-Never reason: *"the call returned, so my line state is still valid."*
+After checking `lineIsAlive()`, use local state only if its lifetime is still
+guaranteed. For a borrowed line, trace what the callback can close. If it can
+retire this tunnel's state while the line stays alive, check the tunnel's
+existing association or role before using its resources. `lineGetState()`
+returns the address of the same embedded slot even after teardown clears it.
+
+A check whose only purpose is to detect local teardown is redundant if every
+reachable teardown makes the exact line logically dead before the callback
+returns. Membership, protocol phase, or permission to send can change while a
+line is alive and may still need checking. An outer check can also be omitted
+if the helper safely handles a cleared slot and produces the same result as
+skipping the call. Recheck after a further callback inside the helper if that
+callback can invalidate the condition.
 
 ### Method A — `lineCallWithRef()` (preferred)
 
@@ -578,7 +590,7 @@ static inline bool lineCallWithRef(line_t *const line, LineTaskFnNoBuf task, tun
         return false;   // line died during the callback
     }
     lineUnref(line);
-    return true;        // line still alive; safe to continue
+    return true;        // the line is still logically alive
 }
 ```
 
@@ -590,7 +602,7 @@ if (! lineCallWithRef(line, tunnelNextUpStreamInit, t))
     return;   // line died; do not touch line or ls
 }
 
-// Still alive here. Re-read state if you need it.
+// This example assumes local state lasts for the logical life of this line.
 my_lstate_t *ls = lineGetState(line, t);
 ```
 
@@ -650,7 +662,7 @@ if (! lineIsAlive(line))
     return;
 }
 
-// still alive: safe to continue
+// Check the local association here if it can retire while the line is alive.
 lineUnref(line);
 ```
 
@@ -730,13 +742,14 @@ read any field of `ls` after `LinestateDestroy(ls)` — assume it is zeroed.
 
 When a middle tunnel itself decides to tear down an ordinary borrowed,
 left-owned connection (a protocol error, a limit hit), it is responsible for
-closing **both** sides. Under the ownership/topology contract above, the ordering is:
+closing **both** sides when both have been initialized and are still open.
+Under the ownership/topology contract above, the ordering is:
 
 1. Destroy this tunnel's own line state.
 2. Send the **upstream** `Finish` first. The right side borrows this line and
    must neither destroy it nor reflect callbacks toward the sender.
-3. Send the **downstream** `Finish` second. This reaches the left-side owner and
-   can destroy the line.
+3. Send the **downstream** `Finish` second, toward the left-side owner. The
+   owner may receive it and destroy the line during this call.
 4. Return immediately.
 
 ```c
@@ -842,12 +855,17 @@ step 4. An **endpoint** owner — a chain head such as `TcpListener` or
 `UdpStatelessSocket` — has no prev at all, so its `fnFinD` propagates nothing and
 step 4 disappears. The postcondition is unchanged either way.
 
-**Why it matters.** Without it, this sequence corrupts memory: a middle tunnel
-forwards a re-entrant callback; a nested `Finish` destroys that middle tunnel's
-per-line state; the line owner receives the propagated `Finish` but leaves the
-line alive; the outer callback then reads `lineIsAlive(line) == true` and resumes
-against state that no longer exists. The postcondition makes `lineIsAlive()` an
-honest post-callback signal.
+For a propagated close, the owner's obligation begins when it **receives**
+`Finish`. If its handler returns with that normal line alive, the defect is in
+the owner's close path. A caller's extra state check cannot satisfy the
+owner's obligation.
+
+An intermediate tunnel may still be draining when its handler returns. On
+`TcpListener → TlsServer → MuxClient`, a peer Close can make MuxClient detach
+the child, clear its slot, and send downstream `Finish` to TlsServer. With
+delayed ciphertext queued, TlsServer returns and forwards `Finish` to TcpListener
+after the drain. In that interval the child is alive and its MuxClient state
+has already been retired. See [TlsServer finish behavior](../02-noderefs/TlsServer.mdx#finish-behavior).
 
 **Borrowed lines are the mirror image.** Destroy only your own per-line state,
 propagate the same directional `Finish` away from the sender when the topology
@@ -855,9 +873,10 @@ requires it, and **never** call `lineDestroy()` — the real owner's destroy mus
 stay valid. Never reflect `Finish`, payload, `Est`, `Pause`, or `Resume` back
 toward the side that finished you.
 
-**A middle tunnel that also owns the line** still follows the both-directions
-ordering above for its *local* close, and then the owner postcondition applies on
-top: the line must be dead before that close frame returns.
+An owner that **initiates** a local close must also destroy its exact normal
+line before returning. It sends `Finish` to each initialized, still-open side
+of that line. A middle owner with two such sides uses the upstream-then-downstream
+order above.
 
 **`requestProgramShutdown()` does not satisfy the postcondition.** It schedules
 global teardown on worker 0; the current worker callback returns and unwinds
