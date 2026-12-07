@@ -642,6 +642,11 @@ persistent worker packet line. Worker stop releases the quiesced channel allocat
 main-thread destruction requires every worker slot empty before releasing private
 children, endpoint configuration and the resolver itself.
 
+A downstream Finish on a DNS transport line schedules c-ares processing on its
+owner loop. It can consume already-buffered DNS input and complete live application
+waiters after the transport Finish returns. The line-bound completion guard still
+settles requests whose application line has died.
+
 The same ownership applies to embedded providers and non-Init submissions. Native
 policies keep the worker's shared DNS channel; private direct/chain channels and
 caches belong to one policy provider and worker. TcpUdpConnector's preparation
@@ -659,22 +664,17 @@ Incomplete pipe-backed datagram assembly retires only the affected socket. The
 socket owner runs the complete `udpSendBuffer()` assembly and retirement; the
 helper does not transfer ownership. WIO settles the input buffer before closing
 and marks the socket closed before the synchronous close callback, which may
-destroy associated lines or the WIO. Continuations must retain and recheck their
-line, and must not access a reclaimed WIO. Close callbacks detach every cached
-socket pointer before peer cleanup. UdpConnector removes its shared socket and
-peer bindings, finishes affected borrowed lines through their owners, and guards queue/DNS
-continuations against reentrant line death. During a source-initiated Finish,
-the close-time flush retains local cleanup authority and never reflects Finish.
-
-Before the first peer Finish notification, retirement must reject sends through
-every affected binding, including still-live siblings. Binding selection and each
-actual write through a cached binding must honor the socket's Closing state before
-using its WIO or refreshing idle activity. Settle rejected buffers exactly once
-through the existing buffer APIs; leave binding removal and owner notification to
-the close handler. Draining is separate: existing bindings on a healthy Draining
-socket remain usable, while new bindings are refused. A regression test should send
-on a still-live sibling during the first Finish notification, not only verify that
-all lines are dead after close returns.
+destroy associated lines or the WIO. Continuations retain their line and check
+its logical life and local association before using local state. They must not
+access a reclaimed WIO. Before notifying the first owner of a failed socket,
+UdpConnector removes the socket from selection, detaches every affected line's
+bindings, invalidates its DNS requests and releases its queued datagrams. This
+also closes send admission for still-live siblings. The worker notifies the
+remaining owners synchronously. A sibling that independently sends Finish during
+an earlier notification clears its pending notification. Source-initiated Finish
+releases that line's bindings and pending datagrams without reflecting Finish.
+Existing bindings on a healthy Draining socket remain usable, while new bindings
+are refused.
 
 The persistent SocketManager endpoint collection owns every static listening
 WIO and UDP side-data allocation exactly once, including shared sockets, listed
@@ -694,7 +694,9 @@ If a notification is refused/canceled, the existing finite idle deadlines (at
 most the current five-minute peer timeout) or normal worker shutdown drain settle
 the lines; no new retry queue, peer, replacement socket or foreign-pool access is
 introduced. UdpStatelessSocket uses the same inventory settlement and retains its
-local-recycle versus detached-buffer-destruction distinction. Endpoint metadata,
+local-recycle versus detached-buffer-destruction distinction. Natural expiry in
+UdpListener and UdpStatelessSocket removes the peer key before upstream Finish.
+Worker drain removes the key before invoking the same cleanup. Endpoint metadata,
 scope strings and UDP side-data must outlive queued ingress, writes, cancellation,
 worker-local idle drains and the owned peer lines. Final manager destruction
 releases them only after worker settlement; the existing shutdown ordering is
@@ -719,11 +721,21 @@ duplicate value handle is a no-op. The provider must not depend on a wrapper or
 neighbour visiting first, and its final destroy assertion verifies that every
 worker registry is empty.
 
-Endpoint close may synchronously finish adjacent SOCKS UDP remote lines. Those
-remote drains retain their separate provider-client line across each callback,
-detach a remote from its registry before finishing it, and stop immediately if a
-nested endpoint close already made the client line logically dead. No shutdown
-path reconstructs or reuses line state after that observation.
+A dynamic endpoint has at most one live provider-owned line, so its socket close
+can notify that line synchronously after detaching the endpoint. If the neighbor
+sends Finish first, the provider clears the endpoint's line slot and destroys
+that exact line inline. An active endpoint can then accept a later line from the
+same pinned peer.
+
+Endpoint close may synchronously finish adjacent SOCKS UDP remote lines. The
+provider has already removed the endpoint and closed the only initialized
+direction on its client line. Socks5Server detaches all remotes and retains each
+line allocation before the first outward callback. A remote that independently
+receives Finish is destroyed immediately by Socks5Server and skipped by the
+remaining drain. If Socks5Server initiates the client close, it finishes the
+provider direction before notifying the detached remotes. TCP control close
+removes the UDP association before callbacks and closes the provider endpoint
+after settling the control line's outstanding notifications.
 
 Socks5Server remote registries compare the complete original SOCKS address kind,
 bytes and port. Each owned UDP remote holds an immutable key separately from its
@@ -765,13 +777,19 @@ cached bytes and incoming queue charges while the owner pool is alive. Staging
 batches settle locally on refusal; committed batches belong to parent output and
 are discarded by the existing terminal path. No callback occurs during staging.
 
-Mux detachment rebinds every child queue, including empty queues, from the
-parent-only budget to the worker's detached budget before unlinking and publishing
-detached child membership, all before outward callbacks. Each pop/discard settles
-its bound budget; delivery observes the released usage. Output remains parent-owned
-after its producer child dies. Borrowed queues may outlive an individual worker-stop
-hook, so their worker budgets remain alive until final borrowed-child cleanup.
-Destroy or rebind every child queue before freeing its parent state. Local
+On Mux parent loss, release or transfer each child queue's charge and detach
+even empty queues from the parent budget before freeing it or invoking neighbours. Account for
+already-paused children under the worker's detached count and charge limits at
+detachment. Discard a rejected backlog immediately, even when its Finish must
+wait. Writable queues awaiting delivery stay charged to the worker. Publish
+detached ownership before the first Payload callback and release each popped
+buffer's charge before handing it off. If the destination pauses during
+delivery, apply the detached limits to the remainder. The worker's pending
+inventory owns delivery independently of its timer, so closed timer admission
+or timer cancellation leaves settlement
+to the child's own Finish or worker Stop. Output remains parent-owned after its
+producer child dies. Already-detached borrowed queues may outlive a worker-stop
+hook, so their worker budgets stay alive until their source owners finish them. Local
 stream/output destruction checks settlement, and final instance destruction preserves its owned-parent,
 child-admission and detached-inventory checks after owner cleanup. Queue charge
 does not imply that recycled private pipes were physically closed.
@@ -825,6 +843,13 @@ worker quiescence and settles the surviving association during worker stop.
 The resource inventory contains the live destination and its retained buffers,
 without borrowing the finished sender's line state. A detached unmatched
 HalfDuplex upload holds only its validated rendezvous ID and retained bytes.
+
+HalfDuplexServer also inventories pending transport Finish notifications. A
+transport-origin close can reach its own ingress through the HalfDuplexClient's
+other transport, so the server queues that sibling notification on the pairing
+worker. If queuing fails during normal dispatch, an owner-loop timer provides a
+later turn. An independent peer Finish clears the pending association. Worker
+Stop settles any notification still owed after cancellation or admission closes.
 
 ### UserController shaping settlement
 
@@ -1051,10 +1076,14 @@ FIFO and obeys Pause, creating no health timer or child for a Ping.
 Each KeepAliveClient instance embeds a trailing worker-state array in its tunnel
 allocation, sized once at construction for the fixed event-worker count. Each
 slot contains a local idle table, a borrowed-line count, and its quiescence gate.
-The first transport Est on that worker creates the table through its existing
-fail-fast constructor. The table holds one recurring ping item per established
-line and a separate deadline item only while sensitive mode awaits a pong. Item
-keys use the addresses of their distinct owner handle slots. No deadline-shortening
+The first transport Est on that worker creates the table while timer admission
+is open. An already-admitted callback can reach Est after timer admission closes.
+Record establishment and forward Est in that case, leaving timer cleanup to
+quiescence and line cleanup to the owner drain. Table installation refusal with
+normal admission still open is fatal. The table holds one recurring ping item
+for each line with admitted ping work and a separate deadline item only while
+sensitive mode awaits a pong. Item keys use the addresses of their distinct
+owner handle slots. No deadline-shortening
 API, shared registry mutex, line-list scan, or snapshot allocation is needed.
 Ping callbacks retain their exact line across payload delivery; reentrant Finish
 removes either the current item or a sibling item before the heap visits it.

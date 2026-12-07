@@ -195,6 +195,8 @@ all siblings, and successful Authenticate does not authorize adjacent requests. 
 is at most 16 KiB. Authenticate data is at most 16,375 bytes and uses strict quiet JSON parsing with depth two and eight
 lexical values; configured credentials must fit the exact escaped handshake including a resume epoch. Failed
 Authenticate closes further input admission before response handoff while preserving bounded paused response delivery.
+If the response handoff returns after a source Finish retired the server's state, stop the drain
+even when the borrowed line remains alive while the transport drains.
 Only authenticated administrative refusals and commits enter the audit queue; anonymous refusals consume no slots.
 
 Producer module descriptors are the single source for operation names, permissions, store mutation, state-lock class
@@ -557,6 +559,35 @@ There is also a debug invariant to respect: when a line is finally freed,
 before the real line-closing `Finish` propagates — unless it is intentionally
 holding a positive reference across the close.
 
+### HTTP/1.1 split Finish {#http1-split-finish}
+
+HttpClient borrows the application line and owns the upload and download lines.
+Only the application uses the previous direction. The upload and download each
+use the next direction. A Finish from the upload's next side retires that upload
+immediately while a live download continues carrying the response. A download
+Finish also destroys the exact owned download before returning. It detaches the
+application and schedules any remaining upload close on the owner worker. An
+application Finish detaches both transports. If upload startup has completed,
+the upload's deferred close emits its terminal chunk before its Finish.
+
+HttpServer borrows the upload and download from their source owners. It owns
+the service line created when the pair joins on a single worker. A PipeTunnel
+may supply one of the borrowed lines after moving the pairing input between
+workers. Service Finish destroys the exact owned line before returning. The
+download then sends any required response headers, its final chunk and Finish
+before the upload's pending Finish. In-band upload completion sends one Finish
+toward the service and destroys the owned service line before returning. An
+independent physical Finish of the completed upload settles that transport
+without canceling the remaining download output.
+
+On a direct split HttpClient to HttpServer chain, an upload close can lead to
+final response output or Finish on the download while the upload close is still
+active. Each node therefore detaches retiring split associations before calling
+out and defers the remaining close notifications to its owner loop. An
+independent Finish removes the corresponding pending entry. Owner-worker Stop
+settles entries whose timer was refused or quiesced, and drains the remaining
+owned normal lines.
+
 ### HttpClient HTTP/2 upload completion {#httpclient-http2-upload-completion}
 
 An HTTP/2-capable `HttpClient` creates a distinct owned normal carrier during
@@ -571,7 +602,10 @@ before final output. The application owner may destroy its exact line immediatel
 On the independent carrier, finish accepted input in FIFO order, including input
 awaiting h2c/WebSocket readiness, then emit WebSocket Close where applicable and
 HTTP/2 END_STREAM. Release any application-held carrier read Pause so control
-frames can arrive. Keep reading flow-control/control frames and discard response
+frames can arrive. This Resume can synchronously close the owned carrier. Both
+line links are already detached, and the application's only initialized direction
+has finished, so that callback has no route into the application close. Keep
+reading flow-control/control frames and discard response
 body events after detachment. A normal response END_STREAM does not cancel an
 unfinished upload; reset of the tunnel stream does.
 
@@ -588,8 +622,11 @@ session or transport failure, and worker shutdown settle the carrier. On
 teardown, unlink it and destroy its state before finishing the live next side
 and destroying the owned line. Real carrier Finish must return with that exact
 line logically dead, even when it reenters an active output callback. A temporary
-line reference preserves allocation memory only. Never notify a detached or
-already-finished application. When Finish reaches a TCP adapter, apply the
+line reference preserves allocation memory only. When closing an attached
+carrier locally, detach both links before notifying the next side. The
+application keeps its role long enough to handle an independent Finish from its
+source. Notify that source only if its direction still owes Finish after the
+carrier is dead. When Finish reaches a TCP adapter, apply the
 [TCP close policy](#tcp-socket-close-lingering).
 
 ### HttpServer HTTP/2 response completion {#httpserver-http2-response-completion}
@@ -933,6 +970,11 @@ reference, retires losing candidates, and continues accepting the winner's
 Resume and Finish callbacks. After delivery finishes, the client finishes and
 destroys the winner. Loss of that child or expiry of the 30-second drain
 settles any retained output. A main that closes before selection aborts setup.
+Selection detaches losing candidates before notifying neighbors. When a local
+child failure closes the group, the client detaches the main mapping and all
+sibling backlinks before notifying the failed child's next neighbor. Input on
+a retiring candidate is discarded. An independently arriving Finish still
+destroys that exact owned candidate before returning.
 
 ConnectionFisherServer borrows one normal line along its actual next/prev path.
 It validates FISH?, sends FISH!, and delays next Init until the first application
@@ -1021,6 +1063,16 @@ An unexpected transport Finish,
 protocol violation or refused hard storage bound aborts the group; there is no
 cross-member retransmission or replacement connection.
 
+Group abort detaches all retiring members before calling out. On client transport
+Finish, Stripe destroys the exact owned lane before notifying siblings. On server
+transport Finish, the borrowed lane's owner can still be open. A middle tunnel
+may have sent upstream Finish first, and a downstream Finish on another lane can
+make their shared owner call back into that middle tunnel on the first lane.
+The server defers those group notifications to its owner loop. A sibling that
+finishes in the meantime clears its pending notification and settles its own
+Finish immediately. If quiescence prevents the deferred turn, worker Stop drains
+the retained group after the active callback returns.
+
 Keep active groups registered until their terminal cleanup so a late JOIN cannot
 create a second application line. Per-worker `max-sessions` bounds retained
 sessions, and the server's `max-pending-connections` separately bounds lines
@@ -1058,8 +1110,11 @@ A full application Finish removes its association link immediately. The server
 destroys its service line before returning. If the carrier survives with normal
 admission open, release the detached application's carrier read hold so ACKs
 for already accepted bytes can arrive. Preserve any independent holds. Carrier
-Finish aborts the session and ends that drain. A TCP carrier adapter handles its
-accepted writes under the [TCP close policy](#tcp-socket-close-lingering).
+Finish ends that outgoing drain and retires the exact carrier. Before notifying
+the still-attached application of Finish, hand off the staged receive batch
+followed by complete messages already queued by the native engine. Stop the
+handoff if the application finishes during delivery. A TCP carrier adapter
+handles its accepted writes under the [TCP close policy](#tcp-socket-close-lingering).
 See [GNS port admission and shutdown](../part7-shutdown-and-signals.mdx#gns-port-admission-and-shutdown).
 
 ### KCP node ownership, sessions and pressure {#kcp-node-ownership-sessions-and-pressure}
@@ -1073,9 +1128,13 @@ distinct owned service line for each confirmed session. Their KCP/FEC and timer
 state lives outside either application line. Application Finish detaches both
 association links and zeros that line's node state before returning; the server
 also destroys its exact owned service line. No later callback targets that
-retired application. Transport Finish aborts its sessions immediately. Only the
-client destroys its owned transport; the server finishes toward the owner of
-its borrowed carrier after its last session and pending challenge are gone.
+retired application. On received transport Finish, the client destroys its
+owned transport before notifying the borrowed application's owner. On server
+carrier retirement, abort every session and detach its service association
+before notifying either neighbor. If a service peer sends Finish during an
+earlier sibling notification, destroy that exact service in its Finish handler
+and skip its pending outward notification. When the server initiates carrier
+retirement, it sends Finish toward the borrowed carrier's owner.
 
 HELLO/CHALLENGE/CONFIRM/READY negotiates fresh independent 128-bit nonces and
 matching FEC settings before server service Init. A 40-byte outer envelope checks
@@ -1270,10 +1329,14 @@ Resume releases retained application data in order.
 
 While normal dispatch is open, an orderly RTMP close or a carrier `Finish`
 hands already decoded bytes to the surviving application before its `Finish`,
-including during a consumer Pause. Stop the handoff if that application closes
-reentrantly. An application-side `Finish` cancels any uncommitted transmit
-tail and closes the admitted carrier. Follow the ordinary Finish direction
-rules and settle the borrowed session before returning.
+including during a consumer Pause. The codec stages output locally on the
+borrowed line. The client hands it off downstream and the server hands it off
+upstream. If the application sends `Finish` from a final `Payload` callback,
+stop the handoff and retire the session. A received carrier `Finish` also
+suppresses callbacks toward the carrier during that nested application close.
+An application-side `Finish` cancels any uncommitted transmit tail and closes
+the admitted carrier if it is still open. Settle the borrowed session before
+returning.
 
 ### SpeedLimit independent drains {#speedlimit-independent-drains}
 
@@ -1293,10 +1356,15 @@ mode selects TCP from the destination offer at Init. Drop mode keeps the offer
 and preserves individual deliveries. UdpOverTcpClient publishes TCP and
 UdpOverTcpServer publishes UDP before forwarding Init.
 
+Per-worker and instance-wide credit only share rate accounting. Each line's
+queue, timer and Finish notifications belong to that line. On a normal line,
+a drain refusal releases both queues, finishes the borrower, then finishes the creator.
+
 In stream pause mode, an orderly Finish cancels the timers and discards output addressed to the
-sender. The node hands the surviving neighbor its accepted buffers in FIFO order during the same
-callback, even if its token bucket is empty or the receiver requested Pause. If that neighbor
-closes during a handoff, release the remaining buffers and stop there. Otherwise send Finish once.
+sender before the first final Payload callback. The node hands the surviving neighbor its accepted
+buffers in FIFO order during the same callback, even if its token bucket is empty or the receiver
+requested Pause. If that neighbor closes during a handoff, release the remaining buffers and stop
+there. Otherwise send Finish once.
 A source can close inside an earlier Payload callback, so the receiver can observe Finish before
 that callback returns. A short-lived line reference and the local closing phase protect this path.
 No timer or companion line outlives Finish.
@@ -1322,8 +1390,8 @@ original user's quota using the saved direction and multiplier immediately befor
 slice that reaches or crosses the quota once, then discard the remainder. If the receiver closes during
 Payload, stop there. Otherwise finish the receiver once. If the source closes within an earlier Payload
 callback, the receiver can see Finish before that callback returns. Release the connection and IP
-reservations during close. Datagram Finish discards the queued datagrams. For an internally initiated close, finish
-the noncreator side first and check whether the creator still needs notification after that callback.
+reservations during close. Datagram Finish discards the queued datagrams. For an internally initiated close,
+use the saved Init direction to finish the borrower first and the creator second.
 
 A user's independent directional bucket and fair-turn queue belong to one AuthenticationClient runtime and are shared
 across controllers and workers. Waiter identity is a non-reused runtime ticket, not a raw user pointer or numeric ID alone.
@@ -1553,10 +1621,10 @@ DNS; its retained socket options and effective strategy belong to that selection
 
 ### UDP line role names {#udp-line-role-names}
 
-TrojanClient, VlessClient and Socks5Client name the borrowed UDP-facing line
+TrojanClient, VlessClient, VmessClient and Socks5Client name the borrowed UDP-facing line
 `UdpApplication` and refer to it through `application_line`. Application is relative
 to this protocol layer: the preceding chain may contain another protocol node.
-TrojanClient and VlessClient name their internally owned TCP line `UdpCarrier`
+TrojanClient, VlessClient and VmessClient name their internally owned TCP line `UdpCarrier`
 and link to it through `carrier_line`; UDP describes the traffic carried, not the
 carrier's transport protocol. Socks5Client instead distinguishes its internally
 owned `UdpControl` TCP line and `UdpRelay` UDP line.
@@ -1564,6 +1632,11 @@ owned `UdpControl` TCP line and `UdpRelay` UDP line.
 These names describe protocol roles. Server-side client, control and UDP remote
 roles retain their own names; `prev` and `next` describe callback direction and
 neighboring tunnels. Determine ownership from the exact line's creation site.
+
+A UDP application line can receive Finish only from `prev`. Its owned carrier,
+control or relay can receive Finish only from `next`. On the server, each owned
+UDP backend also receives Finish only from `next`. An internal close is a
+separate origin and sends Finish to the sides still open on each affected line.
 
 ### SOCKS transport readiness and protocol ordering {#socks-transport-readiness-and-protocol-ordering}
 
@@ -1597,7 +1670,13 @@ state before clearing the active bit. A source-pressure or `Est` callback can
 complete setup and bypass Socks5Client before returning. Before using the
 per-line state again, verify that the line is alive and still has its
 Socks5Client state. UDP application, control and relay lines remain active for
-protocol framing, signal mapping and owned-line cleanup.
+protocol framing, signal mapping and owned-line cleanup. The borrowed UDP
+application uses the previous direction only. The owned control and relay lines
+each use the next direction only. Closing the association detaches all three
+roles before notification. A Finish received on the control or relay destroys
+that exact line before notifying the other members. If a sibling independently
+receives Finish during this teardown, its owner settles it immediately and the
+outer close skips that sibling.
 
 With UDP enabled, Socks5Server requires a dynamic UDP provider on its preceding
 path. The configuration must route both the TCP control stream and the UDP
@@ -1690,6 +1769,14 @@ or Finish. The application line remains borrowed; owning a DNS socket does not
 grant ownership of its caller's line or any packet line.
 
 Init and subsequent per-datagram consumers submit to the same selected provider.
+When an unpinned, packet-balanced UdpConnector inherits an address or port from
+the line, the resolver retains each queued datagram's source and destination
+routing context.
+Charge the snapshot and any copied domain strings to the application's pending
+budget. The producer may change either address after handoff and before FIFO
+replay. An initial DNS answer establishes the connector's original peer. Apply
+that answer to the live routing context only while it still identifies the same
+unresolved destination.
 UdpConnector packet-balanced lookups and UdpStatelessSocket outbound lookups
 snapshot domain, port and effective strategy before mutable routing contexts can
 change. Disabled unresolved datagrams fail without DNS or borrowed/packet-line
@@ -1998,8 +2085,12 @@ carry that backend's immutable target and queued reply bytes remain independentl
 
 Publish table removal, inventory removal and association detachment before callbacks.
 Recheck logical life and exact membership after reentry; references preserve allocation
-only. Carrier closure closes backend admission and drains every owned entry; worker
-stop also drains the separate owner inventory before pools and chains are reclaimed.
+only. Before the first backend Finish, carrier closure stops admitting new backends
+and backend replies. A still-live backend may report Est and deliver bytes while
+its peer drains. Keep the carrier in Closing, discard the reply and settle each
+backend's own Finish synchronously. Carrier closure
+drains every owned entry, and worker stop drains the separate owner inventory before
+pools and chains are reclaimed.
 Pressure relays retain the existing exact-line head/tail roles and finite response
 FIFO; packetaddr does not grant ordinary transforms a new producer gate. All these
 lines are normal lines, and only their creators destroy them.
@@ -2042,6 +2133,20 @@ Finish; helper insertion must not be bypassed. Detach the child, branch entry an
 worker inventory before closing it, and destroy that exact owned line before
 returning from its Finish handler. Retain the session and exact lines across
 reentrant calls; physical references do not keep associations logically alive.
+
+The client uses only its previous direction at the proxy, and the child uses
+only its selected branch. Client Finish clears its session slot before notifying
+the detached child's branch. Child Finish destroys the exact owned line before
+pumping the client's response. If the client closes while receiving that response,
+the retired child is already absent from the session.
+
+When the proxy closes both lines, it detaches the child and finishes the client
+direction before notifying the child's branch. A shared outbound transport can
+finish another proxy session, whose client close can reach the original client
+through a shared incoming transport. Closing the client direction first removes
+that return path. The detached child's branch can still send final bytes during
+client notification. Recycle those bytes on the child line. If the branch sends
+Finish, destroy the child immediately and consume the pending branch notification.
 
 When first-request authentication selects fallback, mark the borrowed client line
 as fallback immediately. Mark the owned fallback child before calling branch
