@@ -97,8 +97,11 @@ controller mutex, it selects the scope and installs worker 0's level-triggered
 quiesce request, including normal/message admission closure. Only then does it
 publish `Requested`. If worker 0 cannot accept the local request, the controller
 remains `Running`. Once accepted, a degraded wake does not roll the request back.
-The lock order is controller mutex followed by worker control mutex; worker
-failure paths release their worker lock before reporting globally.
+The lock order is controller mutex, worker control mutex, then the loop's
+custom-event mutex. Worker failure paths release their worker lock before
+reporting globally. The controller may wait for a queue and wake critical
+section. An admitted owner-local timer or native I/O operation can still be
+publishing when the request returns.
 
 After all startup stages and required task admissions succeed, but before
 `workers_run_flag` is published, the main startup owner calls the runtime-commit
@@ -107,9 +110,9 @@ request either wins and causes rollback or loses to a committed runtime. Repeate
 requests coalesce. A later first non-zero status may raise a successful status
 until origin, scope, and status are frozen together on entry to `Finalizing`.
 
-`Requested` promises only that the request record exists and the main execution
-controller must enter shutdown. It does not mean that admission has closed, a
-callback has returned, a line is dead, or an object is safe to reclaim.
+`Requested` means the request record exists, worker 0 has accepted its local
+request, and the main execution controller must enter shutdown. Wait for worker
+acknowledgements before advancing to drain or reclaiming resources.
 
 Only SignalManager's OS handoff and the main coordinator inspect the
 process-wide phase. There is no `application_stopping_flag`, leaf
@@ -177,6 +180,22 @@ condition variable carry drain and teardown releases after normal event-loop
 dispatch has ended; lifecycle commands are not smuggled through a normal event
 queue.
 
+Startup prepares each worker's control wake descriptor and watcher after
+publishing the pool shortcuts and before creating managers or spawning workers.
+Construction failure rolls back the prepared loops while their pool shortcuts
+remain valid. A standalone loop can prepare under exclusive startup ownership
+or let its first wake producer or dispatcher prepare under the custom-event
+mutex. On IOCP, a pre-run producer only prepares the socket pair and writes
+the wake byte. The exclusive startup owner or dispatcher registers the wake
+reader and submits the native receive, since producer thread exit can cancel
+its native I/O. If the owner also configures a standalone loop before dispatch,
+it must serialize that configuration with initial wake setup. Once dispatch starts,
+foreign producers can only use the published wake channel. Closing the wake
+reader invalidates its writer under the queue lock. If dispatch loses the
+reader, the owner exits through the normal backend-failure path so worker
+cleanup can settle accepted messages. A failed wake write reports refusal or
+degraded progress, with the stop bit still observable through bounded polling.
+
 Worker 0 uses the same semantics but executes its quiesce, drain, and teardown
 stages directly on the main thread. lwIP engines belong to ordinary workers;
 there is no extra stack worker or thread. Unused workers need no engine.
@@ -204,6 +223,9 @@ A quiesced worker:
 
 - admits no new normal asynchronous work;
 - is running no normal callback root and will begin no later one;
+- has finished publication and ownership settlement for any admitted synchronous
+  operation, including transfer of outstanding native records to the inventories
+  used for cancellation and retirement;
 - has settled accepted queued and timed worker messages;
 - has detached component timers and watchers for its WID;
 - has returned from normal loop dispatch;
@@ -216,18 +238,19 @@ A normal callback root is one scheduler or external-producer entry into ordinary
 application behavior: an I/O callback, timer, idle, custom event, queued worker
 message, device delivery, or lwIP delivery. Synchronous nested tunnel callbacks
 belong to the admitted root for that exact `wloop_t`; a callback on loop A has no
-inherited authority on loop B. Direct writes follow the same rule on NIO and
-IOCP: an independent owner-thread caller acquires target-loop admission across
-the system send, interest registration, queue insertion, and asynchronous-operation
-publication. A synchronous write callback is a target-loop callback root: it
-runs with the target loop as its only normal authority and restores any outer
-source-loop authority on return. Admission is released before invoking user
-code, so closed admission suppresses any later root and the backend settles the
-transferred buffer or queued operation exactly once.
+inherited authority on loop B. The owner samples the loop's monotonic atomic
+stop bit at each independent operation boundary. A positive observation admits
+the bounded synchronous operation. A racing stop may return before timer
+insertion, watcher registration, native connect, or write publication finishes.
+An admitted write completes the system send and any required interest, remainder
+queueing, native-record publication or error settlement. Its optional independent
+write callback makes a separate admission decision. An invoked callback uses
+the target loop as its normal authority and restores the previous authority when
+it returns.
 
 NIO direct writes delegate callback admission to `wloopInvokeWriteCallback()`;
 the caller needs no separate dispatch precheck before that helper. The guard
-suppresses an independent callback if admission closes after its send completes,
+suppresses an independent callback if it observes closure after the send completes,
 while preserving synchronous nested callbacks within an admitted root. Post-I/O
 delivery checks and checks between callbacks remain necessary: an active event
 handler can contain more than one callback or queue entry.
@@ -235,8 +258,9 @@ handler can contain more than one callback or queue entry.
 WIO access, writes, close and associated callbacks belong to the owning event
 worker during normal operation. An independent write is a call on that worker
 outside an already-admitted normal callback; it is not a foreign-thread call.
-Serialization and target-loop admission do not grant access to another worker's
-WIO. Foreign producers submit through the adapter's worker-message interface;
+Target-loop callback authority and the stop bit govern admission. WIO access
+still requires the exact owner or an exclusive handoff. Foreign producers
+submit through the adapter's worker-message interface;
 the owner resolves and uses its WIO. Canceled messages settle detached buffers
 without accessing a foreign WIO or pool. `wioClose()` does not dispatch foreign
 callers. `wioCloseAsync()` defers close through the owner loop's cleanup-control
@@ -249,12 +273,10 @@ datagrams.
 
 `wloopNormalDispatchAllowed(loop)` requires a non-null loop whose lifetime
 the caller guarantees. Callers with an optionally absent loop check for null
-before calling it. Its result is a snapshot, not an admission lease.
-The internal `wloopNormalAdmissionBegin()` and `wloopNormalAdmissionEnd()`
-helpers also require a live, non-null loop. Only a successful Begin holds
-the admission mutex and may be paired with End. Normal and control callback
-invocation helpers require a valid loop and callback; a write callback may
-be absent, but its WIO must be valid.
+before calling it. A positive snapshot covers only the operation whose
+boundary checks it. Normal and control callback invocation helpers require
+a valid loop and callback. A write callback may be absent, and its WIO must
+be valid.
 
 The event loop checks its local quiescence request:
 
@@ -264,16 +286,18 @@ The event loop checks its local quiescence request:
    message callback root;
 4. between entries in captured batches and queue drains.
 
-If a request arrives during a callback, that callback returns normally. The loop
-does not begin another normal root. A level-triggered request plus a poller wake
+If a request arrives during a callback, that callback returns normally. After
+the loop observes closure, it suppresses later independent normal roots. A
+level-triggered request plus a poller wake
 provides progress even when no ordinary event can be admitted.
 
 Raw `wevent_t` custom posting is private to event-loop and worker plumbing and
-may carry no application-owned payload. Normal posts are rejected once admission
-closes. Posting stores a local copy whose loop metadata is always normalized to
-the destination; caller storage cannot spoof callback authority. A narrower
-control queue admits required WIO cleanup until worker quiescence drains it,
-then closes its own admission before `Quiesced` is published. Control callbacks
+may carry no application-owned payload. The custom-event mutex orders the
+normal post acceptance check, wake and queue insertion with admission closure.
+Posting stores a local copy whose loop metadata is normalized to the
+destination. A narrower control queue accepts required WIO cleanup until
+worker quiescence closes its admission and drains every accepted control event
+before publishing `Quiesced`. Control callbacks
 run with no inherited normal authority, so normal work they intentionally start
 must acquire fresh admission. Arbitrary ownership-bearing application tasks
 must use an API with an explicit run-or-cancel contract.
@@ -297,6 +321,8 @@ Delayed submission makes the same distinction during timer setup. A
 retain-on-refusal call rejected by closed timer admission returns its payload
 to the caller without invoking cleanup. An already accepted setup wrapper
 instead settles through cleanup if admission closes before it can arm.
+The worker control mutex still covers checked inline timed-message admission
+through timer installation and inventory publication.
 
 Timed-message and line-task records share one fixed allocation geometry and
 `GSTATE.masterpool_messages`. Checkout and return use the current event worker's
@@ -424,7 +450,8 @@ uint32_t waterwallNodeLifecycleAbiVersion(void)
 ```
 
 The loader validates this symbol before resolving or invoking a node getter.
-On Windows the library's C11 or Interlocked atomic layout must match the host's.
+The descriptor covers the `wloop_t` layout exposed by `wevent.h`. On Windows
+the library's C11 or Interlocked atomic layout must match the host's.
 Libraries with a missing or otherwise mismatched descriptor are rejected.
 `WW_EXTERNAL_NODE_LIFECYCLE_ABI_VERSION` remains an alias for source
 compatibility, while lifecycle callbacks retain their v2 semantics. WaterWall
@@ -976,6 +1003,13 @@ library before reclaiming its callback registry.
 
 ## 9. Timers, watchers, and deferred timer reclamation
 
+Timer and idle add, timer reset and normal watcher registration check admission
+before changing owner state. A successful check permits insertion and handle
+publication to finish during a racing stop. A refusal leaves the timer or
+watcher state unchanged. High-level I/O callers still settle their owned
+descriptor or buffer on refusal. Owner quiescence suppresses unstarted callbacks
+and retains the handles its cleanup paths still need.
+
 Use `wtimerAddDeadline(loop, cb, delay_ms)` for a one-shot that must give its
 caller the full positive delay. It measures from a fresh monotonic clock reading
 when armed. A successful `wtimerReset()` on that timer measures from the reset
@@ -1314,9 +1348,10 @@ reference. If the timer is kept, its replacement schedule remains active and its
 callback can run at the new deadline. Quiescence and raw loop cleanup settle the
 same reference before reclaiming or retaining the timer for owner cleanup.
 
-On IOCP, cancellation is not completion. Quiescence suppresses user callbacks,
-but kernel operation records remain alive until canceled completions retire.
-WIO memory is reclaimed only after those references have drained.
+IOCP quiescence suppresses user callbacks. Kernel operation records remain alive
+until canceled completions retire, and WIO memory is reclaimed after those
+references have drained. A wake receive keeps its byte in the native record so
+startup can prepare the control watcher without borrowing a worker-local buffer.
 
 For TCP producer backpressure, use `wioPauseTcpRead()` and resume with
 `wioRead()`. On IOCP the one outstanding receive can finish while paused.
@@ -1747,6 +1782,11 @@ Important fixtures prove:
 - durable degraded-wake acceptance, saturated POSIX wake handling, request
   coalescing, first-reason selection, and final status arbitration;
 - the worker-0 callback returns before coordination;
+- shutdown can publish while an admitted timer, watcher or write is paused
+  before publication, and actual workers acknowledge quiescence only after
+  admitted operations return and owner cleanup runs;
+- a short-lived IOCP producer can publish a pre-run wake without creating a
+  WIO or owning a native receive;
 - two-worker quiesce, drain, teardown, and join ordering;
 - callback-batch suppression after the first quiesce request;
 - exact callback-or-cleanup settlement for queued and timed messages;
