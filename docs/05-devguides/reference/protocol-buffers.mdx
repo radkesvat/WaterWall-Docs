@@ -6,7 +6,7 @@ description: "Node-specific framing, retained storage, admission limits, and buf
 
 # Protocol buffering
 
-Apply [Part 3](../part3-buffers-and-padding.mdx) and the relevant [container or reader contract](./buffer-containers.mdx) before the node-specific rules below. [Line and protocol ownership](./line-protocols.mdx) covers the corresponding callback and lifetime rules.
+Apply [Part 3](../part3-buffers-and-padding.mdx) and the relevant [container or reader contract](./buffer-containers.mdx) before the node-specific rules below. [Line and protocol ownership](./line-protocols.mdx) covers the corresponding callback and lifetime rules. Every normal-line close follows the [synchronous Finish contract](../part2-lines-and-callbacks.mdx#synchronous-normal-line-finish); a queue or active parser guard does not extend the lifetime of the exact line receiving Finish.
 
 ## TCP adapter write accounting {#tcp-adapter-write-accounting}
 
@@ -441,11 +441,21 @@ that would otherwise wake that plaintext drain. RealityServer already relays
 notifications through the selected live branch while retaining its authentication,
 branch-cutoff and Finish guards.
 
-On peer `close_notify` or cleartext-side `Finish`, TlsServer preserves accepted
-ciphertext and places its closing alert after it. The existing output queue drains
-in order at its configured deadlines before downstream `Finish`, including during
-advisory Pause. Raw wire-side `Finish` cancels that drain and discards retained
-output; it cannot send back toward the finished side.
+On peer `close_notify` or cleartext-side `Finish`, TlsServer cancels its pending
+shaping timer and synchronously hands accepted ciphertext downstream in FIFO order,
+followed by an unpadded closing alert when the handshake completed. This final
+handoff bypasses any remaining record delay, including during advisory Pause;
+ordinary traffic keeps its configured shaping schedule. Local TLS state is cleared
+and the owed owner-facing `Finish` completes before the handler returns. No peer
+acknowledgement or TCP delivery is awaited. Raw wire-side `Finish` instead cancels
+and discards retained output; it cannot send back toward the finished side.
+
+TlsClient, TlsServer and both Reality endpoints borrow their original normal line
+through handshake and takeover/fallback. An actual nested WaterWall `Finish` during
+final alert output settles that exact line synchronously. A retained physical
+reference or an active output frame does not authorize later normal callbacks.
+Keep separate engine/BIO/branch checks where a takeover or fallback can retire
+that specific association while the allocation remains live.
 
 TlsClient and TlsServer use owned-buffer ciphertext BIOs. Feeding ordinary input
 transfers its complete `sbuf_t` on every result, including admission refusal;
@@ -1203,11 +1213,13 @@ logical-byte and allocation-charge budgets remain unchanged by the destination-c
 
 ## VmessServer ordinary records and bounded retention {#vmessserver-ordinary-records-and-bounded-retention}
 
-VmessServer blocks splice for the complete expanded chain. Its borrowed normal carrier owns
-incremental authenticated-header and record parsing; each native or packetaddr UDP backend is a
-separately owned normal line. Never copy VLESS's initial-callback UUID requirement or successful
-TCP bypass into VMess: its AuthID/header may be split at any byte, and encrypted records remain
-active for the connection lifetime.
+VmessServer blocks splice for the complete expanded chain. Its borrowed normal wire line owns
+incremental authenticated-header and record parsing, body codecs, response FIFO and active
+reservations. Authenticated TCP uses a separately owned service line on the same worker; that
+service slot holds its role, links and inventory membership, without duplicating protocol queues
+or budgets. Each native or packetaddr UDP backend remains a separately owned normal line.
+Never copy VLESS's initial-callback UUID requirement or successful TCP bypass into VMess:
+its AuthID/header may be split at any byte, and encrypted records remain active for the connection lifetime.
 
 The AEAD request prefix is 42 bytes, followed by at most 316 plaintext-header bytes plus a
 16-byte tag. Validate the authenticated length before allocating or opening that header. Decode
@@ -1225,6 +1237,15 @@ fallback queues have inclusive 2 MiB logical and 8 MiB allocation-charge bounds.
 Popped active buffers retain their reservations across callbacks. Incomplete bodies have one
 bounded ordinary allocation; completed bodies are handed onward before parsing later records.
 No queue is maintained solely because an ordinary TCP consumer sent advisory Pause.
+
+A TCP service `Finish` first detaches both links, removes service inventory membership,
+zeros its slot and destroys that exact owned line. Already accepted response bytes
+remain in the independent wire's active suffix/FIFO, with their reservations still
+charged. An active response pump may finish those bytes and the configured EOF on
+that wire before forwarding its own owed `Finish`; it never resumes the dead service.
+Raw wire `Finish` settles the wire's own parser, codecs, queue and reservations
+synchronously. Fallback still uses the original borrowed wire line, and UDP keeps
+its existing owned-backend geometry and retention limits.
 
 The first response includes exactly one encrypted response header before its body.
 Both directions follow the configured wrap/strict policy above; unencrypted bodies
@@ -1761,7 +1782,9 @@ buffers across workers under its existing ownership and cancellation contract.
 
 `HttpClient.pending_up` and `HttpServer.pending_down` bound application data waiting
 for protocol readiness to 2 MiB logical bytes and 8 MiB queue-capacity charge per
-line. All admission paths use the attached budget, including WebSocket, upgrade
+application association. The server queue belongs to its wire-side protocol state;
+creating an independent service line does not create another allowance. All
+admission paths use the attached budget, including WebSocket, upgrade
 and HTTP/2 startup. Refusal recycles the unaccepted input and closes the affected
 line or split association through its normal ownership path. Existing stricter
 nested-output and upgrade limits still apply. Ready direct output is not given a
@@ -1771,6 +1794,25 @@ Readiness replay serializes nested application input behind older queued data.
 Leave waiting buffers charged until their transport is ready; the server also
 keeps them queued while response-header callbacks run. Pop releases queue cost
 when handing the buffer to its output encoder or raw transport.
+
+With server `version: "2"` or `"both"`, the borrowed wire line owns the nghttp2
+session, receive cursor/admission, decoded-event queue, response FIFO, DATA-provider
+storage and fixed close deadline. Its separately owned service line is on the same
+worker and contains only role/link/inventory state. Service `Finish` detaches and
+destroys that service before returning. Accepted final response bytes remain owned
+and charged on the independent wire, whose continuation can wait for HTTP/2 credit
+or a safe parser turn under the existing fixed deadline. Decoded events are dispatched
+only to the still-attached service and are discarded after that side has finished.
+The active wire parser can finish callback-free nghttp2 processing without calling
+the dead service; newer nested input stays behind its receive guard.
+
+An actual wire `Finish` retires the wire's protocol state and retained queues
+synchronously, including when it arrives inside final output. Any queued cleanup
+then addresses only the distinct service line. HTTP/1-only same-line handling and
+the existing HTTP/1 split geometry retain their own synchronous close paths.
+After a reentrant handoff, recycle a locally owned output or input tail through
+the worker pool captured before the callback; do not recover it from retired
+line-state slots. HTTP continues to block splice for the expanded chain.
 
 HttpClient's HTTP/2 provider queue separately caps pending payload and retained
 allocation charge at 16 MiB each. Payload cost falls as nghttp2 consumes bytes;
@@ -1823,10 +1865,12 @@ pipe closes during any handoff. An upload clears
 the pending notification when its role is identified. A download forwards an
 outstanding Pause on the main line after Init and before the first upload body.
 A newer Pause or Resume during Init is forwarded immediately and supersedes
-that replay. Custom raw upgrade waits for
-this receive cursor to drain before permanent bypass. HTTP/2 input is fed to
-nghttp2 in bounded steps, with decoded events drained between calls rather than
-from inside nghttp2 receive callbacks.
+that replay. Custom raw upgrade waits for the original receive cursor to drain.
+HttpClient retains its same-line bypass; HttpServer `version: "both"` keeps the
+separate wire/service relay and its FIFO order, with the existing 2 MiB charge and
+1,024-buffer directional upgrade limits. The relay cannot bypass the service's
+independent lifetime. HTTP/2 input is fed to nghttp2 in bounded steps, with decoded
+events drained between calls rather than from inside nghttp2 receive callbacks.
 
 ## IPv4 stream codec and batch admission {#ipv4-stream-codec-and-batch-admission}
 

@@ -11,6 +11,13 @@ Apply the shared [Part 2 contracts](../part2-lines-and-callbacks.mdx) first. Con
 ## Specialized line and protocol cases {#specialized-line-and-protocol-cases}
 
 Apply the ownership, Finish and flow-control contracts in [Part 2](../part2-lines-and-callbacks.mdx) to each exact line role.
+The [synchronous normal-line Finish contract](../part2-lines-and-callbacks.mdx#synchronous-normal-line-finish)
+applies inside nested callbacks as well: receiving Finish must settle that exact line before returning.
+Its creator destroys an owned normal line; a borrower clears its state and synchronously forwards any
+owed owner-facing Finish. An owner-initiated close does not reflect Finish back to that owner.
+A reference preserves allocation, not logical life or a retired association. Protocol continuation may
+use a distinct live leg, an independent session or detached socket cleanup; it may never postpone the
+finished line's obligation. Packet-line ownership remains with the chain.
 
 ### AuthenticationClient control line startup {#authenticationclient-control-line-startup}
 
@@ -196,7 +203,8 @@ is at most 16 KiB. Authenticate data is at most 16,375 bytes and uses strict qui
 lexical values; configured credentials must fit the exact escaped handshake including a resume epoch. Failed
 Authenticate closes further input admission before response handoff while preserving bounded paused response delivery.
 If the response handoff returns after a source Finish retired the server's state, stop the drain
-even when the borrowed line remains alive while the transport drains.
+even when the owner-initiated close is still unwinding and the borrowed line is temporarily alive.
+A retained allocation or independent transport drain does not revive that association.
 Only authenticated administrative refusals and commits enter the audit queue; anonymous refusals consume no slots.
 
 Producer module descriptors are the single source for operation names, permissions, store mutation, state-lock class
@@ -509,8 +517,8 @@ the reservation once. The shared idle index must accept the deadline before
 the owner allocates either line. Worker Stop drains published pairs after
 normal admission closes.
 
-An orderly paired Finish removes the pair from matching and transfers the
-departing side's pending output to the surviving half. Only a half still on its worker's
+An orderly paired Finish settles the exact departing line synchronously, removes the pair from matching
+and transfers the departing side's pending output to the distinct surviving half. Only a half still on its worker's
 waiting list can match after a reentrant Est or Pause. A draining half completes
 its original pair. Output addressed to the
 finished peer is released. The surviving half receives accepted data under its
@@ -571,9 +579,10 @@ line. Calling `lineDestroy()` on a line you did not create is a serious bug.
 
 There is also a debug invariant to respect: when a line is finally freed,
 `lineUnRefInternal()` asserts that every tunnel's line state is already zeroed
-(`debugAssertZeroBuf`). That is why each tunnel must destroy its own line state
-before the real line-closing `Finish` propagates — unless it is intentionally
-holding a positive reference across the close.
+(`debugAssertZeroBuf`). Destroy the node's local state before propagating the final
+owner-facing `Finish`. A positive reference lets an active frame observe a dead allocation;
+it does not permit dirty per-line state or a delayed exact-line Finish. Independently owned
+cleanup may outlive that line only after its line links and callback obligations are detached.
 
 ### HTTP/1.1 split Finish {#http1-split-finish}
 
@@ -654,38 +663,57 @@ carrier is dead. When Finish reaches a TCP adapter, apply the
 
 ### HttpServer HTTP/2 response completion {#httpserver-http2-response-completion}
 
-In single-line HTTP/2 mode, `HttpServer` borrows the carrier owner's normal line.
-After service-side Finish, response DATA and END_STREAM can remain blocked by
-HTTP/2 flow control. Keep the HTTP session only while it still has protocol work
-to produce; continue receiving carrier control frames such as WINDOW_UPDATE.
-Never deliver more request-body payload or other callbacks toward the finished
-service. Discard both newly decoded body data and already queued body events;
-the service may finish synchronously during an earlier event delivery.
+An HTTP/2-capable `HttpServer` (`version: "2"` or `"both"`) borrows wire line A
+and creates owned service line B on the same worker before the first next Init.
+The configured mode chooses this geometry before protocol detection. HTTP/1,
+h2c, WebSocket and custom raw upgrade accepted by `"both"` keep that same association;
+an initialized backend never moves to another line. HTTP/1-only direct mode and
+HTTP/1 split mode retain their existing geometry. A raw upgrade on the two-line
+path stays an active relay because it must map between A and B.
 
-Distinguish an active final-byte Finish call from deferred response completion.
-If carrier Finish reenters that active call, record carrier closure and let the
-active call destroy state once. If carrier Finish arrives after that call has
-returned to wait for credit, destroy the retained HTTP state immediately. Do
-not reflect Finish toward either already-finished side. The carrier's owner
-still destroys its line; HttpServer must never retain dirty state until a later
-callback on a logically dead line.
+A owns the parser, nghttp2 session, stream ID, decoded events, response queues,
+flow holds and close deadline. B holds the service association and belongs to the
+owner-worker inventory before next Init can reenter. `lineCopyContext()` copies
+source/destination endpoints, observed ports and users. Because generic address
+copying selects either the IP endpoint or a domain endpoint, the node separately
+copies any observed domain attached to a source or destination IP into private
+service storage, preserving the endpoint and resolution marker. The service also
+explicitly preserves the current mark, fallback flag, read preferences and bypass mask.
+Establishment and local protocol storage remain fresh. Decoded request input,
+service Est and pressure use B; encoded response/control output and frontend
+notifications use A. The additional line creates no extra socket or logical request.
 
-After response DATA and END_STREAM reach the previous tunnel, destroy HTTP
-state and propagate Finish.
+Service Finish detaches both links, removes B from its inventory, clears its
+state and destroys B before returning, including during Init or an output callback.
+Only A's response continuation waits for the originating close to unwind, through
+the existing owner-worker sibling-close list. Its short timer may not retain B.
+An independent wire Finish cancels A's queued entry and settles A's local state
+immediately; A's creator destroys A. If B is still attached, detach it and queue
+only that distinct service's notification. An independently received B Finish
+settles B immediately and consumes that pending notification. Worker Stop settles
+pending siblings even when timer admission was refused.
 
-The first service-side Finish starts a fixed `close-drain-timeout-ms` deadline
-(default 30000, integer range 1..86400000) on the line's owner worker. Incoming
-traffic, flow-control credit and response progress never refresh it. Expiry
-discards remaining HTTP output, destroys local state and finishes only the
-still-live carrier direction; the finished service receives no more callbacks.
-On handoff or expiry, the TCP adapter applies the
-[TCP close policy](#tcp-socket-close-lingering) to the writes it has accepted.
-Response completion, carrier closure, peer stream cancellation and owner shutdown
-cancel this wait and detach its timer. Do not wait to emit END_STREAM on a
-canceled stream. The deadline applies to ordinary and WebSocket HTTP/2, including
-h2c upgrade. Carrier idle limits apply independently. See the
+Response DATA and END_STREAM can remain blocked by HTTP/2 flow control on live A.
+Continue receiving control frames such as WINDOW_UPDATE after the queued close
+continuation runs. Input arriving before that turn stays within the bounded
+receive FIFO. Discard newly decoded request-body data and queued body events after
+service detachment; no later callback may target B. Release the retired service's
+carrier-read hold so control frames can arrive, preserving unrelated pressure.
+Response output stays in FIFO order until handed to the previous tunnel, then
+clear HTTP state and send A's owed owner-facing Finish synchronously.
+
+The first service Finish starts the fixed `close-drain-timeout-ms` deadline
+(default 30000, integer range 1..86400000) on A's worker. Incoming traffic,
+flow-control credit and response progress never refresh it. Expiry, reset of the
+tunnel stream, malformed session, terminal wire failure, timer refusal or worker
+shutdown cancels the surviving drain, discards undeliverable output and settles
+still-attached legs once. Do not wait to emit END_STREAM on a canceled stream.
+Response completion and wire closure cancel the deadline timer. Ordinary and
+WebSocket HTTP/2, including h2c upgrade, share this deadline; carrier idle limits
+apply independently. After handoff, the TCP adapter applies its separate
+[TCP close policy](#tcp-socket-close-lingering) to accepted writes. See the
 [node reference](../../02-noderefs/HttpServer.mdx#http2-mode)
-for the current pressure thresholds and adapter timeout limits.
+for pressure thresholds and adapter timeout limits.
 
 ### TLS close and fallback completion {#tls-close-and-fallback-completion}
 
@@ -694,18 +722,37 @@ final handshake write returns from the wire-side callback. A cleartext `Finish`
 in that callback must flush the remaining handshake bytes before enabling
 application record shaping and draining the accepted plaintext FIFO.
 
-`TlsServer` treats peer TLS `close_notify` as local graceful termination. It marks
-closure before sending upstream `Finish` once to the initialized cleartext branch,
-then queues its reciprocal alert after already accepted ciphertext. The existing
-record-delay drain continues through advisory Pause; after output drains, it
-destroys TLS state and sends downstream `Finish`. Retiring the cleartext branch
-must not leave the frontend waiting for client TCP EOF or idle expiry. During the
-drain, TlsServer discards further wire input and confines callbacks to the wire
-side. After a callout, revalidate both line life and the TLS association
-before continuing, since a borrowed line can outlive its destroyed local state.
-Raw upstream `Finish` instead discards pending ciphertext and destroys TLS state
-without reflecting callbacks toward the finished wire side. Raw fallback keeps
-its separate directional replay and closure behavior.
+`TlsServer` keeps the original borrowed normal line. A cleartext-side Finish and
+peer TLS `close_notify` complete the terminal path synchronously. Peer close first
+marks the initialized cleartext branch finished and notifies it once. Cancel the
+record-shaping timer, hand accepted ciphertext to the wire in FIFO order, then send
+the unpadded reciprocal `close_notify` when the handshake permits it. The terminal
+handoff bypasses the remaining record delays and advisory Pause; ordinary output
+before termination keeps its configured delays. Receiver hard admission limits
+still apply. Destroy TLS state and send the owed wire-owner Finish before returning,
+without waiting for a peer alert, TCP EOF, physical socket drain or idle expiry.
+
+During this terminal handoff, discard further wire input and send no Payload,
+Est or pressure toward the finished cleartext branch. After a callout, revalidate
+logical life and the exact TLS association: an owner-initiated nested Finish may
+clear local state before its owner destroys the line. Raw wire Finish cancels and
+discards queued ciphertext, clears TLS state and finishes only a still-initialized
+cleartext or fallback branch; it never sends an alert or callback back toward the
+finished wire side. Raw fallback retains its synchronous directional replay policy.
+
+### RealityClient nested terminal Finish {#realityclient-nested-terminal-finish}
+
+RealityClient borrows the original normal line through its internal TLS handshake
+and authenticated takeover. Its final fatal-alert handoff is synchronous. If an
+actual WaterWall Finish arrives inside that handoff, record the sender, capture the
+still-owed opposite direction, destroy local state and complete that Finish inline.
+A wire-side Finish reaches the line owner before returning. An owner-side Finish
+never reflects to that owner. The suspended alert sender stops when the exact line
+or its Reality association has retired; a physical reference cannot authorize a
+second alert or duplicate Finish. Protocol terminal requests still suppress duplicate
+alerts. The existing policy remains: an authenticated peer `close_notify` is consumed
+without a reply, while local authenticated record corruption may produce one fatal
+alert before closing both open directions.
 
 ### TlsServer SNI fallback admission {#tlsserver-sni-fallback-admission}
 
@@ -982,6 +1029,9 @@ deadline, so matching Pong cancels that obligation without rescheduling the next
 probe. Discovery expiry clears the unanswered obligation and permits another due
 probe without penalizing a peer whose keepalive support remains unconfirmed.
 Pong replies share the ordinary parent FIFO, charge limit and Pause gate.
+Selection retirement and an independent parent's final output are not a received
+Finish of that parent. An actual parent Finish settles its exact owned line
+synchronously; child detachment cannot authorize callbacks to a finished child.
 Downstream buffering and transfer after handoff consume tolerance. Unconfirmed support still prevents
 health-based retirement. Quiet connections
 and one-way uploads need only the Mux peer's reply. Timer-mode parent age uses the
@@ -1100,9 +1150,9 @@ cross-member retransmission or replacement connection.
 
 Group abort detaches all retiring members before calling out. On client transport
 Finish, Stripe destroys the exact owned lane before notifying siblings. On server
-transport Finish, the borrowed lane's owner can still be open. A middle tunnel
-may have sent upstream Finish first, and a downstream Finish on another lane can
-make their shared owner call back into that middle tunnel on the first lane.
+transport Finish, the borrowed lane's owner-initiated close can still be unwinding.
+A middle tunnel may have sent upstream Finish first, and a downstream Finish on
+another lane can make their shared owner call back into that middle tunnel on the first lane.
 The server defers those group notifications to its owner loop. A sibling that
 finishes in the meantime clears its pending notification and settles its own
 Finish immediately. If quiescence prevents the deferred turn, worker Stop drains
@@ -2109,16 +2159,48 @@ termination may go only toward an open wire side after request submission when
 full-close path, including strict counter exhaustion. Incoming valid EOF remains
 accepted independently. Finish never starts a request. Never reflect Finish or pressure toward its closed sender.
 An owned carrier receiving Finish must be logically dead before returning, including
-when Finish reenters final-record handoff. Temporary references preserve allocation;
-recheck logical life and association membership after callbacks. Borrowed application
-lines remain their source owner's responsibility during normal close and shutdown.
+when Finish reenters final-record handoff. On direct TCP, a nested wire-side Finish
+also clears local state and synchronously delivers the owed owner-facing Finish
+before returning. Capture and mark the close obligation before that callback; never
+dereference its close context afterward. An owner-originated Finish does not reflect
+back to the owner, and the suspended final-record frame sends no duplicate notification.
+Temporary references preserve allocation; recheck logical life and association membership
+after callbacks. Borrowed application lines remain their source owner's responsibility
+during normal close and shutdown.
 
 ### VmessServer authentication and association ownership {#vmessserver-authentication-and-association-ownership}
 
-VmessServer borrows its carrier and owns its dependent UDP backend normal lines.
-Publish verified destination and identity before protected Init; managed mode inserts
-UserController on decoded traffic, while fallback bypasses that helper. TLS and WebSocket remain
-separate preceding nodes and require no VMess chain-introspection setting.
+VmessServer borrows wire line A. Authenticated TCP creates an owned service line B
+on A's worker before protected next Init; UDP retains its dependent owned backend
+lines. Publish role, reciprocal links, inventory, verified destination and identity
+before callbacks. Managed mode inserts UserController on decoded traffic, while
+fallback bypasses that helper. TLS and WebSocket remain separate preceding nodes
+and require no VMess chain-introspection setting.
+
+For TCP, `lineCopyContext()` copies ingress and selected destination context,
+observed ports and authenticated identity to B. The node explicitly copies an
+observed name attached to the source IP into private service storage because the
+generic address helper copies that IP alone. The authenticated VMess target
+replaces cover-transport destination context; no cover destination label leaks
+into it. Copy the routing mark explicitly; B starts with fresh establishment,
+read preferences and per-line state. A owns
+request parsing, crypto contexts, accepted response FIFO, the active output suffix
+and its budget reservation. B maps only decoded application callbacks. This is
+one authenticated logical application, without a second socket or dial created by
+the split. UserController sees that application once. Public `applications` and
+`carriers` retain their meaning; `backends` continues counting only UDP remotes.
+
+A Finish received on B detaches the association, unregisters B, clears its state
+and destroys B before returning, including Finish nested inside response output or
+Est. A nonrecursive response pump may remember only A's independent response-close
+continuation. Preserve the active suffix reservation and accepted FIFO while it
+finishes ciphertext and the configured authenticated termination record on A;
+then finish A through its owner. No later Est, pressure or decoded body targets B.
+The existing byte, charge, entry and framing limits still apply. Wire closure and
+terminal protocol/admission failure settle A's state and any attached service
+synchronously. Worker Stop drains both TCP services and UDP remotes through their
+owned inventory. Raw fallback remains a borrowed same-line selected branch with
+synchronous final replay; it never receives a TCP service line.
 
 Native UDP keeps one fixed-destination backend. Authenticated packetaddr UDP uses a
 bounded per-carrier associative table of immutable IP/family/port destinations:
@@ -2170,7 +2252,7 @@ allocations, including construction and pinned old generations. The absolute han
 starts at Init and input never extends it. Quiescence closes admission and detaches worker timers;
 queued work settles under normal worker-message ownership. Worker stop closes pending carriers
 through their owners and releases construction state. Ordinary source-owner drain settles established
-carriers and dependent UDP lines before pools, helpers or shared state are reclaimed.
+carriers, TCP services and dependent UDP lines before pools, helpers or shared state are reclaimed.
 
 ### HttpProxyServer fallback association {#httpproxyserver-fallback-association}
 

@@ -280,6 +280,24 @@ header-size limit. Paired bodies retain normal HTTP framing validation.
 
 ### HTTP/2 Mode
 
+With `http-version` set to `2` or `both`, HttpServer borrows the incoming wire line and
+creates a separate owned service line before initializing the next node. The wire
+owns the HTTP parser, nghttp2 session, response queues and close deadline; the
+service carries decoded request bytes and backend callbacks. The two lines remain
+on the same worker and preserve routing context and user identity. This adds one
+line allocation, including the complete chain's aligned state, without adding a
+socket, backend dial or logical user connection. HTTP/1-only and split HTTP/1
+configurations retain their existing line geometry.
+
+A backend `Finish` detaches and destroys the exact service line before returning.
+The independently live wire may then finish admitted response bytes. Its final
+output is scheduled after the service close unwinds, so a sibling callback cannot
+reenter that close. Conversely, wire loss retires wire state immediately and
+queues only the distinct service's notification. An independently received service
+Finish settles that service immediately, including when a sibling notification is
+pending. Queue/timer refusal leaves pending sibling cleanup in the worker inventory
+for shutdown; worker Stop drains owned services and outstanding close work.
+
 In direct HTTP/2 mode, `HttpServer` accepts one logical HTTP/2 request stream for the Waterwall line:
 
 - request DATA frames become upstream Waterwall payload while the next node remains open
@@ -314,8 +332,8 @@ Finish is propagated there. This handoff does not confirm receipt by the client.
 
 A carrier disconnect during that wait cancels the pending response and releases HTTP state and queued buffers.
 Peer stream cancellation also aborts the pending response; the node does not wait to finish a canceled stream.
-A disconnect inside an active final-byte callback is settled once by that active close; a later disconnect cleans up
-immediately.
+A disconnect inside an active final-byte callback also clears wire state immediately.
+The suspended output frame holds allocation storage only and stops when the callback returns.
 
 `close-drain-timeout-ms` bounds this wait, with a default of 30000 milliseconds and an integer range of 1 through
 86400000. The deadline starts at the first backend Finish. Incoming traffic, WINDOW_UPDATE and partial response
@@ -325,8 +343,9 @@ callback toward the finished backend. Completion, carrier closure and stream can
 process shutdown aborts the wait immediately.
 
 This setting applies to direct HTTP/2, h2c-upgraded HTTP/2 and WebSocket over HTTP/2. HTTP/1.1, split HTTP/1.1 and
-custom raw-upgrade closing behavior is unchanged. It does not introduce a hard response-queue memory cap. The
-carrier's ordinary idle limit remains independent and can close the connection sooner.
+custom raw upgrades keep their existing final-output format and do not wait for HTTP/2 flow-control credit.
+The setting does not introduce a hard response-queue memory cap. The carrier's ordinary idle limit remains
+independent and can close the connection sooner.
 The deadline covers HTTP response work up to handoff or expiry. In either case `HttpServer` sends `Finish` to the
 live carrier. A TCP adapter applies its [TCP close policy](../05-devguides/reference/line-protocols.mdx#tcp-socket-close-lingering)
 to writes it already accepted. Eligible ordinary sockets on Linux linger by default.
@@ -348,12 +367,13 @@ If the upgrade request carries a body, the server treats that case conservativel
 If `upgrade-protocol` is set to a custom token other than `h2c`, a matching request receives `101 Switching Protocols` and the tunnel becomes raw bidirectional byte forwarding after the handshake. `upgrade-request-headers` can require extra request headers, and `upgrade-response-headers` can add response headers for that `101`.
 
 After the complete `101` response and admitted raw tails have been delivered,
-HttpServer destroys its HTTP state and permanently bypasses itself on that line.
-Reentrant raw payload during this handoff stays in FIFO order, with a limit of
-2 MiB of allocation charge per directional queue; overflow
-closes the line. HTTP body, HTTP/2, WebSocket and split modes remain active for
-framing or line mapping. Same-line Pause/Resume notifications are transparent and
-repeatable, including during upgrade, and do not postpone ready output.
+the H2-capable server keeps the wire/service association and relays raw bytes across
+those distinct lines. It no longer applies HTTP body framing and cannot permanently
+bypass the line-mapping boundary. Reentrant raw payload stays in FIFO order, with
+a limit of 2 MiB of allocation charge per directional queue; overflow closes the
+association. Pause/Resume retains its exact wire/service mapping and does not
+postpone ready output. HTTP body, HTTP/2, WebSocket and split modes remain active
+for their framing or line-ownership duties.
 
 ### WebSocket Mode
 
@@ -396,7 +416,12 @@ After the handshake:
 - HTTP/2 sends response `END_STREAM`
 - WebSocket sends a close frame
 
-The implementation marks the relevant direction as finished before sending final bytes, then destroys local HTTP state before forwarding the real Waterwall `Finish`. This keeps final-byte backpressure from reflecting pause/resume callbacks toward a side that has already finished.
+In an HTTP/1-only same-line path, the implementation marks the sender finished,
+settles final bytes and HTTP state, then forwards the required Finish synchronously.
+In H2-capable configurations the service is already logically dead before final
+wire output begins. HTTP/2 credit and the fixed deadline belong only to that
+surviving wire. Neither path reflects pressure, payload or Finish toward a closed
+service, and no response continuation retains the retired service slot.
 
 Split mode creates and manages the logical Waterwall line that joins the upload and download HTTP halves. The transport halves are closed without treating them as independent service connections.
 
