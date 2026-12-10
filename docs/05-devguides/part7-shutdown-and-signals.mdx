@@ -94,8 +94,9 @@ startup therefore remains a signal while still receiving rollback cleanup.
 
 The first request is one controller-to-worker transaction. While holding the
 controller mutex, it selects the scope and installs worker 0's level-triggered
-quiesce request, including normal/message admission closure. Only then does it
-publish `Requested`. If worker 0 cannot accept the local request, the controller
+quiesce request and wake. Only then does it publish `Requested`. The loop's
+normal phase and worker-message gate remain open until the owner reaches a
+checkpoint and begins quiescence. If worker 0 cannot accept the local request, the controller
 remains `Running`. Once accepted, a degraded wake does not roll the request back.
 The lock order is controller mutex, worker control mutex, then the loop's
 custom-event mutex. Worker failure paths release their worker lock before
@@ -142,8 +143,8 @@ manager-free fatal-status fallback. Console close/logoff/shutdown handling may
 wait a bounded time where the OS contract requires it.
 
 The callback does not destroy its event loop, workers, nodes, or global state.
-`wloopRun()` observes the local request between callback roots and returns a
-typed result. `runMainThread()` then calls the coordinator outside the event
+`wloopRun()` observes the local request at its before/after-poll checkpoints,
+finishes any already-admitted turn, and returns a typed result. `runMainThread()` then calls the coordinator outside the event
 dispatch stack.
 
 A second operator signal may use SignalManager's immediate-exit escape hatch.
@@ -174,8 +175,11 @@ Initialized
   -> Joined
 ```
 
-The main coordinator publishes requests. The owner worker publishes
-acknowledgements only after the represented work is complete. A worker mutex and
+The main coordinator publishes requests. `QuiesceRequested` records the request
+and lifecycle context; it does not close normal or worker-message admission.
+The owner begins quiescence by closing those gates before component hooks and
+cancellation. It publishes acknowledgements only after the represented work is
+complete. A worker mutex and
 condition variable carry drain and teardown releases after normal event-loop
 dispatch has ended; lifecycle commands are not smuggled through a normal event
 queue.
@@ -239,87 +243,131 @@ A quiesced worker:
 
 ## 4. Normal callback boundaries
 
-A normal callback root is one scheduler or external-producer entry into ordinary
-application behavior: an I/O callback, timer, idle, custom event, queued worker
-message, device delivery, or lwIP delivery. Synchronous nested tunnel callbacks
-belong to the admitted root for that exact `wloop_t`; a callback on loop A has no
-inherited authority on loop B. The owner samples the loop's monotonic atomic
-stop bit at each independent operation boundary. A positive observation admits
-the bounded synchronous operation. A racing stop may return before timer
-insertion, watcher registration, native connect, or write publication finishes.
-An admitted write completes the system send and any required interest, remainder
-queueing, native-record publication or error settlement. Its optional independent
-write callback makes a separate admission decision. An invoked callback uses
-the target loop as its normal authority and restores the previous authority when
-it returns.
+Shutdown separates a cross-thread request from the owner's effective quiescence
+phase. `wloopRequestQuiesce()` publishes the monotonic atomic request and wakes
+the loop; `wloopCloseNormalAdmission()` is an alias with the same request-only
+behavior. Neither call changes the owner's current dispatch phase or waits for
+its callbacks to finish. `wloopQuiesceRequested()` observes the request from any
+thread while the caller independently guarantees the loop's lifetime.
 
-NIO direct writes delegate callback admission to `wloopInvokeWriteCallback()`;
-the caller needs no separate dispatch precheck before that helper. The guard
-suppresses an independent callback if it observes closure after the send completes,
-while preserving synchronous nested callbacks within an admitted root. Post-I/O
-delivery checks and checks between callbacks remain necessary: an active event
-handler can contain more than one callback or queue entry.
+The event loop samples that request at two checkpoints in each iteration:
 
-WIO access, writes, close and associated callbacks belong to the owning event
-worker during normal operation. An independent write is a call on that worker
-outside an already-admitted normal callback; it is not a foreign-thread call.
-Target-loop callback authority and the stop bit govern admission. WIO access
-still requires the exact owner or an exclusive handoff. Foreign producers
-submit through the adapter's worker-message interface;
-the owner resolves and uses its WIO. Canceled messages settle detached buffers
-without accessing a foreign WIO or pool. `wioClose()` does not dispatch foreign
-callers. `wioCloseAsync()` defers close through the owner loop's cleanup-control
-queue; its name and queue do not confer foreign WIO access. Exclusive startup,
-explicit detach/attach and teardown retain their existing contracts.
-Zero-length TCP writes and existing stream-queue branches cross the same target
-loop gate. Rejection sends no bytes, does not close the WIO as a side effect, and
-consumes the transferred buffer once. UDP zero-length datagrams remain valid
-datagrams.
+1. immediately before polling or selecting a wait;
+2. immediately after polling or the selected wait returns, before normal dispatch.
 
-`wloopNormalDispatchAllowed(loop)` requires a non-null loop whose lifetime
-the caller guarantees. Callers with an optionally absent loop check for null
-before calling it. A positive snapshot covers only the operation whose
-boundary checks it. Normal and control callback invocation helpers require
-a valid loop and callback. A write callback may be absent, and its WIO must
-be valid.
+These checkpoints also apply to zero-timeout polls, overdue timers, owner-local
+deferrals, and iterations that do not actually sleep. If a checkpoint observes
+the request, the owner closes normal admission and starts no further normal
+turn. Otherwise the entire admitted turn may complete. A request raised during
+an I/O, timer, idle, custom-event, deferred, completion, or worker-message
+callback does not suppress the remaining eligible callbacks in that captured
+turn. Explicit cancellation, logical line death, component-local gates, and
+backend failure still apply independently.
 
-A callback can pass its creation check and later encounter a refused timer or
-watcher. Settle the resources that operation acquired and notify only directions
-already initialized. If a timer was admitted, publish its handle so the owner can
-retire it. Independent source admission, private-child Stop, and component
-quiescence keep their own gates. A component whose only gate duplicates process
-shutdown may use the owner loop to admit new work until that loop observes closure.
-Already-initialized forwarding and close obligations follow their line contracts.
+Captured work must remain bounded. Custom-event and worker-message batches keep
+their existing limits and FIFO order; owner-local deferrals capture a finite
+batch. NIO queued writes drain only their captured entry count, so a write
+callback can append output without extending the current drain indefinitely.
+Worker-message wake-post failure uses an owner-local deferred retry rather than
+an unbounded callback drain. An active RTMP pump similarly yields after its
+per-turn step quota and resumes through an embedded owner-local deferral. Canceling
+or refusing that continuation during quiescence leaves accepted input attached to
+the borrowed session for final synchronous payloads and carrier Finish. Finish
+cancels any remaining continuation before releasing the borrowed owner line. Newly queued
+work remains represented by its inventory and reaches the next checkpoint before
+another normal turn. A level-triggered request plus the wake channel provides
+progress when the loop has no ordinary work, with bounded polling as the
+degraded-wake fallback.
+Callback execution has no fixed wall-clock bound: a callback that fails to
+return prevents the owner from reaching its next checkpoint.
 
-The event loop checks its local quiescence request:
+The private `wloopNormalDispatchAllowed()` helper belongs only to those two
+checkpoints. Public scheduling, creation, and component code must not poll the
+request bit as an admission test. `wloopIsQuiescing(loop)` observes the effective
+owner phase, requires a live non-null loop, and is only for the owner or an
+exclusive startup/teardown context. It is not a cross-thread request observer.
+Use it where cleanup must distinguish a real resource-admission refusal or
+prevent a future obligation after owner quiescence; ordinary synchronous
+forwarding does not need to repeat it.
 
-1. before polling;
-2. immediately after polling;
-3. before each timer, idle, ready I/O, custom event, completion, and worker
-   message callback root;
-4. between entries in captured batches and queue drains.
+`wloopBeginQuiesce(loop)` makes that owner transition explicitly for startup
+rollback, cleanup, and fixtures that are outside event dispatch. It is
+idempotent and must run outside all callback roots and event processing. Both
+this explicit transition and a closing checkpoint first close the bound worker's
+message admission under its control mutex. After releasing that mutex, they
+close normal raw-event admission under the custom-event mutex. Earlier producer
+transactions have finished their wake publication; later producers see closed
+message admission without attempting a new normal wake. The nonowning loop-to-worker
+binding is installed with message admission and cleared before queue/loop
+detachment. Standalone loops have no bound worker queue.
 
-If a request arrives during a callback, that callback returns normally. After
-the loop observes closure, it suppresses later independent normal roots. A
-level-triggered request plus a poller wake
-provides progress even when no ordinary event can be admitted.
+This transition does not publish a request or drain queues.
+`wloopQuiesceNormalWork()` enters the phase before canceling remaining normal
+work. The worker quiesce stage also ensures those gates are closed before
+component hooks or cancellation can run. A request issued during
+`WLOOP_FLAG_RUN_ONCE` or a single `wloopProcessEvents()` turn remains pending until
+the next checkpoint; returning from that one turn does not add a third request
+sample. An exclusive owner that will not dispatch again enters quiescence
+explicitly before cleanup.
+
+`QUIT_WHEN_NO_ACTIVE_EVENTS` is a `wloopRun()` policy. Explicit event-loop steps
+still service accepted cleanup when only the internal wake reader remains. A
+continuous run reaches its next pre-poll checkpoint before deciding to return for
+lack of active events, and queued custom or control work prevents that idle exit.
+
+A normal callback root identifies the exact loop that admitted the call tree.
+Synchronous nested tunnel callbacks retain that authority; a callback on loop A
+does not borrow loop B's authority. Invocation helpers bind the target loop and
+restore the previous authority on return. Control callbacks run without
+inherited normal authority. Worker identity or cleanup context alone cannot
+regain normal inline authority.
+
+WIO access, writes, close, and associated callbacks belong to the owning event
+worker during normal operation. Foreign producers submit through an adapter's
+worker-message interface; the owner resolves and uses its WIO. Cancellation
+settles detached buffers without accessing a foreign WIO or pool.
+`wioCloseAsync()` requests cleanup on the owner loop and does not confer foreign
+WIO access. Exclusive startup, explicit detach/attach, and teardown retain their
+existing ownership contracts.
+
+The effective phase remains open for all owner operations in an admitted turn.
+A timer insertion, reset, watcher registration, native connect, or write can
+therefore finish and publish its handle or remainder after a concurrent request.
+A subsequent operation in that same turn can also succeed. Core creation and
+scheduling APIs refuse once effective quiescence starts. Rejection must settle
+transferred resources according to the API's ownership contract. `wWrite()`,
+`wSend()`, and `wSendTo()` consume their buffer on every result, including a
+refusal to create the WIO; an unregistered descriptor remains caller-owned.
+Zero-length TCP writes and existing queued-stream branches use the same phase
+gate. An accepted empty ordinary TCP write consumes its buffer and returns zero
+without adding output, initiating close, disturbing older writes, or emitting a
+completion callback. Zero-length UDP datagrams remain valid datagrams. `wClose()`
+remains a cleanup operation after quiescence: it closes a valid unregistered or
+reused descriptor while leaving a descriptor already inside its close callback to
+that outer close. A closing WIO remains discoverable by descriptor throughout its
+close callback and native-descriptor release, including when `wioFree()` initiates
+or reenters the close. IOCP allocation retirement still waits for pending dispatch
+and native operation records to settle. Already-initialized forwarding and close
+obligations follow their line contracts.
 
 Raw `wevent_t` custom posting is private to event-loop and worker plumbing and
 may carry no application-owned payload. The custom-event mutex orders the
-normal post acceptance check, wake and queue insertion with admission closure.
-Posting stores a local copy whose loop metadata is normalized to the
-destination. A narrower control queue accepts required WIO cleanup until
-worker quiescence closes its admission and drains every accepted control event
-before publishing `Quiesced`. Control callbacks
-run with no inherited normal authority, so normal work they intentionally start
-must acquire fresh admission. Arbitrary ownership-bearing application tasks
-must use an API with an explicit run-or-cancel contract.
+normal post acceptance check, wake, and insertion against effective admission
+closure. A request alone leaves that gate open. Posting stores a local copy
+whose loop metadata is normalized to the destination. A narrower control queue
+accepts required WIO cleanup until worker quiescence closes its admission and
+drains every accepted control event before publishing `Quiesced`. Arbitrary
+ownership-bearing application tasks use an API with an explicit run-or-cancel
+contract. No resource reachable from the admitted final turn is reclaimed until
+that turn returns and the owner completes the required settlement.
 
 ## 5. Run-or-cancel ownership
 
 An accepted worker message executes exactly one of its callback or cleanup
-paths. Queue admission and closure linearize under the worker lifetime lock and
-queue lock. Pending queued and timed messages are canceled on their owner worker
+paths. A quiesce request leaves queue admission open; the owner closes it when
+beginning effective quiescence. Queue admission and that closure linearize
+under the worker control mutex, which also protects queue/loop lifetime and queue
+transactions. Pending queued and timed messages are canceled on their owner worker
 before it acknowledges quiescence; queue destruction never silently drops them.
 
 Posting APIs distinguish the two ownership styles used by the runtime:
@@ -374,13 +422,20 @@ Checked submissions return `worker_message_submit_result_e`: accepted,
 rejected with caller ownership retained, or rejected after cleanup ran. Cleanup
 receives a `worker_message_cancel_reason_e` that distinguishes unavailable
 targets, closed admission, enqueue failure, quiescence, and teardown.
-Intentional quiescence and teardown cancellation are normal ownership settlement,
-not new process failures.
+Closed admission, quiescence, and teardown cancellation are normal ownership
+settlement, not new process failures. Foreign submitters classify refusals from
+this cancellation reason, without reading the target loop's owner-only phase.
+The message gate closes before that phase changes, so even a synchronized phase
+snapshot cannot classify the gate-closure interval. Owner-local timer failures
+can still use the stable effective phase to distinguish cleanup from a real
+progress failure.
 
-Same-worker inline execution remains valid after a concurrent admission close
-only when it is a synchronous nested operation inside an already-admitted normal
-callback root. Shutdown cleanup cannot regain normal admission merely because
-its TLS WID matches the target.
+Same-worker inline execution requires a synchronous nested operation inside an
+already-admitted normal callback root for that exact loop. A concurrent request
+does not interrupt that turn. Shutdown cleanup cannot regain normal inline
+authority merely because its TLS WID matches the target. A captured message
+batch completes without resampling the request between entries; remaining
+queue-owned messages settle through the next turn or owner cancellation.
 
 Cleanup releases ownership. It must not restart application work, call an
 unbounded neighbor graph, or request another shutdown merely because intentional
@@ -480,9 +535,11 @@ teardown release an acquired reference after the runtime's socket users stop.
 
 The main coordinator performs:
 
-1. call every `onQuiesceRequest` and close normal admission for every worker;
+1. call every `onQuiesceRequest` to close independent component/producer gates;
 2. request quiescence for all ordinary workers, quiesce worker 0, then wait for
-   every `Quiesced` acknowledgement;
+   every `Quiesced` acknowledgement. Each owner closes its normal and message
+   admission before component quiesce hooks and cancellation; an admitted final
+   turn finishes before that transition;
 3. call every `onQuiesceWait` to join or detach external producers;
 4. release every worker into drain; SocketManager drains its UDP source-owner
    table before NodeManager invokes `onWorkerStop` in chain storage order;
@@ -648,23 +705,29 @@ creator calls `lineDestroy()`, and every owner drain leaves its normal lines
 logically dead. Runtime shutdown never destroys a packet line.
 
 Final synchronous payload flushed before `Finish` can reach a protocol server
-whose outgoing branch has not started yet. TrojanServer and VlessServer reject
-initial requests and creation of new UDP backends once the line's owner loop
-closes normal admission. They retain ordinary forwarding on already-initialized
-TCP, fallback and UDP associations until association cleanup. TcpConnector also
-rejects late `Init` before creating a socket or idle table, clears its local state
-and finishes toward the borrowed line's owner. These checks belong at creation
-boundaries; they do not require a quiescence check in every transform's payload
-callback or a duplicate per-worker shutdown flag.
+whose outgoing branch has not started yet. The admitted final turn may create
+associations, timers, and lines after a request. Ordinary protocol Init and
+payload forwarding do not repeatedly sample the process request. Preserve
+independent component gates and all exact-line lifetime checks.
 
-TrojanClient, VlessClient and VmessClient initialize their local state in `Init`,
-then check `wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l)))` before
-starting an outgoing association or creating a UDP carrier. Refusal destroys
-local state and sends `Finish` only toward the borrowed application's owner;
-the next side has not received `Init` and receives no callback. Existing
-associations retain their ordinary synchronous delivery and cleanup rules.
-This creation-boundary check complements downstream resource admission and
-owner drain; it does not reserve admission across a concurrent shutdown request.
+After effective quiescence, core timer, watcher, new-WIO, and connect admission
+refuse future normal work. Synchronous cleanup can still reach a late Init and
+create transient local state or a socket before that refusal. The caller must
+settle every acquired resource and notify only the directions already
+initialized. TcpConnector closes a newly created descriptor if `wioGet()`
+refuses its WIO; it does not promise that cleanup creates no transient socket.
+Existing associations retain their synchronous forwarding and close obligations.
+
+Effective-phase guards remain at boundaries that otherwise create an obligation
+after its sole owner drain. PacketsToStream prevents a persistent packet line
+from recreating a stream after drain. Close-drain and TCP-linger setup refuse a
+future timer-backed obligation during effective quiescence. These guards do not
+interrupt a final admitted turn or add stop sampling to every transform.
+
+PreConnectServer removes waiting items during worker Stop and settles their
+owner-facing Finish synchronously, as its expiry path does. Each waiting line
+is borrowed; its creator can destroy it inside that callback. The waiter clears
+its handle and local state before notifying the owner.
 
 KcpClient inventories its owned transport/session objects per worker,
 including detached drains and ACK-retention sessions. KcpServer inventories
@@ -680,13 +743,21 @@ carrier-owner cleanup and node worker hooks tolerate either drain order. Final
 node destruction requires empty inventories after all owners have drained.
 
 VmessServer inventories its owned TCP service lines and UDP backends per worker
-(the UDP modes include native and packetaddr associations). Worker stop drains that authoritative inventory while
-borrowed carriers may still await their source owner's hook; it never assumes a
-neighbour's drain order. Packetaddr carrier closure publishes Closing admission
-before the first backend callback, removes each exact destination and ownership
-link before notification, and restarts lookup after callbacks that can retire
-siblings. Ready replies own independent encoded bytes. New backend creation
-requires normal owner-loop admission, so quiescence cannot recreate drained lines.
+(the UDP modes include native and packetaddr associations). Worker Stop drains that
+inventory while borrowed carriers may still await their source owner's hook; it
+never assumes a neighbour's drain order. Effective owner-loop quiescence suppresses
+source Resume when closing a paused UDP backend. A pending request alone still
+permits that permission release during the admitted turn.
+
+A final synchronous payload on a surviving borrowed carrier can create a transient
+UDP backend after VmessServer's own Stop hook. The backend remains linked to both
+the carrier and the worker inventory. The carrier owner's mandatory Finish settles
+all current backends before returning; no second VmessServer Stop is required.
+Packetaddr carrier closure publishes Closing before the first backend callback,
+removes each exact destination and ownership link before notification, and restarts
+lookup after callbacks that can retire siblings. Closing prevents nested backend
+creation. Ready replies own independent encoded bytes. After all source owners
+have drained, every owned backend must be dead and the inventory empty.
 
 ### Independent legs and local terminal boundaries {#independent-leg-drain}
 
@@ -1041,11 +1112,12 @@ library before reclaiming its callback registry.
 
 ## 9. Timers, watchers, and deferred timer reclamation
 
-Owner-local deferrals (`wloop_deferred_t`) are normal callback roots. Each
-independent delivery checks admission before unlinking its record. Closing
-admission or losing a registered wake reader leaves unstarted records queued for
-cancellation or cleanup. If the reader is lost while admission is still open,
-the turn reports a backend failure.
+Owner-local deferrals (`wloop_deferred_t`) are normal callback roots. An admitted
+turn delivers its captured finite batch without resampling a stop request
+between records. Records added by a callback remain queued for a later turn.
+Effective quiescence at the next checkpoint leaves that unstarted work for
+cancellation or cleanup. Losing a registered wake reader also leaves unstarted
+records queued and reports a backend failure while admission is open.
 Component worker Quiesce can cancel its wakeups. After component Quiesce and
 worker-message cleanup, `wloopQuiesceNormalWork()` unlinks any remaining deferred
 records without calling user code. The underlying inventories remain valid for Drain/Stop,
@@ -1055,10 +1127,10 @@ records and never runs their callbacks. Keep the record storage valid until
 it is canceled or unlinked, and cancel explicitly before independent
 association destruction.
 
-Timer and idle add, timer reset and normal watcher registration check admission
-before changing owner state. A successful check permits insertion and handle
-publication to finish during a racing stop. A refusal leaves the timer or
-watcher state unchanged. High-level I/O callers still settle their owned
+Timer and idle add, timer reset, and normal watcher registration check the
+stable owner phase before changing state. A concurrent request leaves them
+admissible until the next checkpoint. After effective quiescence, refusal leaves
+the timer or watcher state unchanged. High-level I/O callers still settle their owned
 descriptor or buffer on refusal. Owner quiescence suppresses unstarted callbacks
 and retains the handles its cleanup paths still need.
 
@@ -1076,7 +1148,7 @@ work, including outstanding IOCP operations. It must not bypass descriptor
 discovery: repeating timers are rescheduled before their callbacks, so finite
 callbacks that outlast their interval can leave a timer overdue on every turn.
 Ready sockets and worker-message wakes still receive a polling opportunity;
-callback priority and normal-admission checks continue to govern dispatch. With
+callback priority and the two turn-admission checkpoints govern dispatch. With
 no poll work, a due timer must not introduce a positive sleep.
 
 AuthenticationClient owns its worker-0 normal control line. Positive reconnect
@@ -1204,8 +1276,8 @@ Each KeepAliveClient instance embeds a trailing worker-state array in its tunnel
 allocation, sized once at construction for the fixed event-worker count. Each
 slot contains a local idle table, a borrowed-line count, and its quiescence gate.
 The first transport Est on that worker creates the table while timer admission
-is open. An already-admitted callback can reach Est after timer admission closes.
-Record establishment and forward Est in that case, leaving timer cleanup to
+is open. A synchronous cleanup callback can reach Est after effective timer
+admission closes. Record establishment and forward Est in that case, leaving timer cleanup to
 quiescence and line cleanup to the owner drain. Table installation refusal with
 normal admission still open is fatal. The table holds one recurring ping item
 for each line with admitted ping work and a separate deadline item only while
@@ -1362,10 +1434,11 @@ owner slot and lets pending dispatch reclaim the timer.
 
 HttpClient's HTTP/2-capable carriers own a similar per-carrier drain timer and
 remain registered in their owner-worker inventory after the application detaches.
-Quiesce-request closes admission; generic loop quiescence detaches timer roots,
-and HttpClient's owner-worker stop closes every retained carrier without waiting
-for the graceful upload deadline. Destroy cancels any retained timer handle before
-freeing HTTP state and removes the inventory entry before terminal callbacks.
+Effective loop quiescence closes future timer admission and detaches timer roots.
+HttpClient's owner-worker stop closes its local carrier gate and every retained
+carrier without waiting for the graceful upload deadline. Destroy cancels any
+retained timer handle before freeing HTTP state and removes the inventory entry
+before terminal callbacks.
 A real carrier Finish returns with its owned line dead.
 
 HttpServer's HTTP/2 response-drain deadline is one such per-line owner-loop timer.
@@ -1841,7 +1914,9 @@ Important fixtures prove:
 - a short-lived IOCP producer can publish a pre-run wake without creating a
   WIO or owning a native receive;
 - two-worker quiesce, drain, teardown, and join ordering;
-- callback-batch suppression after the first quiesce request;
+- completion of the captured final callback batch after a mid-turn request,
+  followed by cancellation at the next checkpoint, including zero-timeout turns;
+- bounded replenishing write and message drains that return to that checkpoint;
 - exact callback-or-cleanup settlement for queued and timed messages;
 - component request passes complete before any wait pass;
 - SocketManager source-owner drain precedes tunnel worker hooks;
