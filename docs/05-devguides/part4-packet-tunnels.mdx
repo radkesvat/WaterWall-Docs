@@ -1159,8 +1159,8 @@ symmetric endpoint hash, matching TUN and consumer affinity for an unchanged
 tuple. All fragments, including fragment zero, and short TCP/UDP records use the
 common address/protocol fallback. Ordinary opaque IPv4 uses the effective mode
 specified above. Prefix and peer are deterministic and install only flow rules.
-Only spread adds disjoint opaque cBPF predicates feeding cascading iptables
-`statistic --mode random` rules. For N queues, conditional probabilities are
+Only spread adds a root opaque cBPF guard feeding a separate chain of
+cascading iptables `statistic --mode random` rules. For N queues, conditional probabilities are
 `1/N`, `1/(N-1)` and so on, with an unconditional final queue. Queues have
 approximately the same share, without exact counts or order; there is no shared
 nth-selection counter. Each complete inline cBPF predicate must fit the
@@ -1176,18 +1176,34 @@ placement policy. Native or decoded transport ownership remains the consumer's
 responsibility. A stateless opaque relay that wants packet-level parallelism
 must explicitly select spread.
 
-The active receive queue count determines rule placement. With one queue, each
+The active receive queue count Q determines rule placement. With one queue, each
 source range has one direct NFQUEUE rule in `raw PREROUTING`, including when
-multiple workers process packets from that queue. With multiple queues, each
-range has one jump into the device's private chain and one flow rule per queue
-inside it. Spread adds one opaque rule per queue. Opaque rules have independent
-owned identities and rollback records. Protocol exclusions and the raw PREROUTING local-unicast
-scope apply equally to every receive family. Fixed queue identities,
-source matching, partial rollback, cleanup retry and cleanup-before-single-queue
-fallback remain unchanged; incomplete cleanup fails startup. Deterministic
-eligible packets cannot fall through into a random rule family. Spread can
-reorder packets before consumer admission, and consumer affinity cannot restore
-that earlier order. Stable-key single-reader input retains its per-worker FIFO.
+multiple workers process packets from that queue. Multiple queues share one
+balanced selector tree per device across its guarded source-range entries. An
+internal node for `[lo, hi)` splits at `lo + (hi - lo) / 2` and tests whether the
+unchanged receive `H32 % Q` is at least that global split. Every predicate uses
+the total active Q; subtree widths and raw hash bits are not substitutes. Invalid
+input returns false and follows lower branches to lane zero. Actual leaves use
+the allocated queue IDs, independent of logical lane numbers.
+
+The tree has Q-1 internal chains and two ordered rules per node: a conditional
+upper action followed by an unconditional lower action, installed with append.
+A deterministic packet visits at most `ceil(log2(Q))` threshold predicates.
+Private child actions use goto; only leaves jump to NFQUEUE with queue bypass.
+Spread adds one root guard, one dedicated opaque chain and Q distribution rules
+in descending lane order; its unconditional lane-zero rule stays inside that
+opaque chain. Deterministic eligible packets cannot fall through into random
+routing, and accepted or bypassed packets cannot fall into a sibling queue.
+
+Every path into an owned selector or opaque-distribution chain is dominated by
+an entry rule enforcing the complete source/local-destination/protocol capture
+predicate. Internal rules perform selection only. Chain names, rule identities
+and their ownership ledger are bounded and allocated before mutations. Fixed
+queue identities and effective opaque mode remain stable throughout an active
+generation. Incomplete graph cleanup fails startup and blocks single-queue
+fallback. Spread can reorder packets before consumer admission, and consumer
+affinity cannot restore that earlier order. Stable-key single-reader input
+retains its per-worker FIFO.
 
 Each worker performs a bounded native drain (256 receive/verdict steps or
 256 KiB) and yields. Receive, verdict sends, dispatch admission and retry paths
@@ -1505,10 +1521,11 @@ packet-to-stack input.
 
 ## Linux capture conntrack policy
 
-Each Linux `RawSocket` capture rule in `raw PREROUTING` checks a source range,
-the device's protocol filter and `addrtype --dst-type LOCAL`. When the device
-uses a private chain, its queue rules retain those predicates. Capture selects
-local-unicast input. Ordinary transit traffic, broadcasts and multicast continue through
+Each Linux `RawSocket` capture entry in `raw PREROUTING` checks a source range,
+the device's protocol filter and `addrtype --dst-type LOCAL`. Every path into
+its private selector and opaque-distribution chains must pass through this
+complete admission check; the internal rules only select an allocated queue.
+Capture selects local-unicast input. Ordinary transit traffic, broadcasts and multicast continue through
 the host stack. Active NF_DROP consumes the original before conntrack, DNAT and
 the normal routing decision. No incoming NOTRACK rule is installed. Preserve
 ordinary raw priority, fragment reassembly ordering and the capture payload limit.
@@ -1520,8 +1537,9 @@ Alternatively, `capture-protocols` accepts the same values as an allowlist;
 omission selects all protocols and an explicit empty array selects none.
 The two keys are mutually exclusive, including empty arrays. Compile the
 allowlist into the same exclusion predicate once at creation. Apply the same
-predicate to every NFQUEUE rule, so an unselected protocol from a
-configured source reaches ordinary host conntrack and firewall processing.
+predicate to every guarded PREROUTING entry, including direct single-queue
+rules, so an unselected protocol from a configured source reaches ordinary host
+conntrack and firewall processing.
 Filtering only after queue delivery is too late to preserve conntrack. These
 options never change the marked raw socket's OUTPUT exemption.
 
@@ -1545,21 +1563,42 @@ backend retains a pointer into the node's settings.
 
 Prepare the inactive queue readers before rule installation and service them
 with NF_ACCEPT from the lifecycle coordinator during commands. For multiple
-queues, build the private chain before publishing the entry jumps. Activate
-capture after installing every direct rule or every entry jump. Insert those
-rules at the head of PREROUTING so that a later-started device takes precedence
-when ranges and protocols overlap. A miss continues at
-the next calling rule. Keep opaque rules ahead of flow rules and the
-unconditional spread lane last among its range's opaque rules.
+queues, allocate the complete tree and ownership ledger, create every chain,
+and populate children before parents. Populate the opaque distribution chain
+before publishing its root guard. Publish guarded PREROUTING entries last, only
+after the complete graph is installed. Activate capture after every direct rule
+or entry jump succeeds. Insert those entries at the head of PREROUTING so that
+a later-started device takes precedence when ranges and protocols overlap. An
+admission miss continues at the next calling rule. Append private rules in
+execution order: the root opaque guard first when present, then each node's
+conditional upper action and unconditional lower action.
 
 On rollback or shutdown the lifecycle owner removes single-queue rules directly
-from PREROUTING. For multiple queues, it removes all entry jumps before the
-inner rules, then deletes the empty chain. Track entry, flow and opaque rules
-independently. Reconcile uncertain outcomes in their actual chains. A chain
-name alone cannot establish ownership after an uncertain creation. Retain
-unresolved cleanup for retry and report the chain name. Even a remaining empty
-chain blocks single-queue fallback. Do not mutate the rule ledger from a normal
-worker receive callback or run blocking firewall commands in the stop-request phase.
+from PREROUTING. For multiple queues, reconcile and remove all entry jumps;
+if any remains installed or uncertain, retain the whole private graph. Once
+entries are confirmed absent, delete exact owned internal rules in
+ancestor-before-descendant order, removing parent gotos and the opaque guard
+before their descendants. If a rule remains present or uncertain, retain all
+chains and the unprocessed remainder for retry. Only after every owned rule is
+confirmed absent, attempt `-X` for each confirmed-owned chain independently. A
+busy or outcome-unknown chain must not prevent deletion of other confirmed-owned
+empty chains. Preserve every unresolved chain's ledger state and keep fallback
+and restart blocked until all objects are resolved. Never flush foreign contents.
+
+Track every entry, internal rule and chain independently as absent, installed
+or outcome-unknown. Add/delete specifications and ownership comments must be
+identical. Reconcile uncertain outcomes in their actual chains. In `iptables -S`
+output, read chain names and input and output interface names literally. Quotes
+and backslashes can be part of a name. Consume the interface name as one argument
+even when it resembles an option. A quoted comment may span lines. If another
+quoted argument crosses a newline, or the listing is otherwise ambiguous or
+incomplete, preserve outcome-unknown state. A same-named empty chain alone
+cannot establish ownership after uncertain creation. Retain unresolved cleanup
+for bounded retry and report the token or chain name. Even a remaining empty
+chain blocks fallback and restart. Closing native descriptors
+must not discard the ledger needed for cleanup retries. Do not mutate it from a
+normal worker receive callback or run blocking firewall commands in the
+stop-request phase.
 
 Queue-number selection must inspect filter INPUT and the entire raw table,
 including unlinked chains, to avoid reactivating stale or foreign queue rules.
