@@ -1137,10 +1137,11 @@ The shared Linux fragment table uses its existing mutex and device-wide entry,
 range and storage limits. Its assembly and discard paths use detached allocations
 with finalized padding, never another worker's pool. Released fragment pointers
 belong to the caller's result array and survive subsequent offers. Other devices
-retain their exclusively owned reader-pool mode. Each Linux queue additionally
+retain their exclusively owned reader-pool mode. Each Linux TUN queue additionally
 retains at most one current receive allocation and one pending fragment-release
 batch (at most 17 packets); these bounded reader allocations are separate from
-the shared queued-work and fragment-storage budgets.
+the shared queued-work and fragment-storage budgets. Capture's prefetched
+receive inventory and ordinary collector have the separate bounds below.
 
 ## Worker-owned Linux capture receive
 
@@ -1214,9 +1215,15 @@ continuation. Shutdown can change an unsent DROP to ACCEPT; an accepted packet
 must never also be published through RawSocket.
 
 Worker queues share one 512-packet / 8 MiB allocation-charge dispatch budget and
-one synchronized fragment table with detached storage. Capacity refusal retains
-at most one current record and the bounded fragment-release batch per reader,
-disables native read interest and resumes from coalesced credit notifications.
+one synchronized fragment table with detached storage. Each reader can retain
+its bounded prefetched receive batch, one fragment-release result of at most
+17 packets, and one ordinary collector of at most 32 packets. Moving a pointer
+between these private inventories transfers its ownership; it does not duplicate
+the packet. Capacity refusal disables native read interest and resumes from
+coalesced credit notifications. Only accepted FIFO work consumes the shared
+dispatch reservation. See [receive batching](#linux-capture-receive-batching)
+for collection and retry bounds.
+
 The baseline kernel allowances of 65,536 packets and 64 MiB of requested receive
 buffering are divided over the active queue set. Startup kernel queue tuning can
 increase them as described below. Kernel socket limits can reduce the actual
@@ -1697,6 +1704,65 @@ native-call attempts separately.
 A prefetched suffix continues through a worker message without requiring a new
 socket-readiness event. Fragment classification and publication preserve receive
 order. Each packet still follows ordinary packet-line buffer ownership.
+
+### Capture worker-message collection
+
+Within one prefetched native batch, Linux Capture collects contiguous ordinary
+ready packets for one destination WID into a single device FIFO message. Each
+packet has already committed its NF_DROP verdict, completed fragment
+classification, and selected its destination once. That destination survives
+capacity retries. A target sequence A, A, B, B, A produces separate groups
+A/A, B/B, and A; collection does not regroup later packets around intervening
+destinations.
+
+The private collector and session message capacity are 32 packets. The session
+fixes its message geometry before the first message-pool allocation and keeps it
+across restart. Every submitted prefix also fits the configured packet limit,
+the sum of real buffer allocation charges, and the shared worker delivery byte
+quantum. A packet larger than the byte quantum uses the existing singleton
+progress exception. Smaller configured budgets shorten the group rather than
+leaving a permanently inadmissible batch at the FIFO head.
+
+Flush the collector before a destination change, a static bound, a fragment
+barrier, or the end of the prefetched batch. Also flush on a nonfatal native
+yield or callback packet/byte limit, including a committed prefix before an
+unsent verdict suffix yields with EAGAIN. Collection never waits for more
+packets, installs a fill timer, or carries a group into the next native batch.
+Pending verdict work retains priority even when FIFO capacity is exhausted;
+its writable interest, continuation, and absolute deadline remain independent
+of a blocked collector.
+
+Every fragment-affinity result except NotFragment is an ordering barrier.
+Dispatch and Complete results retain their own ordered output; Staged and
+ConsumedDrop remain barriers even when they return no output. Flush older
+ordinary packets first, settle that result's output before preparing the next
+record, and never merge it with an adjacent ordinary group. Released tails and
+their deciding packet share the fragment's selected worker, with the tails
+submitted first. Reassembled packets retain the ordinary destination policy
+while crossing this barrier. A capacity retry retains the prepared result and
+never offers the same fragment again.
+
+TryPost admission is all-or-nothing for each submitted prefix. Accepted
+transfers every submitted pointer; Closed consumes every submitted pointer;
+Capacity retains them all. After a grouped Capacity result, retry the same group
+in scalar mode, advancing only after an accepted singleton and stopping at the
+first singleton Capacity result. Keep the unconsumed suffix, selected WID, and
+scalar mode across the ordinary capacity notification; reset that mode only
+after the group settles. Fragment-result prefixes follow the same bounded
+fallback. Publish the reader's waiting flag before each admission attempt, and
+capture packet lengths and charges before transferring ownership.
+
+A destination worker can refuse its drain notification while capture admission
+is still open. In that case Closed settles the submitted prefix. The reader
+continues with the unsubmitted suffix and any prefetched records in order,
+within the usual work limits. Once capture admission closes, the lane owner
+retires its remaining private buffers.
+
+This collection changes device-message contents. Generic worker drain bounds,
+coalesced destination tokens, same-worker burst ownership, and packet-batch
+participant scopes retain their existing roles. Delivery still invokes one
+ordinary packet callback at a time, with the per-packet admission checks
+described in [Part 7](./part7-shutdown-and-signals.mdx#10-external-devices-and-lwip).
 
 ## Linux capture packet validation
 
