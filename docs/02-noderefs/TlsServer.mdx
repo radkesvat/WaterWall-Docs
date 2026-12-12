@@ -91,6 +91,13 @@ Both files must be valid for OpenSSL context creation.
 
 ### Optional Settings
 
+Defaults apply only to omitted settings. Invalid values stop startup. Use JSON booleans for
+`prefer-server-ciphers`, `session-tickets` and `verbose`. Use integers from 0 through 2147483647 for
+`session-timeout`, `handshake-timeout-ms`, `session-cache-size` and both fallback delay settings.
+For example, `0` disables the handshake deadline, while `0.5` and `"0"` are invalid.
+String settings must be nonempty UTF-8 without embedded NULs. An SNI name can contain up to 255 bytes.
+Use decimal digits only for the size in `builtin:SIZE`, within the same integer range.
+
 | Field | Default | Description |
 | --- | --- | --- |
 | `sni` | not set | Case-insensitive exact SNI match. Mismatch or absent SNI routes to fallback when configured; otherwise rejects the handshake. |
@@ -103,7 +110,7 @@ Both files must be valid for OpenSSL context creation.
 | `session-timeout` | `300` | TLS session lifetime in seconds. |
 | `handshake-timeout-ms` | `60000` | Hard deadline for TLS handshake completion. Set `0` to disable. |
 | `session-cache` | `"none"` | Session cache mode. |
-| `session-cache-size` | `20480` | Builtin OpenSSL session cache size. |
+| `session-cache-size` | `20480` | OpenSSL builtin cache size per worker. |
 | `session-tickets` | `true` | Enables TLS session tickets. |
 | `fallback-node-name` | not set | Fallback branch for clearly non-TLS input or mismatched/absent configured SNI before TLS commit. Aliases: `fallback-node`, `fallback`. |
 | `fallback-intentional-delay-ms` | `7` | Delay for upstream payloads sent to fallback. Nonzero delay uses configured jitter. At `0`, an initialized fallback with no older FIFO batch or scheduled drain forwards inline, including during Pause; retained bytes drain in FIFO order. |
@@ -146,27 +153,27 @@ Every eligible record consumes one scope position even when its roll selects no 
 Only the custom `scope` plus `outcomes` form is currently accepted. The `profile` key is rejected until representative
 capture, overhead, connection-success, and classifier measurements justify publishing a versioned preset.
 
-Padding is standard zero-valued TLS 1.3 `TLSInnerPlaintext` padding and adds the selected number of bytes to ciphertext,
-subject to the remaining legal TLS record capacity. Delay starts after encryption and adds up to the selected latency.
-Records stay in wire order with `release_at = max(now + delay, previous_release_at)`. Queued ciphertext is bounded to 8
-MiB per line, with local producer pressure set at 6 MiB and cleared at 3 MiB. The producer remains paused while
-local pressure or the latest received Pause is active. A received Resume cannot release local pressure, and clearing
-local pressure cannot release a received Pause. Repeated received notifications still pass through when no local hold
-blocks them. Due ciphertext drains keep their existing timing and FIFO order without
-waiting for Resume; Pause does not cancel the release timer. After peer `close_notify` finishes the cleartext side, `TlsServer` sends no Payload, Pause, or Resume
-toward it; application bytes received later or already decrypted by an outer callback are discarded. On either peer
-`close_notify` or cleartext-side finish, the pending shaping timer is canceled and already accepted server ciphertext
-followed by an unpadded `close_notify` is handed downstream synchronously before `Finish`. Terminal handoff bypasses any
-remaining record delay, including during advisory Pause; ordinary traffic keeps its configured shaping schedule. A
-wire-side finish cancels and discards queued output and is propagated only toward cleartext. Timer allocation failure
-drains immediately in order.
+TLS 1.3 padding adds zero-valued bytes to `TLSInnerPlaintext` up to the remaining legal record capacity.
+After encryption, the sender schedules each record at `max(now + delay, previous_release_at)` using a
+monotonic clock. Later records cannot overtake a delayed record.
 
-After the configured application-record scope is consumed, the current shaping queue first drains completely so no later
-TLS record can overtake delayed ciphertext. While that ordering barrier is active, the node retains its local shaping
-hold even below the normal low watermark; received Resume does not release it. At an empty queue and complete write-BIO boundary, the timer and per-line shaping
-queue are released; later TLS output is forwarded directly without record parsing or shaping metadata, including during
-advisory Pause. The 8 MiB limit and 6/3 MiB watermarks therefore bound only the finite active shaping window. TLS record
-encryption and decryption remain active, so shaping retirement does not permanently bypass the tunnel.
+Each line can queue up to 8 MiB of ciphertext and 32 MiB of allocation charge for the buffers holding those
+records. A short record can occupy a much larger buffer. Exceeding either limit closes the connection.
+Reaching a limit never releases delayed records early.
+
+The sender pauses the producer when queued ciphertext reaches 6 MiB **or** allocation charge reaches
+24 MiB. It clears that hold only when ciphertext falls to 3 MiB or less **and** charge falls to 12 MiB or
+less. A received Pause remains in effect independently. Repeated notifications pass through when no local
+hold blocks them. Pause leaves the release timer active and due records drain in order without waiting
+for Resume. If the event loop refuses a new timer, queued records drain immediately in order.
+
+After the configured scope ends, the sender keeps the producer paused until all delayed records have drained,
+even below the low watermark. Once the queue and write BIO are empty, the sender releases the timer and
+queue. Later traffic continues through TLS without record shaping.
+
+A backend `Finish` or peer `close_notify` cancels the timer and sends accepted ciphertext in order without
+the remaining delay. A raw wire `Finish` discards queued output. See [Finish behavior](#finish-behavior)
+for the handling of pending plaintext and the closing alert.
 
 Record shaping can make early sizes and timings less deterministic, but it cannot remove an inner handshake round trip,
 make a burst smaller, or hide every direction and timing feature. Combine it with `MuxClient`/`MuxServer` when
@@ -314,16 +321,18 @@ If the client offers both values, `h2` is selected. If the client sends ALPN but
 handshake continues without negotiated ALPN. If the client sends no ALPN extension, OpenSSL does not call the ALPN
 selection callback and the handshake also continues without ALPN.
 
-`select-alpns` modes:
+The server accepts `select-alpns` and its deprecated alias `alpns`.
 
 | Configuration | Behavior |
 | --- | --- |
-| omitted | Uses default `["http/1.1"]`. |
-| `[]` | Disables ALPN selection completely. |
-| non-empty array | Selects the first configured value also offered by the client. |
+| Both omitted | Uses the default `["http/1.1"]`. |
+| Only empty arrays | Disables ALPN selection. |
+| One nonempty array | Selects the first configured value also offered by the client. |
 
-`alpns` is deprecated but still parsed. Entries may be strings or objects with a `value` string. Do not configure both
-`alpns` and `select-alpns` with non-empty values.
+Entries may be strings or objects with a `value` string. Each protocol name must contain 1 to 255 bytes.
+If one list is empty and the other is nonempty, the server uses the nonempty list. Supplying two
+nonempty lists is a startup error. The handshake debug log shows the selected name's length as
+`alpn_bytes`, or `alpn=<none>` if no protocol was selected.
 
 ALPN does not tell later tunnels what protocol was chosen. If you advertise `h2`, the chain behind `TlsServer` must
 actually behave plausibly for HTTP/2 or the deployment can become fingerprintable.
@@ -338,6 +347,11 @@ Supported `session-cache` values:
 | `"off"` | Disables OpenSSL session caching. |
 | `"builtin"` | Enables OpenSSL builtin server session cache using `session-cache-size`. |
 | `"builtin:SIZE"` | Enables builtin cache and sets the cache size inline, for example `"builtin:4096"`. |
+
+The builtin cache size is a per-worker hint. `session-cache-size` overrides an inline size in
+`builtin:SIZE`. A size of `0` means unlimited. Use `"off"` to disable caching.
+The `session-tickets` setting controls ticket issuance separately. Setting it to `false` suppresses
+both TLS 1.2 and TLS 1.3 tickets, including stateful TLS 1.3 tickets with the builtin cache.
 
 `shared` is intentionally unsupported in the current implementation.
 
@@ -475,38 +489,42 @@ remain supported on lines initialized upstream.
 On upstream `Init`, `TlsServer`:
 
 1. creates per-line OpenSSL state
-2. allocates memory BIOs
+2. attaches read and write BIOs backed by the line's buffer pool
 3. switches the SSL object into server mode
 4. arms the handshake deadline unless `handshake-timeout-ms` is `0`
 5. starts the protected `next` branch immediately if no fallback is configured
 6. otherwise waits for the first bytes to classify TLS versus fallback
 
-Encrypted upstream bytes from the previous node are fed into OpenSSL. After the TLS handshake completes, decrypted
-application bytes are forwarded upstream to `next`.
+On the protected branch, TlsServer delivers decrypted application bytes to `next` in arrival order,
+including when a wire callback supplies another TLS record during delivery.
 
-Downstream cleartext from `next` is queued until the TLS handshake completes. After that, it is encrypted with
-`SSL_write()` and sent downstream as TLS records.
+Backend plaintext waits in order during the handshake or behind an active write. Each line can retain
+up to 2 MiB of pending plaintext and 8 MiB of queue charge, including the active head of the queue.
+Exceeding either limit closes the connection. When TLS is ready and the queue is empty, the server can
+process a larger direct payload synchronously. It encrypts in bounded chunks and drains the write BIO
+between chunks, so the complete encrypted payload need not fit in the BIO.
 
 ### Establishment Semantics
 
-WaterWall `Est` represents the underlying transport establishment, not TLS readiness.
-
-`TlsServer` forwards downstream `Est` only once. It can happen before the TLS handshake has completed. TLS readiness is
-tracked internally and depends on OpenSSL finishing the handshake.
+On the protected or fallback branch, `TlsServer` immediately forwards every downstream transport `Est`
+on the continuing line, including repeats. TLS readiness depends on OpenSSL completing the handshake.
+A repeated `Est` neither restarts the handshake nor resets its deadline.
 
 ### Finish Behavior
 
-`TlsServer` borrows the same normal line throughout protected TLS and raw fallback operation. A clean downstream
-`Finish` synchronously hands already accepted ciphertext to the wire side, followed by a TLS `close_notify` alert when
-the handshake completed. It cancels the shaping timer and bypasses any remaining record delay during this final handoff,
-including during advisory Pause. Normal traffic still uses the configured record delays. The node then destroys local
-TLS state and propagates WaterWall `Finish` downstream before its handler returns. This handoff does not wait for peer
-acknowledgement or TCP delivery.
+`TlsServer` borrows the same normal line throughout protected TLS and raw fallback operation.
+On the TLS branch, a backend `Finish` and a peer `close_notify` both cancel the shaping timer and send
+accepted ciphertext in order without waiting for any remaining delay or Resume.
 
-Peer `close_notify` starts the same synchronous local graceful termination: `TlsServer` first sends upstream `Finish`
-once to the initialized cleartext branch, then sends its own `close_notify` after accepted ciphertext and completes
-downstream `Finish`. It does not wait for the client to close TCP or for an idle timeout after retiring the cleartext
-branch. No further callbacks go toward that branch, and reentrant application bytes are discarded during closure.
+- **Backend `Finish`.** Once OpenSSL has negotiated TLS, the server sends any remaining handshake bytes,
+  finishes encrypting accepted backend plaintext in order and sends an unpadded `close_notify`. This also
+  applies if the backend finishes during delivery of the final handshake flight. An incomplete handshake
+  discards pending plaintext.
+- **Peer `close_notify`.** The server finishes the initialized backend once and discards undelivered
+  application data. It sends its reciprocal `close_notify` after the accepted ciphertext.
+
+The server releases TLS state and delivers downstream `Finish` before returning, without waiting for a peer
+acknowledgement, TCP delivery or an idle timeout. No further callbacks go to the finished branch.
 
 Raw upstream `Finish` instead cancels pending output and destroys TLS state without sending an alert or reflecting
 callbacks toward the finished wire side. Raw fallback continues to relay the selected service's bytes and closure.
@@ -522,7 +540,7 @@ branch is also closed before the previous side is finished.
 required_padding_left = 0
 ```
 
-TLS record construction happens through OpenSSL memory BIO output buffers.
+OpenSSL writes TLS records into pooled output buffers that preserve the chain's reserved left padding.
 
 ### Node Metadata
 
