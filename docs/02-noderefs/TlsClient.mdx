@@ -231,31 +231,33 @@ Every eligible record consumes one scope position even when its roll selects no 
 Only the custom `scope` plus `outcomes` form is currently accepted. The `profile` key is rejected until representative
 capture, overhead, connection-success, and classifier measurements justify publishing a versioned preset.
 
-Padding is standard zero-valued TLS 1.3 `TLSInnerPlaintext` padding and adds the selected number of bytes to ciphertext,
-subject to the remaining legal TLS record capacity. Delay starts after encryption and adds up to the selected latency.
-Records stay in wire order with `release_at = max(now + delay, previous_release_at)`. Queued ciphertext is bounded to 8
-MiB per line, with local producer pressure set at 6 MiB and cleared at 3 MiB. The producer remains paused while
-local pressure or the latest received Pause is active. A received Resume cannot release local pressure, and clearing
-local pressure cannot release a received Pause. Repeated received notifications still pass through when no local hold
-blocks them. Due ciphertext drains keep their existing timing and FIFO order without
-waiting for Resume; Pause leaves the release timer active. After a completed handshake, cleartext `Finish`
-cancels the timer and drains older ciphertext first. TlsClient then encrypts and forwards the accepted plaintext
-remainder and FIFO in record-sized steps, including during advisory Pause. It releases TLS state and forwards
-`Finish` before returning. In ordinary TLS, BoringSSL can complete the handshake while TlsClient is handing
-its final handshake flight to the transport. A cleartext `Finish` during that handoff sends the rest of the flight
-before draining accepted plaintext. An incomplete handshake cancels the retained plaintext.
+TLS 1.3 padding adds zero-valued bytes to `TLSInnerPlaintext` up to the remaining legal record capacity.
+After encryption, the sender schedules each record at `max(now + delay, previous_release_at)` using a
+monotonic clock. Later records cannot overtake a delayed record.
 
-After the configured application-record scope is consumed, the current shaping queue first drains completely so no later
-TLS record can overtake delayed ciphertext. While that ordering barrier is active, the node retains its local shaping
-hold even below the normal low watermark; received Resume does not release it. At an empty queue and complete write-BIO boundary, the timer and per-line shaping
-queue are released; later TLS output is forwarded directly without record parsing or shaping metadata, including during
-advisory Pause. The 8 MiB limit and 6/3 MiB watermarks therefore bound only the finite active shaping window. TLS record
-encryption and decryption remain active, so shaping retirement does not permanently bypass the tunnel.
+Each line can queue up to 8 MiB of ciphertext and 32 MiB of allocation charge for the buffers holding those
+records. A short record can occupy a much larger buffer. Exceeding either limit closes the connection.
+Reaching a limit never releases delayed records early.
 
-During this synchronous final drain, downstream Payload, Est, Pause and Resume are discarded; none of those callbacks
-is forwarded toward the finished cleartext owner. A wire-side finish
-cancels and discards queued output. If cleartext is still open, it receives Finish. Timer allocation failure
-drains immediately in order.
+The sender pauses the producer when queued ciphertext reaches 6 MiB **or** allocation charge reaches
+24 MiB. It clears that hold only when ciphertext falls to 3 MiB or less **and** charge falls to 12 MiB or
+less. A received Pause remains in effect independently. Repeated notifications pass through when no local
+hold blocks them. Pause leaves the release timer active and due records drain in order without waiting
+for Resume. If the event loop refuses a new timer, queued records drain immediately in order.
+
+After the configured scope ends, the sender keeps the producer paused until all delayed records have drained,
+even below the low watermark. Once the queue and write BIO are empty, the sender releases the timer and
+queue. Later traffic continues through TLS without record shaping.
+
+After a completed handshake, cleartext `Finish` cancels the timer and drains older ciphertext first.
+TlsClient then encrypts and forwards the accepted plaintext remainder and FIFO in record-sized steps,
+including during advisory Pause. In ordinary TLS, BoringSSL can complete the handshake while TlsClient
+is handing its final flight to the transport. A cleartext `Finish` during that handoff sends the rest of the
+flight before draining accepted plaintext. An incomplete handshake cancels the retained plaintext.
+
+During this synchronous drain, TlsClient discards downstream Payload, Est, Pause and Resume. It releases
+TLS state and forwards `Finish` before returning. A wire-side `Finish` cancels and discards queued output
+and finishes the cleartext side if still open.
 
 Delay shaping is rejected for internal handshake-takeover users such as `RealityClient`, because raw takeover cannot
 inherit a pending delayed TLS record. Padding-only shaping remains compatible when the takeover boundary is empty.
@@ -398,9 +400,9 @@ Multiple ALPN offers are appropriate when the target server's selection is known
 application-protocol discovery: the preceding node must already be configured for the protocol the server will select.
 Changing `alpns` also changes a fingerprint-relevant part of the otherwise Chrome-like ClientHello.
 
-When the handshake completes, `TlsClient` writes the negotiated TLS version, cipher, and ALPN to the debug log. A selected
-protocol appears as `alpn="..."`; a handshake without negotiated ALPN appears as `alpn=<none>`. This is diagnostic output
-only. The selected value is still not passed to the preceding application tunnel.
+At handshake completion the debug log shows the negotiated TLS version, cipher and the length of the
+selected ALPN name in bytes (`alpn_bytes`). If the peers negotiated no protocol, the log shows `alpn=<none>`.
+The preceding application tunnel receives no ALPN selection event.
 
 The TLS context is configured with:
 
@@ -514,10 +516,11 @@ with real ECH, up to 31 bytes for inner padding.
 Oversized tickets are discarded, keeping later ClientHellos within their size limit even with large custom ALPN or
 ECH settings. If no usable session remains, the next connection starts with a fresh handshake.
 
-TLS 1.3 tickets are single-use: selecting one for a connection removes it from the cache, even if that connection fails
-before sending or the server declines resumption. TLS 1.2 ECDHE sessions can be reused. Expiry follows each stored
-session's creation time and timeout. TLS 1.2 sessions have a one-hour timeout; TLS 1.3 follows BoringSSL's session
-lifetime and the server's ticket lifetime. A server can always decline an offered session and perform a full handshake.
+Selecting a TLS 1.3 ticket removes it from the cache, even if the connection fails before sending or the
+server declines resumption. TLS 1.2 ECDHE sessions can be reused. Each cache entry expires independently,
+so an older valid ticket remains available if a newer one expires first. TLS 1.2 sessions have a one-hour
+timeout. TLS 1.3 uses BoringSSL's session lifetime and the server's ticket lifetime. A server may decline an
+offered session and perform a full handshake.
 
 With `verify: true`, the cached peer certificates are revalidated before a session is offered, using the current
 connection's roots, hostname and verification parameters. The pinned TAI intermediates remain untrusted candidates
@@ -587,14 +590,15 @@ socket connection completes.
 
 ### Establishment Semantics
 
-WaterWall `Est` is transport establishment, not TLS readiness.
+On a live, continuing line, `TlsClient` immediately forwards every downstream transport `Est`, including
+repeated notifications in ordinary and takeover modes. TLS readiness depends on handshake completion.
 
-Downstream transport `Est` is forwarded immediately and once in both ordinary and takeover modes. Payload may arrive
-after adjacent Init, before either transport Est or TLS completion. Plaintext waiting for TLS readiness or older reentrant
-output is bounded to 2 MiB logical bytes and 8 MiB queue charge, including its active retained head. Equality is accepted; transactional
-admission failure closes the borrowed line through its owner and releases retained buffers. Handshake completion
-releases this FIFO through `SSL_write()` without waiting for wire Resume; genuine local shaping and ordering barriers
-still apply. New input cannot overtake the retained head. Ciphertext-shaping limits remain separate.
+Payload may arrive after adjacent Init, before transport Est or TLS completion. Each line can retain
+up to 2 MiB of pending plaintext and 8 MiB of queue charge, including the active head of the queue.
+Exceeding either limit closes the connection and releases retained buffers. After the handshake,
+`SSL_write()` processes queued plaintext in order without waiting for wire Resume. Local shaping can
+still delay the next write. New input waits behind the active head and older queued bytes.
+
 The first retained plaintext buffer is published before notifying the cleartext source with Pause. Locally originated
 protocol/order and ciphertext-shaping pressure combine with the latest received wire pressure in one source
 notification. The source resumes only when all reasons clear, including after shaping retirement. Received notifications
@@ -602,8 +606,9 @@ still pass through when no local hold blocks them. This source pressure does not
 
 Takeover registers a dedicated owner completion callback with `tlsclientTunnelEnableHandshakeTakeover(t, owner, callback)`.
 `TlsClient` frames takeover input one TLS record at a time and stops at the exact record that completes the handshake,
-leaving later records outside the SSL object. It publishes completion before invoking the callback, retains the exact line,
-and rechecks life and TLS state afterwards. Neither completion nor later Reality activation emits another `Est`.
+leaving later records outside the SSL object. It publishes completion before invoking the one-shot callback. It holds a line
+reference across that call and rechecks line life and TLS state afterwards. Neither completion nor later Reality
+activation emits another `Est`.
 
 ### Payload Flow
 
@@ -625,7 +630,7 @@ Certificate verification failures are logged with the BoringSSL verify result an
 Eligible nonempty TLS 1.2/1.3 application writes use a local BoringSSL hook to encrypt directly into pooled output
 buffers. Handshakes, pending control flights, write retries and declined reservations use the ordinary copying path.
 This is automatic and adds no JSON setting. Buffer ownership and the reservation contract are described in
-[Developer Guide Part 3](../05-devguides/part3-buffers-and-padding.mdx#protocol-storage-and-admitted-batches).
+[Record output reservation](../05-devguides/protocols/tls.mdx#record-output-reservation).
 
 ### Tunnel API
 
@@ -678,7 +683,7 @@ a claim that Chrome never sends `close_notify` in every TLS shutdown context.
 - normal upstream `Finish` frees TLS state and forwards `Finish` only to the next node
 - raw downstream transport `Finish` frees TLS state and forwards `Finish` only to the previous node
 - no normal close path calls `SSL_shutdown()` or emits TLS `close_notify`
-- an authenticated peer `close_notify` is consumed, not answered, and closes both directions immediately
+- an authenticated peer `close_notify` closes both directions immediately without a reply or failure warning
 - fatal TLS, certificate, record authentication, `SSL_write()`, or BIO failures close every initialized direction
   immediately
 - the tunnel does not wait for a peer shutdown response, perform a TLS half-close, or run a shutdown timer
