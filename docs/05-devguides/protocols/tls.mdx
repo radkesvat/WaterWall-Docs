@@ -14,33 +14,70 @@ The TLS endpoints borrow the original line. Check both the line and the active p
 
 ## Handshake and plaintext pressure {#handshake-pressure}
 
-TlsClient's pre-handshake application queue and RealityClient's early application
-queue follow the default 2 MiB logical-byte / 8 MiB queue-charge bound. They represent a real protocol wait,
-including application data admitted before TCP Est. Once protocol-ready, their
-plaintext drains progress without waiting for consumer Resume. Reentrant input
-stays behind the active plaintext remainder, and active reservations retain their
-byte and capacity charge until consumed and released. Local backlog pressure has
-its own release path and combines with received next-side pressure; neither
-reason's Resume releases the other. Keep ciphertext-shaping budgets separate.
+`TlsClient` and `TlsServer` follow [Part 2's transport Est rule](../part2-lines-and-callbacks.mdx#est-is-transport-readiness).
+Relay every downstream Est on the continuing line, including repeats during
+negotiation. Only the validated TLS record boundary triggers TlsClient's
+one-shot takeover callback. Completing the handshake never generates an Est.
 
-TlsServer also bounds pre-handshake backend plaintext to 2 MiB logical bytes / 8 MiB queue charge.
-Equality is admitted; overflow closes the affected line and releases its queued
-buffers. This limit applies even when the handshake deadline is disabled.
+TlsClient, TlsServer and RealityClient accept plaintext after Init, even
+before transport Est. Each application backlog uses the [default limits](../reference/protocol-buffers.mdx#default-backlog),
+including the active retained head. TlsServer applies these limits even
+when its handshake deadline is disabled. Overflow closes the line through
+its owner. Keep one direct synchronous input separate from the backlog.
+On a queued write, [reserve the active head](../reference/buffer-budgets.mdx#active-reservations),
+publish consumed bytes before calling out and retain its capacity charge
+until release. Once the protocol is ready, drain in order without waiting
+for consumer Resume. TlsClient and RealityClient track their local backlog
+pressure independently of the latest wire Pause. Only release the producer
+when both reasons have cleared. RealityServer relays pressure through the
+selected live branch, preserving its authentication, branch and Finish guards.
 
-TlsClient and TlsServer combine local source holds with received pressure without
-adding a gate to due record output. Configured record delays, FIFO order, local
-shaping watermarks and hard limits still apply. TlsClient's plaintext drain can wait for its own shaping
-backlog to clear; that local scheduling obligation is independent of consumer
-notifications. Its receive path also drains ready plaintext after flushing TLS
-output: inbound traffic can retire the final shaped records and cancel the timer
-that would otherwise wake that plaintext drain. RealityServer already relays
-notifications through the selected live branch while retaining its authentication,
-branch-cutoff and Finish guards.
+TlsServer preserves byte order independently in each direction.
 
-TlsClient and RealityClient share their pending plaintext budgets with active backlog
-reservations. Release consumed logical bytes before calling out with wire
-output. Keep capacity charged until buffer release. Direct synchronous inputs
-keep their own admission rules.
+- **Backend to wire.** Encrypt in bounded chunks and drain the write BIO
+  between them. A single Payload can exceed the BIO's capacity. If output
+  reenters the backend, later plaintext joins the FIFO behind the active
+  remainder and older queued entries. The outer writer continues the drain.
+- **Wire to backend.** A TLS output flush may call back into the reader
+  while it still holds decrypted bytes. Use `SSL_peek()` in the nested read
+  to process control records and peer closure while leaving later application
+  data in TLS until the older bytes have been delivered. If the branch closes
+  during the flush, discard the undelivered bytes. See
+  `tests/unittests/tunnels/tls/tlsserver_record_delay_lifecycle_test.c`.
+
+### Delayed TLS records {#delayed-records}
+
+TlsClient and TlsServer apply two limits per line because a small record can
+hold a large pooled allocation. Keep these separate from BIO and plaintext
+budgets.
+
+| Measure | High watermark | Low watermark | Inclusive limit |
+| --- | ---: | ---: | ---: |
+| Queued ciphertext | 6 MiB | 3 MiB | 8 MiB |
+| Retained record allocation charge | 24 MiB | 12 MiB | 32 MiB |
+
+Check both totals before admitting each record. Include any partial record
+retained between BIO feeds. If a delayed record is the last data in the
+stream, [compact oversized storage](../reference/buffer-containers.mdx#stream-compaction)
+before extraction so a short record need not retain the full BIO allocation.
+Release its charge when transferring the buffer out of the queue.
+
+Overflow closes the affected line without releasing delayed records early.
+Pause the producer at either high watermark and clear that hold only once
+both totals are at or below their low watermarks. After the configured
+scope ends, hold until the queue drains completely. Local release must
+respect a received Pause.
+
+Use the owner loop's [monotonic clock and deadline timers](../runtime/timers.mdx#deadline-timers).
+Each record's release time is at least the preceding record's release time.
+Keep the timer active during Pause and drain due records without waiting for
+Resume. If timer admission fails, drain immediately in order. See
+[terminal handoff](#tls-close-and-fallback-completion) for Finish.
+
+TlsClient's plaintext drain can wait for its own shaping backlog to clear.
+Drain ready plaintext on the receive path after flushing TLS output too.
+Inbound traffic can retire the final shaped records and cancel the timer
+that would otherwise wake that plaintext drain.
 
 ## Ciphertext BIO ownership {#ciphertext-bios}
 
@@ -97,7 +134,9 @@ references. Lookup and ticket callbacks run through explicitly admitted runtime
 SSL objects on that owner worker; preflight and generated ClientHellos must not
 consume or populate the cache. Derive the ticket-size limit from the worst-case
 fresh ClientHello preflight, reserving space for PSK framing and up to
-31 bytes of inner padding with real ECH, and discard oversized tickets. Selecting
+31 bytes of inner padding with real ECH, and discard oversized tickets.
+Expire each slot independently. When the newest entry expires first, keep
+the older valid entry available for the next offer. Selecting
 a TLS 1.3 ticket consumes its cache reference before the connection can send it. Before offering a verified session,
 revalidate its certificates with the current roots, hostname and parameters,
 using cached TAI intermediates only as untrusted candidates. Discard invalid
@@ -105,6 +144,12 @@ candidates; if none remain usable, perform a full handshake. SSL-context
 destruction releases cached sessions after its SSL users are gone; cache
 operations never retain a line or borrow a worker pool. See [session resumption](../../02-noderefs/TlsClient.mdx#session-resumption)
 for identity scope, expiry and the static-RSA exclusion.
+
+For `TlsServer`, disabling [session tickets](../../02-noderefs/TlsServer.mdx#session-cache)
+requires both `SSL_OP_NO_TICKET` and a successful `SSL_CTX_set_num_tickets(ctx, 0)`
+on every worker context. OpenSSL can still send stateful TLS 1.3 tickets
+with the option alone. Check actual handshake messages in
+`tests/unittests/tunnels/tls/tlsserver_alpn_test.c`.
 
 ## Record output reservation {#record-output-reservation}
 
@@ -149,18 +194,22 @@ or physical reference cannot authorize later callbacks. Recheck the engine,
 BIO and branch wherever a takeover can retire the association while the
 allocation survives.
 
-In ordinary `TlsClient` mode, BoringSSL can complete negotiation before the
-final handshake write returns from the wire-side callback. A cleartext `Finish`
-in that callback must flush the remaining handshake bytes before enabling
-application record shaping and draining the accepted plaintext FIFO.
+In ordinary TLS, BoringSSL or OpenSSL can complete negotiation before the
+final handshake write returns from the wire-side callback. A cleartext
+Finish in that callback must flush the remaining handshake bytes before
+enabling application record shaping and draining accepted plaintext.
+TlsClient closes directly. Treat a peer's authenticated `close_notify` as
+clean termination and close both directions without replying.
 
 `TlsServer` keeps the original borrowed normal line. A cleartext-side Finish and
 peer TLS `close_notify` complete the terminal path synchronously. Peer close first
-marks the initialized cleartext branch finished and notifies it once. Cancel the
-record-shaping timer, hand accepted ciphertext to the wire in FIFO order, then send
-the unpadded reciprocal `close_notify` when the handshake permits it. The terminal
-handoff bypasses the remaining record delays and advisory Pause; ordinary output
-before termination keeps its configured delays. Receiver hard admission limits
+marks the initialized cleartext branch finished and notifies it once. Cancel
+the record-shaping timer and hand accepted ciphertext to the wire in FIFO
+order. On a cleartext Finish after negotiation, encrypt and send the active
+plaintext remainder and queued backend bytes in order. On peer close, discard
+unsent plaintext. Send the unpadded `close_notify` last when the handshake
+permits it. The terminal handoff bypasses remaining record delays and advisory
+Pause. Ordinary output keeps its configured delays. Receiver hard admission limits
 still apply. Destroy TLS state and send the owed wire-owner Finish before returning,
 without waiting for a peer alert, TCP EOF, physical socket drain or idle expiry.
 
