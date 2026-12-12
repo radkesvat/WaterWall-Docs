@@ -1,0 +1,145 @@
+---
+sidebar_position: 2
+title: "TUN and raw device writers"
+description: "Ownership of queued output, worker flushes, TUN aggregation and raw output policy."
+---
+
+# TUN and raw device writers
+
+Each write call makes one ownership decision. A refused `tundeviceWrite()`
+or `rawdeviceWrite()` leaves the buffer with the caller. Acceptance transfers
+it to the writer until delivery or discard. Keep buffers alive through native
+access. See [writer shutdown](./shutdown.mdx#writer-shutdown) for late
+callbacks and generation lifetime.
+
+## TUN write direction and MTU {#tun-write}
+
+A TUN write injects an incoming packet into the OS. A TUN read collects a packet
+transmitted by the OS. `device-mtu` configures that interface's transmit MTU and
+must not reject an otherwise supported ordinary write. TunDevice validates exact
+IPv4 structure and supports writes up to 65,535 IP bytes, independently of the
+configured MTU. Checksum requests, backend size bounds and queue admission still
+apply. A native Unix `EMSGSIZE` refusal is local to the attempted packet or GSO
+record. Recycle its buffers and continue with later packets, without failing the
+device. Reader sizing, GSO segmentation and GSO coalescing eligibility retain their separate MTU rules.
+
+## PTC output dispatch and TUN TCP aggregation {#ptc-output-dispatch-and-tun-tcp-aggregation}
+
+PacketsToConnection (PTC) detaches one owned best-fit sbuf from lwIP output. Only its reciprocal
+immediate enqueue-only TunDevice sink may receive it inline on the exact packet
+worker. Other neighbors stay deferred. The same rule covers fake-DNS fragments.
+Normal-line callbacks retain their deferred reentry boundary.
+
+See [bridge publication](./lwip.mdx#output-dispatch) for the exact enqueue-only sink requirements.
+
+### Flush order and storage {#tun-flushes}
+
+TUN output is deferred onto the submitting event worker. Each worker
+retains one FIFO and one pending flush. Workers can write the native device
+concurrently without an application mutex. Direct PTC
+flows stay on their packet worker. Each worker preserves FIFO order, with no
+total order across workers.
+
+TUN uses the owning worker's buffer pool. The device-wide packet allowance covers
+both queued buffers and the active flush batches across all workers. The flush quantum applies separately from the queue limit. Each deferred
+callback removes at most
+64 packets and 256 KiB of allocation charge, leaving the next packet queued when
+it would exceed the quantum. A singleton exceeding that charge target still
+progresses ordinarily. No timer waits for more packets. Remaining output schedules
+another deferred flush.
+
+Each native batch callback settles all its buffers through its event
+worker's pool. Cancellation marks the queue for discard. Lifecycle drain
+destroys retained buffers without borrowing a worker pool. Generation
+references keep late flush-token cleanup safe after device destruction.
+
+### Linux TCP aggregation and fallback {#gso-output}
+
+Check [TUN/PTC transmit capability](./checksum-and-offload.mdx#transmit-capability) before aggregating output.
+
+On an active direct trusted Linux pair with active TCPv4 GSO, each worker
+collects only already-available FIFO entries, without a fill timer or per-flow
+cache. It combines only adjacent exact IPv4 TCP data packets with IHL 20, valid
+headers, original lengths within MTU, identical flow/ACK/window/options/DF/TTL/TOS
+and reserved/urgent semantics, consecutive IDs and contiguous wrapping sequence
+numbers. Only ACK and final PSH are supported. The first payload sets `gso_size`.
+A shorter final member or PSH closes the record. An aggregate is at most 65,535
+IPv4 bytes and 64 members. Controls, UDP, fragments and incompatible packets keep
+ordinary order and framing. No packet-line or sbuf GSO marker is introduced.
+
+A private header carries the combined IPv4 length/checksum, first ID/sequence,
+final PSH and folded non-complemented pseudoheader seed for the complete TCP span.
+Ten-byte little-endian virtio metadata requests TCPv4 GSO and checksum completion
+at TCP offset 16. The native `writev()` receives that header and original payload
+slices as one record. The iovecs borrow those slices through all `EINTR` retries.
+No aggregate payload copy occurs. Never replay a short result. Linux TUN's pre-injection `EINVAL` rejection falls back to originals and
+atomically disables aggregation for that device generation with one diagnostic,
+leaving framing and checksum trust unchanged. Already-admitted writes on other
+workers may complete. Checksum-only writers never form GSO records. Trusted
+ordinary TCP/UDP writes retain partial seeds and `NEEDS_CSUM` with `GSO_NONE`,
+while untrusted ordinary writes use zero metadata and complete IP bytes.
+Invalid generated metadata remains a defect. Other I/O errors
+retain the device's existing transient, packet-local and fatal handling.
+
+## Raw output FIFO and native completion {#raw-output}
+
+Raw-device output uses per-worker FIFOs and worker buffer pools,
+with device-wide allowances of 131,072 packets on Linux and 256 on Windows,
+covering queued and active buffers.
+A native callback consumes only the prefix it reports. The helper retains the
+unsent suffix ahead of later FIFO entries, including across partial sends,
+interruptions and writable retries. Linux keeps up to 512 original buffers in an
+active batch. Each callback performs at most one nonblocking `sendmmsg()`. No
+aggregate payload allocation is introduced. Invalid or oversized input at a
+later position waits until the earlier valid prefix settles before it is dropped.
+
+Windows overlapped output may borrow the first unsent packet while the kernel
+operation is pending. Neither completion notification nor foreign cancellation
+may recycle that buffer. The owner worker settles completed output through its
+own pool. During stop, native cancellation/completion and notification quiescence
+must finish before any retained packet is destroyed.
+
+## Linux raw output conntrack policy {#linux-raw-output-conntrack-policy}
+
+Linux raw output always bypasses conntrack. An explicit `mark` must be an
+integer from `1` through `UINT32_MAX`, dedicated to WaterWall traffic. Validate
+before narrowing to `uint32_t`. Reject zero, fractions and other types. The exact
+configured value serves both policy routing and the output NOTRACK rule. Shared
+marks also exempt unrelated traffic, so their dedication is an operator contract.
+Omitting `mark` requests automatic selection on each start. Keep the configured
+mark separate from the effective mark so restarts preserve explicit values and
+repeat automatic collision checks. Windows WinDivert behavior is unchanged.
+
+When no mark is configured, the Linux raw device selects a random mark from values at least `0x00010000`,
+preferring the high half of the 32-bit space. Selection checks `iptables-save`
+mark comparisons/literal assignments and IPv4 `ip rule` fwmark selectors. It
+preserves their match results for an unmarked packet, including masked and
+inverted comparisons. The socket mark affects routing before `raw OUTPUT`.
+These snapshots provide best-effort avoidance, not a global reservation of
+marks on other sockets, native nftables/tc/eBPF rules, or future/concurrent
+policy changes. Do not claim that a high range is reserved for WaterWall.
+
+Set `SO_MARK` and install the exact-mark `CT --notrack` rule in `raw OUTPUT`
+before publishing the writer. Inspection, selection, socket-option, or rule
+installation failure must fail startup and roll back. Keep the ordinary raw
+hook priority and packet-size policy. No per-packet firewall commands are
+needed. Normal routing/firewall, MTU, and ICMP-delivery responsibilities remain.
+Host conntrack-based NAT cannot be relied upon for the exempted output.
+
+### Rule ownership and cleanup {#raw-rule-cleanup}
+
+Only the lifecycle owner runs firewall commands. Stop requests remain
+nonblocking. Close raw-output admission and wait for admitted native sends before
+removing the exemption. Queued and partially sent batches are discarded only after
+native access has ended. Stale retry callbacks cannot use a restarted socket.
+There is no raw writer thread to join. Record a rule as pending before
+insertion because a failed or timed-out command may have committed. Remove by
+exact mark and per-installation `WWRAW_NOTRACK_...` comment, reconciling failed
+deletion against `raw OUTPUT`. Retain pending cleanup for retry during teardown
+and report the mark/comment when it remains unresolved. Abrupt process death
+can leave a rule that an administrator must remove. Never flush foreign rules.
+
+**Focused tests**
+
+- `waterwall.tun_writer_unit` and `waterwall.raw_writer_unit` exercise ownership and scheduling.
+- `waterwall.raw_linux_writer_unit` and `waterwall.raw_windows_writer_unit` exercise backend-specific completion.

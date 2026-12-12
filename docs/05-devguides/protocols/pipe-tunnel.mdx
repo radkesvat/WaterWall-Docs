@@ -1,0 +1,79 @@
+---
+sidebar_position: 5
+title: "PipeTunnel worker handoff"
+description: "Line ownership, replay, producer pressure and ordered shutdown for a cross-worker pair."
+---
+
+# PipeTunnel and cross-worker ordering
+
+## Borrowed transport and owned companion {#pipetunnel-worker-handoff}
+
+The source worker lends the transport line to PipeTunnel. In
+`ww/net/pipe_tunnel.c`, `pipeTo()` creates a **separate normal line** with
+`lineCreateForWorker()` for the destination worker. PipeTunnel owns that
+companion. Use [the normal-line Finish rules](../part2-lines-and-callbacks.mdx#synchronous-normal-line-finish)
+independently for each line.
+
+Before publishing Init, copy the ingress address context, observed peer
+source port, local listener port, user markers, any line mark and the destination
+transport offer. The source worker takes this snapshot while it has exclusive
+access to the unpublished companion. This preserves metadata needed by later
+routing and admission.
+
+The registry, both attachments and their physical references become visible
+together under the pair lock. If the required Init post fails synchronously,
+restore the borrowed transport's unpaired state and release the unpublished
+companion. Never send Finish to a target that never received Init.
+
+## Startup replay and pressure {#startup-replay}
+
+For a cross-worker pair, each receiving worker records its consumer's Pause
+before relaying it to the producer. PipeTunnel carries the borrowed transport's
+latest Pause or Resume into the handoff. If a Pause is outstanding, PipeTunnel
+notifies the companion before delivering replayed input. A notification
+triggered by a return write during Init satisfies that initial Pause.
+The new companion's consumer establishes pressure independently during or after Init.
+While submitting a payload, the sending
+worker can observe that pressure and pause its producer immediately. On the
+receiving worker, each later payload for that direction joins a FIFO, including
+payload posted before Pause. The FIFO owns each buffer until delivery or cleanup
+and preserves its ordinary or splice-backed representation.
+
+After a successful `pipeTo()`, use `pipeReplayUpStreamPayload()` for each
+saved upstream buffer in order. The helper takes ownership of that buffer.
+A true result permits the next immediate handoff on the same pair. On false,
+release the remaining buffers locally. The borrowed transport can remain
+alive after its pipe detaches.
+
+On the consumer's Resume, replay the FIFO in order. A new Pause during replay
+stops further handoffs. Relay Resume to the producer once the FIFO is empty and
+the consumer is ready. Messages still in the worker inbox check the same state
+when they run. The opposite direction has an independent FIFO and pause state.
+
+## Retention and close {#retention-and-close}
+
+These handoff FIFOs have no configured per-pair or aggregate retention limit.
+A slow receiving worker can accumulate a burst before the producer observes
+Pause. Already-admitted batches can continue to arrive during Pause. If
+BufferQueue cannot represent an insertion, close the affected pair. An orderly
+Finish behind parked payload keeps that payload on the surviving receiver for
+delivery under its own Pause. Finish that side after replay completes, or close
+it at the 30-second drain deadline if replay stalls. If the receiver itself
+finishes or its worker stops, release the remaining buffers on that worker.
+PipeTunnel detaches a finishing side before posting to its peer. Queued work
+for the detached side releases its payload without reflecting Finish. Message
+cancellation marks the pair terminal and releases the message's resources.
+Worker Stop settles attachments still present in the pair inventory after
+normal callbacks have quiesced.
+
+Losing an Init, data, control or Finish message makes the pair terminal.
+Detach each side on its owner worker. Destroy only the created companion.
+Worker drain must also handle cases where no more messages can arrive.
+Hold both physical line references until both sides and all queued messages
+have detached. Releasing a target reference at the first detach would let a
+concurrent sender race storage reuse.
+
+For changes to these boundaries, inspect `ww/net/pipe_tunnel.h` and the
+`tests/unittests/net/worker/pipe_tunnel_cases.c` fixtures in
+`waterwall.worker_context_helpers_unit`. Verify refused handoffs, ordered replay,
+late messages, independent close and worker drain.

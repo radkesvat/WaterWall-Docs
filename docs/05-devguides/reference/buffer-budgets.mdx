@@ -1,0 +1,133 @@
+---
+sidebar_position: 3
+title: "Buffer budgets and reservations"
+description: "Choose the right byte count, bind queues to shared limits, and keep active work charged until ownership ends."
+---
+
+# Buffer budgets and reservations
+
+A queue of empty datagrams can fill memory while its payload count stays at zero.
+A partial write can leave a single byte in a large allocation. A budget needs to
+account for both payload and retained capacity, including buffers in active use.
+
+The accounting lives in `ww/bufio/buffer_budget.{h,c}`. Queue operations in
+`ww/bufio/buffer_queue.{h,c}` also transfer buffer ownership. Read the
+[queue contract](./buffer-containers.mdx#bufferqueue-splice-ownership)
+before changing either side.
+
+## Choose a byte count {#payload-length-versus-retained-allocation-charge}
+
+| Decision | Measure |
+| --- | --- |
+| How many bytes are waiting for delivery? | `sbufGetLength()` or `bufferqueueGetLength()`. The queue's `total_len` includes resident prefixes and private-pipe bodies. |
+| What cost would a BufferQueue charge for an entry? | Use `bufferbudgetTryGetCost()`. It pairs logical length with `sbufTryGetQueueCharge()` and refuses unrepresentable cost. |
+| How much userspace storage belongs to this sbuf allocation? | Use `sbufGetAllocationCharge()`. For device-specific allowances, see [receive dispatch storage](./device-buffer-storage.mdx#device-receive-dispatch-storage). |
+| How much pipe capacity can the process acquire? | Check the [splice inventory](./splice-buffers.mdx#inventory-limits). The wrapper's charge excludes kernel resources. |
+
+Use the [Part 3 quantity table](../part3-buffers-and-padding.mdx#choosing-the-right-buffer-quantity)
+to distinguish these measures from resident length, padding and writable room.
+For example, consider a fresh socket read of 100 bytes into a splice wrapper
+with 64 bytes of left padding and no prefix.
+
+| Measure | Bytes | Calculation |
+| --- | ---: | --- |
+| Logical length | 100 | Bytes received in the pipe |
+| Resident length | 0 | No prefix |
+| Allocation charge | 160 | 32 header + 64 padding + 32 control storage + 32 alignment |
+| Queue charge | 228 | 32 header + 164 logical capacity + 32 alignment |
+
+Ordinary buffers use their full capacity, including left padding, in both charge
+calculations. Splice capacity follows logical geometry. Consuming a pipe body
+changes that capacity while the wrapper's allocation stays the same.
+`sbufGetAllocationCharge()` works even before pipe initialization. It runs in
+constant time without payload access, allocation or system calls. Shifts and
+consumption preserve the allocation charge until storage is replaced. Both
+charges exclude pool and queue storage, other allocator bookkeeping and kernel
+pipe memory. Neither measures process RSS.
+
+Use `bufferqueueGetCharge()` for the queue's cached total. Avoid a duplicate
+counter. A protocol may use different measures for admission and flow control.
+For example, [Mux](../protocols/mux.mdx#queue-capacity-budgets) charges retained
+capacity and uses logical queued bytes for the incoming child's FlowResume
+threshold.
+
+## Set and share limits {#shared-limits}
+
+Keep a `buffer_budget_t` at a stable address on its owning worker. The budget
+tracks used logical bytes and queue charge in constant time. Its queues and
+reservations own the accounting obligations. The budget owns no buffers, pools,
+callbacks or pressure state.
+
+Initialize both limits explicitly with `bufferbudgetInit()`. Keep them fixed
+throughout use. `SIZE_MAX` permits any representable total. Zero allows no usage
+in that dimension. A request at the exact limit succeeds. A request that would
+exceed either limit or overflow a total leaves usage unchanged. Finite charge
+bounds the number of retained buffers indirectly. Apply any job, packet, entry,
+descriptor or other resource limit separately.
+
+Initialize the final line-state object before binding any queue to its embedded
+budget. Copying an initialized object can leave the queue pointing at the old
+budget.
+
+| Operation | Preconditions and outcome |
+| --- | --- |
+| `bufferqueueTryAttachBudget()` | Start with an unbound queue. Admit its entire existing cost before publishing the binding. Refusal leaves both objects unchanged. Use for populated parser queues becoming output queues. |
+| `bufferqueueAttachBudget()` | Use when admission is guaranteed. An empty unbound queue always fits, even if other owners have filled the budget. Unexpected refusal is fatal in every build. |
+| `bufferqueueTryRebindBudget()` | Move a bound queue's cost to another live budget on the worker. Success preserves its entries, order and representations, with no callbacks or allocations. Refusal leaves both budgets and the queue unchanged. Rebinding to the same budget succeeds immediately. |
+
+An empty bound queue still refers to its budget during destruction. Rebind or
+destroy it before freeing that budget. A rebind affects only entries still in
+the queue. Popped reservations retain the original binding.
+
+## Keep active work charged {#active-reservations}
+
+`bufferqueuePopFront()` releases the entry's cost before returning the buffer.
+Use a reservation if the same budget must still cover the popped item.
+
+1. Pass an empty `buffer_budget_reservation_t` to `bufferqueuePopFrontReserved()`.
+   The cost moves from the queue to the reservation without changing aggregate
+   usage. For direct admission outside a queue, `bufferbudgetTryReserve()` creates
+   a reservation or leaves the empty record and usage unchanged.
+2. Record partial consumption before callbacks can admit more input.
+   `bufferbudgetReservationSetBytes()` reduces logical bytes and preserves the
+   original charge. `bufferbudgetReservationReduce()` requires both remaining
+   components to be no greater than their previous values.
+3. For reinsertion into a queue sharing the same budget, reconcile the reservation
+   with the actual remaining buffer cost first. `bufferqueueTryPushFrontReserved()`
+   and `bufferqueueTryPushBackReserved()` reserve entry storage and transfer the
+   cost once. Success clears the reservation. Refusal leaves the caller owning
+   both the buffer and the reservation. `bufferqueueReserveExtra()` alone
+   reserves only deque slots.
+4. When retention ends, `bufferbudgetReservationRelease()` frees the remaining
+   allowance and clears the reservation. Releasing an empty record is safe.
+   Move a live reservation by assignment followed by clearing its source.
+   Never give two owners separate authority to release the same cost.
+   Accounting underflow is fatal in every build.
+
+The [TCP adapter write queue](../protocols/adapters.mdx#tcp-adapter-write-accounting)
+shares its budget with an active WIO reservation. The adapter tracks progress
+from the WIO pending-byte count after ownership transfers. It must leave the
+buffer itself alone. Capacity stays charged until completion or terminal
+detachment.
+
+## Move or destroy a queue {#moving-a-queue}
+
+Release an empty destination's deque storage before overwriting it. Move the
+queue by assignment, including both cached totals and the binding, then
+initialize the old owner empty and unbound. Never reset a populated queue to
+erase its accounting. Release or move all active reservations separately.
+
+For a [drain on an independent line](../part3-buffers-and-padding.mdx#independent-final-fifo),
+transfer or rebind every queue and settle outstanding reservations before
+clearing the old budget's owner. Destroy all attached queues, release remaining
+reservations, then call `bufferbudgetAssertEmpty()` before clearing an embedded
+budget. Explicitly attach any recreated queues.
+
+## Verification {#verification}
+
+`waterwall.buffer_budget_unit` covers both dimensions, representability, equality,
+competing reservations and 1,025 simultaneous empty-buffer reservations. Check the
+[bufio fixtures](./buffer-containers.mdx#verification) for the corresponding
+queue operations. For a change to shared accounting, also select the affected
+consumers and their refusal or teardown paths as described in
+[Part 6](../part6-build-test-review.mdx#choosing-validation-and-regression-coverage).

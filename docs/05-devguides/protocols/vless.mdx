@@ -1,0 +1,171 @@
+---
+sidebar_position: 21
+title: "VLESS"
+description: "Handle the response header exactly once and keep each UDP datagram intact across split or coalesced deliveries."
+---
+
+# VLESS
+
+Handle the response header exactly once and keep each UDP datagram intact across split or coalesced deliveries.
+
+**Source** [`tunnels/VlessClient/common/lifecycle.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/VlessClient/common/lifecycle.c) · [`tunnels/VlessServer/common/udp.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/VlessServer/common/udp.c)
+
+**Focused tests** [`tests/unittests/tunnels/vless/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/vless/)
+
+Read [proxy startup and parser bounds](./proxy-startup.mdx), [destination preparation](./dns.mdx#client-destination-preparation-before-dns)
+and [fallback replay](./fallback.mdx) for shared obligations.
+
+## VlessClient establishment and association ownership {#vlessclient-establishment-and-association-ownership}
+
+VlessClient borrows direct TCP and UDP application lines and owns only each UDP
+application's dependent TCP carrier on the same worker. Both links are attached
+before next Init. The line role determines the VLESS command: direct lines use
+TCP, while UDP application lines route requests through their UDP carrier role.
+Keep the configured protocol selection in tunnel state; per-line state need not
+store a second copy of the role's protocol. Its first-payload batching, idle
+deadline, signal mapping and
+opaque TCP paths follow the same ownership/admission rules as TrojanClient.
+Every direct TCP Est is forwarded, including repeats; UDP carrier Est maps once
+to its application.
+
+The UDP application receives upstream payload and flow control from its previous
+tunnel. Only the carrier starts next Init, so downstream payload, Est and flow
+control enter through the carrier on the same worker.
+
+VLESS protocol readiness remains separate. The request must precede upstream body,
+but neither transport Est nor a response is required before submitting a valid
+request/body batch after Init. Downstream body waits for complete validated
+response metadata. Consuming that metadata cannot lose or reorder a coalesced TCP
+body or the first UDP frame. UDP input retains incomplete framing bytes, completes
+all ready datagrams in its active accepted batch and preserves an incomplete suffix.
+
+Record request admission before the first outward callback so nested data cannot
+send a second request or overtake it. Protocol/reentry storage is bounded; an
+otherwise-ready TCP buffer is not retained merely for Pause or Est. Direct TCP
+Pause/Resume is transparent, including duplicates, and its first-payload timer
+sends when due without waiting for Resume. The owned UDP carrier retains its
+output-pressure gate and exact-line signal mapping as described for TrojanClient.
+Close clears timer/parser/ordering state and both links before outward Finish,
+never reflects toward its sender, and leaves an owned carrier logically dead.
+
+Direct TCP permanently bypasses VlessClient only after request admission and
+complete response metadata consumption, once the outer receive batch has drained
+all retained and reentrant body input. Either protocol direction may complete
+first; neither alone permits bypass. Destroy and zero local state before clearing
+the active bit, including canceling the first-payload timer. The continuation
+after next Init must recognize state retired by nested callbacks. UDP application
+and carrier lines remain active for framing, signal mapping and owned-line cleanup.
+
+## VlessClient response transition and UDP framing {#vlessclient-response-transition-and-udp-framing}
+
+The initial request is 26 bytes for IPv4, 38 for IPv6, or 23 plus domain length,
+at most 278. Target preparation establishes a valid address and nonzero port;
+Init saves a private copy that stays the same until cleanup. The request
+encoder can assert those preconditions. Keep its checked allocation for the
+combined request and first body: an arbitrary TCP delivery can still exceed
+representable buffer geometry after adding headers and padding.
+UDP frames contain a two-byte big-endian body length and no address.
+Bodies are 0 through 65,535 bytes. Local oversized datagrams are dropped without triggering the initial request.
+An empty datagram emits a `00 00` length prefix and triggers the initial request when it is the first application
+payload. A received zero length consumes its two-byte prefix and delivers exactly one empty UDP datagram; keep the
+association open and continue parsing the next frame in order.
+This differs from [Xray's base VLESS implementation](https://github.com/XTLS/Xray-core/blob/0888beb38a9ba45440557175e71ce21cf8ba3b13/proxy/vless/encoding/addons.go), whose writers drop empty datagrams and whose reader skips zero-length frames.
+Empty-datagram delivery requires a peer that supports it; nonempty framing is unchanged.
+Empty datagrams are valid at the [UDP layer (RFC 8085 §5)](https://datatracker.ietf.org/doc/html/rfc8085#section-5).
+
+Response parsing caches at most 257 metadata bytes. Consume exactly the two fixed
+response bytes and the indicated addons before body delivery. Version must be zero;
+nonempty addons are accepted/skipped with the warning. TCP then stops
+interpreting headers; preserve a coalesced body in its representation without
+waiting for Est or building a separate ready-output queue. UDP gathers its exact
+length header and extracts one complete body at a time, including every complete
+frame in the accepted input after Pause. Retain the incomplete suffix.
+
+After response completion, nested TCP body input uses a 2 MiB logical-byte /
+8 MiB queue-charge ordering bound, including any still-local active head once.
+Publish admission before callbacks and release accounting before body transfer.
+Ready synchronous TCP forwarding does not enter that backlog.
+
+Whole suitable bodies transfer directly. Split/mixed bodies use shared exact range
+movement and preserve the returned replacement pointer, unrequested suffix and full
+onward padding. Mutate only a popped, locally owned active head. Metadata, active
+input and queued sources remain charged once until consumed.
+
+## VlessServer association and replay ordering {#vlessserver-association-and-replay-ordering}
+
+VlessServer borrows its client normal line and owns one dependent UDP backend for the initial request's fixed destination.
+Publish destination, credentials and association links before backend Init; serialize nested input behind older parser
+bytes. Hold the client across backend callbacks and each exact backend across its own callbacks. Backend death can leave
+the client alive and permit recreation; client Est is still sent only once. Settle any extracted, undelivered body if Init
+fails. Replay client receiver pressure onto new/recreated backends before delivery.
+Backend source pressure is separate from client receiver pressure. Publish the
+current backend's contribution and the emitted source hold before callbacks;
+duplicate signals do not add holds or releases. Detach clears the contribution
+before callbacks. After the old backend is logically dead, release a previously
+sent hold on a surviving client, retaining that client independently through
+notification. Resume may close the client or install a paused replacement; never
+write stale association state afterward. Client teardown and effective owner-loop
+quiescence suppress source Resume. A pending shutdown request alone leaves that
+permission release available during the admitted final turn.
+
+TCP and fallback forward every Pause/Resume transparently. Before branch selection,
+remember the latest receiver signal for replay onto the initialized branch; update
+that startup state during Init reentry so a newer Resume cancels stale Pause.
+UDP retains receiver pressure for backend recreation and response draining.
+
+Forward every same-line TCP and fallback Est promptly, including repeats.
+Map transport readiness from an owned UDP backend to its application once.
+The [first response header](#response-header) travels with the first eligible
+reply, even before Est. TCP replies drain through advisory Pause. UDP retains
+its response-pressure gate.
+
+TCP Init and unauthenticated fallback selection secure all older body/replay ownership before outward callbacks.
+Fallback restores inspected metadata before its untouched tail and gates every drain during branch Init. Delayed replay
+does not wait for Resume; the narrow source-Finish batch runs only outside Init, with the previous side already
+closed. Source-owner shutdown settles parser storage, delayed work and the owned backend while pools remain alive;
+VlessServer adds no inventory of borrowed lines. See [request storage and replay](#vlessserver-request-inspection-and-replay).
+
+Authenticated TCP on the normal next branch permanently bypasses VlessServer after
+the first response header/body handoff, once branch initialization, retained input
+and response queues have settled. Destroy
+and zero local state before clearing the active bit. Est alone or an empty reply
+does not complete this transition. Transparent TCP Resume forwarding does not
+start a reply drain or require a later permission-reconciliation step.
+Credentials already published on the line remain available to later nodes. UDP
+and fallback remain active for framing, owned-backend cleanup, branch selection
+and delayed replay.
+
+## VlessServer request inspection and replay {#vlessserver-request-inspection-and-replay}
+
+VlessServer borrows the client normal line and owns only its fixed-destination UDP backend. It caches at most 278 request
+metadata bytes, consuming only the next required field through the staged buffer reader. The first callback must contain
+17 logical bytes (version plus UUID), regardless of resident/pipe boundaries; shorter or empty input takes fallback/reject.
+Cache successful authentication. Nonzero request addons remain unsupported once their advertised bytes arrive;
+post-authentication malformed input closes rather than replays. Remove accepted metadata before body budgeting.
+
+One guarded mixed-input FIFO and popped active head preserve old body bytes across Init and nested input. TCP output
+uses a 2 MiB logical-byte / 8 MiB queue-charge upstream budget, also used for fallback.
+The response-header/reentry FIFO has its own 2 MiB logical-byte / 8 MiB queue-charge budget.
+Attach populated parser storage transactionally only when it becomes output. Parser bytes include cached metadata,
+active head and queued sources exactly once, without an output-entry limit on incomplete UDP fragments.
+
+Fallback restores all inspected bytes before untouched tails before branch Init. No drain or final batch runs inside Init.
+Zero-delay admitted handoff follows synchronous input rules; due delayed or independently retained replay does not wait for Resume.
+Sole suitable buffers transfer directly; mixed batches use exact range movement with complete ordinary fallback.
+UDP gathers exactly two length bytes and extracts 0..65,535 body bytes with full onward padding. Zero delivers exactly
+one empty datagram and leaves the association open; continue with the next frame. Body extraction leaves
+following frames untouched. Complete accepted frames continue after Pause. UDP replies prepend a two-byte length prefix;
+insufficient headroom uses shared movement, preserving any resident prefix and private body. Empty replies emit `00 00`;
+oversized local replies drop without closing the backend.
+
+### First response header {#response-header}
+
+Send the `00 00` response header exactly once, combined with
+the complete first nonempty TCP reply or first framed UDP reply in one ordinary buffer. An empty first UDP reply emits
+`00 00 00 00`, containing the response header and datagram length. VlessServer advertises four padding bytes for the response header plus the UDP
+length prefix on the first datagram. Reuse ordinary input in place when its remaining headroom fits the response header.
+Otherwise allocate a best-fit ordinary buffer with full onward pool padding and copy through shared range helpers,
+materializing any private-pipe body. For UDP the combined buffer also contains the datagram length prefix. Later replies retain their
+normal representation. Est, Resume and empty TCP input must not generate a standalone response header; no timeout or Finish
+flush emits one. There is no header-only timer. Publish the response-sent latch before the combined handoff to preserve FIFO under reentry.
+Est remains prompt and independent of reply availability and output Pause.

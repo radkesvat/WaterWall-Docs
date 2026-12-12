@@ -1,0 +1,246 @@
+---
+sidebar_position: 4
+title: "Buffer pools and receive sizing"
+description: "Selecting, sizing and recycling buffers for TCP, UDP and device I/O."
+---
+
+# Buffer pools and receive sizing
+
+Use [Part 3](../part3-buffers-and-padding.mdx#buffer-pools) for ordinary checkout
+and recycling. The pool API lives in `ww/bufio/buffer_pool.h` and its
+implementation in `ww/bufio/buffer_pool.c`. Check `ww/bufio/shiftbuffer.h`
+for representability and alignment.
+
+## Select ordinary storage {#best-fit}
+
+`bufferpoolGetBestFit()` selects the smallest ordinary tier satisfying both
+the payload and left-padding requirements. Ties favor small, then medium,
+then large. When no tier fits, it allocates a dedicated padded buffer. Splice
+checkout is always explicit.
+
+| Caller needs | API |
+| --- | --- |
+| Bounded request with proven representable geometry, including padding and alignment | `bufferpoolGetBestFit()` |
+| A computed length that may exceed supported geometry | `bufferpoolTryGetBestFit()` accepts a 64-bit length and returns `NULL` on unrepresentable geometry before allocation. |
+| Advance knowledge of the actual storage charge | `bufferpoolQueryBestFit()` predicts the same tier, payload capacity after rounding, aligned padding, allocation charge and pooled status. False leaves the output unchanged. |
+
+The query does not allocate, draw from caches or reserve storage. Its prediction
+holds while pool geometry stays fixed. Mux uses it to reserve ordinary fallback
+batches and check compaction, which requires a smaller pooled tier.
+
+A successful checkout satisfies both requested bounds. Neither allocator shrinks
+an existing buffer. Incoming or shifted buffers still require the applicable
+capacity and prepend checks. For an ordinary append that needs growth,
+use `sbufReserveSpace()` and keep the returned pointer.
+
+`sbufCreateWithPadding()` makes a separate ordinary `sbuf_t` and follows the same
+fatal heap-allocation policy as pool refill. Validate computed geometry with
+`sbufTryComputeCapacity()` before creating storage when an unrepresentable request
+must be refused locally. Destroy this direct buffer with
+`sbufDestroy()` after its last user has stopped.
+
+For materialization, request room for the complete logical payload, including
+the real prefix. Also account for any bytes already in the destination and
+the required headroom.
+Low-level conversion helpers never grow caller storage. With a 128 KiB large
+tier, 600 KiB needs dedicated ordinary storage. A 1 MiB pipe holding 20 KiB
+needs space for only its actual payload and padding. Recycling frees dedicated
+buffers above all tiers and returns healthy splice wrappers to their separate
+cache.
+
+## Pool construction and padding {#construction}
+
+Pool metadata and ordinary buffers follow the
+[fatal heap-allocation policy](../part5-tunnel-anatomy.mdx#heap-allocation-failure).
+`bufferpoolCreate()` returns `NULL` for invalid masters, sizing or geometry
+before publishing anything or installing master callbacks.
+
+Each buffer pool has large, medium and small ordinary caches backed by three
+shared ordinary masters. `bufferpoolCreate()` takes those masters in that order,
+then the ordinary cache width, large/medium/small payload capacities, the splice
+payload limit and the waiting-budget basis. Each ordinary tier must have positive
+payload capacity. Custom pools can use equal or differently ordered capacities
+and reserve different headroom per tier. New ordinary buffers have zero payload
+length. The splice payload limit and waiting-budget basis must each be in
+`[1, INT_MAX]` and stay fixed after construction. Splice caches use the shared
+bounded inventory without a separate wrapper master or constructor argument.
+
+Generic object-pool item sizes and their getter/constructor arguments use
+`size_t`, including the mutex-protected wrapper. Item size remains bounded by
+`UINT32_MAX`. Constructors reject larger requests before allocating metadata or
+installing master callbacks. Cache widths and counts retain their bounded
+`uint32_t` representation. This is separate from buffer-tier sizes and the
+16-bit headroom reservation.
+
+`bufferpoolGetSpliceBufferStorageSize()` and `bufferpoolGetSpliceBufferPadding()` expose
+the splice geometry. `bufferpoolUpdateAllocationPaddings()` accepts separate
+large, medium, small, and splice padding arguments. Global chain-padding updates cover
+all four tiers, and device pools inherit each tier's padding value from their
+worker pool. Finalize padding before creating the splice inventory or populating
+local caches. Splice padding cannot change after inventory initialization.
+
+### Device pools {#device-pools}
+
+`devicePoolCreate()` takes an explicitly supplied worker pool under exclusive
+access. It inherits the sizes and limits and applies a backend-specific minimum
+to the small tier. Padding starts at zero. During BringUp, before any I/O
+producer can run, `devicePoolUpdatePadding()` copies the four finalized padding
+values. Neither helper obtains a worker pool from thread-local identity.
+
+Private TUN readers use the packet MTU as their minimum. Linux worker readers
+use their own worker pools and a shared fragment table with detached allocations.
+Darwin receives its family prefix in separate storage. Worker GSO output and its
+exact-sized fallback have their own
+[storage allowances](./device-buffer-storage.mdx#device-receive-dispatch-storage).
+
+## Built-in payload capacities {#payload-capacities}
+
+The following capacities exclude reserved left padding.
+
+| Tier | Capacity | Use |
+| --- | --- | --- |
+| Small | 4 KiB | Initial ordinary TCP reads, small payloads and control messages |
+| Medium | 32 KiB in S1/S2, 64 KiB in M1/M2/L1/L2 | Promoted ordinary TCP reads, framing, retained queues including paused Mux children, and best-fit UDP reads |
+| Large | 64 KiB in S1/S2, 128 KiB in M1/M2/L1/L2 | Ordinary event-loop read buffers and larger working payloads |
+| Splice storage | 32 bytes of control storage | Explicit splice wrappers. Logical body size is independent of allocation size |
+| Splice payload limit | 1 MiB in every profile | Socket read limit and required new-pipe capacity |
+
+The built-in profiles enforce `0 < small <= medium <= large` at compile time.
+S1 and S2 have the same buffer sizes and different cache widths. Mux selects
+the smallest fitting ordinary tier. Its maximum 1 MiB wire payload requires
+dedicated ordinary storage in every profile. Pool sizes do not bound protocol
+frames, aggregate allocations, process memory or kernel pipe memory. Frequent
+large materializations can incur allocation and release costs.
+
+## Cache sizes and ownership {#cache-sizes}
+
+Worker and device pools use `PROPER_BUFFER_POOL_WIDTH()`. Ordinary masters
+receive twice the local width as their constructor argument. The
+constructor doubles that argument again. The table shows the resulting capacities in entries.
+
+| Profile | Ordinary local width | Each ordinary master |
+| --- | --- | --- |
+| S1 / `minimal` | 1 | 4 |
+| S2 | 4 | 16 |
+| M1 / `client` | 8 | 32 |
+| M2 / `client-larger` | 32 | 128 |
+| L1 | 64 | 256 |
+| L2 / `server` | 128 | 512 |
+
+Ordinary local pointer arrays hold twice their selected width. Recycling shrinks
+an ordinary tier once its cached count exceeds `floor(4 * width / 3)`, transferring
+up to one width of entries to its master. A full ordinary master destroys overflow.
+Active allocations are outside these cache bounds.
+
+Each tier refills at most four buffers at a time, further bounded by half the
+local cache capacity and its available slots. Pools whose previous refill batch
+was smaller than four retain that smaller batch. Cache capacities and shrink
+thresholds are independent of this refill limit.
+
+Each pool caches up to eight empty splice entries. The global master can hold
+the entire admitted inventory. Profile and detected RAM constrain the
+[inventory budget](./splice-buffers.mdx#inventory-limits).
+
+### Publishing cached entries {#cache-publication}
+
+The master mutex protects all slot access and transfers visibility and ownership.
+Relaxed reads of `len` outside the mutex provide advisory empty/full probes only.
+Terminal returns can finish outside the mutex. Release decrements of `checked_out`
+pair with acquire reads before teardown frees pool-family resources. A zero
+count does not close checkout admission. Prevent new checkouts and complete the
+owner's shutdown obligations before destroying the pool.
+
+### Prefaulting {#prefaulting}
+
+Fresh `sbuf_t` allocations with more than 2 KiB of physical buffer storage,
+including reserved left padding and alignment rounding but excluding the header,
+are prefaulted in `shiftbuffer.c`. Release builds write volatile zero bytes at
+4096-byte strides and at the final byte, covering trailing unaligned pages.
+The Debug diagnostic fill touches every page. This relies on a minimum page
+size of 4096 bytes and requires no OS query.
+
+This applies to newly allocated pool buffers, dedicated buffers and replacement
+allocations during growth. Pool checkout and recycling do not repeat the writes.
+Splice wrappers use only their physical padding and control-storage size, never
+their logical pipe payload size. Callers must still initialize payload bytes
+before use. Prefaulting can shift first-write page faults into allocation and
+populate unused capacity. It neither pins memory nor guarantees a speedup.
+
+## Recycling and splice checkout {#recycling}
+
+`lineGetBufferPool()`, `getWorkerBufferPool()` and `getCurrentWorkerBufferPool()`
+expose all tiers, including `bufferpoolGetMediumBuffer()` and
+`bufferpoolGetSpliceBuffer()`. Use the accessor appropriate to the
+[worker context](../runtime/workers.mdx#choosing-a-worker-context-helper).
+`lineReuseBuffer()` and `reuseBuffer()` use `bufferpoolReuseBuffer()`.
+Ordinary recycling clears flags and length.
+
+Splice recycling discards any real prefix and private-pipe body before resetting
+`capacity = initial_headroom + SPLICE_BUFFER_STORAGE_SIZE` and
+`data = head + initial_headroom`. Healthy inventory buffers keep their pipe
+and representation flags. Resetting fields alone cannot drain a pipe.
+
+`bufferpoolGetSpliceBuffer(pool)` obtains a complete entry from a cache, the
+shared master or bounded lazy growth. Pool bypass skips local caching and still
+uses the shared inventory. Check for `NULL` before accessing the result.
+Exhaustion and kernel refusal report `ENOBUFS`. Unsupported builds report
+`ENOSYS`. Use [ordinary receive fallback](./splice-buffers.mdx#socket-read-results)
+where possible. Only checkout or refill grows the inventory. Returning a
+healthy pipe never creates, resizes or closes it.
+
+`sbufCreateSplice(pad_left)` makes an unmanaged empty wrapper with 32 bytes of
+control storage regardless of CPU cache-line size, plus padding rounded up to
+32 bytes. Only `kSbufFlagSplice` is set. The wrapper starts without a pipe.
+`sbufDestroy()` physically frees this unmanaged allocation.
+
+## Ordinary TCP and UDP receive sizing {#ordinary-tcp-and-udp-receive-sizing}
+
+### Adaptive TCP reads {#tcp-read-tiers}
+
+Buffered reads require a loop with a buffer pool. An ordinary TCP read starts
+with the smallest pooled buffer that has the large tier's reserved left padding
+or more. A full read promotes the next read to the next larger eligible capacity,
+up to the current pool's large capacity.
+
+The WIO keeps its receive size across short reads and read stop/start. Adopting
+a new descriptor resets it. NIO and IOCP update the size before invoking the read
+callback, so a callback can restart reading with the promoted size. Loop wakeups
+request a buffer separately for the eventfd counter or wake byte.
+
+NIO calls `recv()` with the selected buffer's full writable payload capacity,
+without first querying `FIONREAD`. A receive may return fewer bytes than the
+capacity. Remaining stream bytes stay queued for later reads. Its actual return
+value determines the published length, and zero confirms TCP EOF. Buffer capacity
+does not define TCP application message boundaries.
+
+Splice-enabled TCP receives retain their independent splice limit and use a large
+ordinary buffer on checkout refusal, `EAGAIN` or zero progress.
+Neither successful splice reads nor these fallbacks advance the ordinary tier.
+Disabling splice resumes the saved ordinary tier. Read stop/start and splice mode
+changes do not reset it.
+
+### Linux NIO UDP reads {#udp-read-hints}
+
+On Linux, UDP uses `FIONREAD` as an allocation hint for the full size of the next
+datagram, not the sum of queued packets. `bufferpoolGetBestFit()` requests that
+complete size. It can select a larger tier or dedicated storage if the datagram
+exceeds a custom pool's large tier. Each receive still delivers one datagram.
+The socket has one serialized reader between the query and receive.
+
+UDP best-fit reads request at least the large tier's reserved left padding, so
+a smaller tier with insufficient padding is ineligible. A failed or zero size
+query falls back to a large-buffer receive. A zero hint can indicate an empty UDP
+datagram or transient readiness. The actual receive
+result determines the published length, and Linux UDP truncation detection
+still drops incomplete datagrams.
+
+TunDevice uses its separate raw-IP/GSO reader and buffer sizing. Other socket
+types follow their own allocation policy.
+
+## Verification {#verification}
+
+Use `waterwall.buffer_pool_best_fit_unit` for selection, predictions, padding
+and geometry, including recycling through a different pool.
+`waterwall.buffer_pool_thread_transfer_unit` covers exclusive pool handoff
+after joining the previous owner. For splice changes, select the
+[splice fixtures](./splice-buffers.mdx#verification) and affected consumers.

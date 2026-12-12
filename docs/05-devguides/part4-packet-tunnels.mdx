@@ -8,176 +8,114 @@ description: "Packet-line semantics, pure packet tunnels, packet/stream bridges,
 Documentation version: 173
 -->
 
+import Anchor from '@docusaurus/Link'
+
 # Part 4: Packet Lines & Packet Tunnels
 
-WaterWall handles layer-3 packet flows (TUN devices, WireGuard-style paths, raw
-packet processing) as well as ordinary streams. The packet model reuses the
-`line_t` type but applies a **completely different lifecycle**. Treating a packet
-line like a per-connection line is one of the most damaging mistakes you can make
-in this codebase.
+A packet line carries many independent packets through one worker's part
+of a chain. A normal line can close while the worker keeps processing packets.
+Before changing a callback, identify **which line it receives, who owns it
+and which direction the callback travels**.
 
-Read this part before touching anything under a layer-3 node. Source of truth:
-`ww/net/chain.c`, `ww/net/packet_tunnel.c`, `ww/net/line.h`, and the packet
-tunnels themselves.
+Read this chapter for layer-3 work. Compare the contract with
+`ww/net/chain.c`, `ww/net/packet_tunnel.{h,c}`, `ww/net/line.h`,
+`ww/net/tunnel.h` and the target and neighboring tunnels.
 
-## Reading path
+## Reading path {#reading-path}
 
-- [Packet ownership and runtime Finish](#what-a-packet-line-is)
-- [Choose the packet-tunnel or bridge role](#two-kinds-of-packet-tunnels)
-- [Initialization and paired callback directions](#packet-line-initialization)
-- [Device, checksum and fragment reference](#device-implementation-boundaries)
-- [Packet validation](#testing-packet-tunnels)
+- [Identify the line and its owner](#what-a-packet-line-is)
+- [Choose a Finish handler](#runtime-finish-on-a-packet-line)
+- [Select a constructor](#two-kinds-of-packet-tunnels)
+- [Queue Init before packet delivery](#packet-line-initialization)
+- [Trace both directions](#paired-tunnel-direction-the-pingclient--pingserver-rule)
+- [Handle checksum requests](#packet-checksum-repair-boundaries)
+- [Find a device or packet format contract](#device-implementation-boundaries)
+- [Check the change](#rules-for-packet-oriented-changes-summary)
 
-## What a Packet Line Is
+## What a packet line is {#what-a-packet-line-is}
 
-A packet line is a real `line_t`, but unlike a connection line it is:
+When `contains_packet_node` is set, `tunnelchainFinalize()` creates one
+persistent packet line per worker with `lineCreateForWorker(0, tc->line_pools, i)`.
+Use `tunnelchainGetWorkerPacketLine(chain, wid)` to retrieve it.
+Only `tunnelchainDestroy()` calls `lineDestroy()` on that line, during chain
+teardown. Runtime code must never destroy it or expect a replacement after
+`Finish`.
 
-- allocated **once per worker** for any chain that contains a layer-3 node,
-- **shared** by every packet that worker processes,
-- **not** tied to a TCP/UDP connection lifecycle,
-- **not** closed during normal runtime,
-- destroyed only when the **chain itself** is destroyed.
+`tunnelchainIsWorkerPacketLine(chain, line)` compares the actual pointer
+with the chain's slot for the line's worker. A worker ID or the presence of
+a packet node in the chain cannot establish this identity.
 
-"Worker-owned" here means persistent, worker-local packet-pipeline state. It
-does not make a node on the left or right its connection owner. Normal lines
-created inside a packet chain, including WireGuardClient's owned carrier lines,
-still belong to their exact creators and close normally. Classify the actual
-`line_t`, not just its worker
-ID or whether the chain contains packet nodes.
+### Normal companions remain normal lines {#normal-companions-remain-normal-lines}
 
-The source is explicit. In `tunnelchainFinalize()` (`ww/net/chain.c`), when the
-chain contains a packet node, one packet line is created per worker (abridged here
-without the surrounding pool cleanup):
+Apply the [normal-line Finish contract](./part2-lines-and-callbacks.mdx#synchronous-normal-line-finish)
+to every normal line, including those created inside a packet chain.
+Trace its creator before choosing how to close it.
 
-```c
-line_t **packet_lines = memoryAllocate(sizeof(*packet_lines) * tc->workers_count);
-// ... create and validate every worker's line pool ...
-tc->packet_lines = packet_lines;
+| Node | Normal line | Ownership evidence |
+| --- | --- | --- |
+| `PacketsToConnection` (PTC) | Owns each generated TCP or UDP service line. | `tunnels/PacketsToConnection/common/tcp.c` and `udp.c` call `lineCreate()`. |
+| `ConnectionToPackets` (CTP) | Borrows the incoming line. Owns the corresponding stack resources. | `tunnels/ConnectionToPackets/upstream/fin.c` detaches the flow. |
+| `PacketsToStream` | Owns its stream line. | `tunnels/PacketsToStream/common/helpers.c` creates the stream on the packet worker. |
+| `StreamToPackets` | Borrows the stream and maintains its parser. | `tunnels/StreamToPackets/upstream/fin.c` unregisters the borrowed stream. |
+| `WireGuardClient` | Owns its carrier on worker 0. | `tunnels/WireGuardClient/common/carrier.c` creates the carrier. |
+| `WireGuardServer` | Borrows ingress lines. PTC owns any connection-mode inner normal lines. | `tunnels/WireGuardServer/upstream/fin.c` detaches the borrowed ingress. |
 
-for (wid_t i = 0; i < tc->workers_count; i++)
-{
-    if (tc->contains_packet_node)
-    {
-        packet_lines[i] = lineCreateForWorker(0, tc->line_pools, i);
-    }
-}
-```
+Detach flow publication and queued work before closing. Independent protocol
+or OS cleanup must never read a retired line's state. The chain keeps the
+packet line alive through every normal-line close.
 
-And they are torn down only in `tunnelchainDestroy()`:
+## Packet lines are shared worker state {#packet-lines-are-shared-worker-state}
 
-```c
-for (uint32_t i = 0; i < tc->workers_count; i++)
-{
-    if (tc->packet_lines && tc->packet_lines[i])
-    {
-        lineDestroy(tc->packet_lines[i]);
-    }
-}
-```
+Use a packet line's slot for worker-local scratch or a bridge's worker-local
+state. `routing_context.src_ctx` and `routing_context.dest_ctx` can change with
+the next packet, including on reentry. A packet line cannot identify a
+particular peer, flow or session. Give a flow that needs its own lifecycle a
+normal line behind the packet side.
 
-Reach a worker's packet line with `tunnelchainGetWorkerPacketLine(chain, wid)`.
+Each ordinary packet carries checksum repair intent on its own `sbuf_t`.
+Keep queued, copied and retained packets independent.
 
-:::danger Never destroy a packet line at runtime
-Do not call `lineDestroy()` on a packet line during normal operation, and never
-design logic that expects packet lines to be recreated on `Finish`. Packet
-adapters such as `TunDevice` assert in debug builds that the packet line is still
-alive after forwarding a packet. If your change can let a
-packet line die at runtime, that is almost certainly a bug.
-:::
+## Runtime `Finish` on a packet line {#runtime-finish-on-a-packet-line}
 
-### Normal companions remain normal lines
+Classify the handler for the **received line and direction**. An endpoint
+can play a different role on its opposite side. All three actions below
+preserve the chain-owned line.
 
-The [synchronous normal-line Finish rule](./part2-lines-and-callbacks.mdx#synchronous-normal-line-finish)
-does not turn a persistent packet slot into a connection. Trace each bridge's
-creation site: PacketsToConnection owns its generated normal service lines,
-ConnectionToPackets borrows its incoming normal lines, and WireGuardClient owns
-its normal carrier. Their exact normal-line close obligations still apply when
-the other side is packet-oriented. Detach per-flow publication and queued work
-before closing; independently retained protocol or OS cleanup must not read the
-retired normal slot. Never destroy the worker packet line to settle that flow.
+| Role | When it applies | Action |
+| --- | --- | --- |
+| [Lifecycle anchor](#category-1--packet-lifecycle-anchor-reject-impossible-close) | No valid path can finish this packet role. | Log the violation with `LOGF` and call `abortProgramNow(1)`. |
+| [Transparent transform](#category-2--transparent-middle-transform-forward-lifecycle) | The node transforms payload and the lifecycle continues. | Forward in the received direction. |
+| [Terminal absorber](#category-3--intentional-terminal-absorber-handle-locally-and-document) | A legitimate close reaches the end of the path. | Stop work for that side and document why no onward callback is owed. |
 
-## Runtime `Finish` on a Packet Line
+### Lifecycle anchors {#category-1--packet-lifecycle-anchor-reject-impossible-close}
 
-[Part 2](part2-lines-and-callbacks.mdx) requires an owner's `Finish` handler for a
-**normal** line to return with `! lineIsAlive(line)`. **Packet lines are excluded
-from that postcondition, without exception.** A packet line is owned by the chain,
-not by any tunnel, and `tunnelchainDestroy()` is the only place that may ever
-destroy it. That part is absolute: whatever else your handler does, it must never
-call `lineDestroy()` on a packet line.
+`TunDevice` and `RawSocket` use `packettunnelConfigureLifecycleAnchor()`
+in their constructors. The shared implementation in `ww/net/packet_tunnel.c`
+installs fatal Finish handlers for both directions. The tunnel must reserve
+zero line-state bytes and place `packet_lifecycle_anchor_t` at offset zero
+in tunnel state. Check the configuration result in the constructor, then check
+`packettunnelLifecycleAnchorBind()` after chaining. `packettunnelLifecycleAnchorPublish()`
+checks the exact packet line, holds a reference during publication and
+requires the line to remain alive on return.
 
-What a `Finish` on a packet line *means*, though, depends entirely on the hop that
-receives it, the direction it arrived from, and the role that handler plays.
-There are three categories. Chain position is useful context, but it is not
-enough by itself to select one.
+Other anchors include the upstream packet sides of `PacketsToConnection` and
+`PacketsToStream`, the downstream packet sides of `ConnectionToPackets` and
+`StreamToPackets`, `PacketSplitStream`, the packet modes of `TesterClient`
+and `TesterServer`, and the packet-line role of `WireGuardServer`.
 
-### Category 1 — packet-lifecycle anchor: reject impossible close
+### Transparent transforms {#category-2--transparent-middle-transform-forward-lifecycle}
 
-A packet adapter or bridge may anchor the worker's packet-pipeline state on the
-packet line and have no notion of that role closing. Here “adapter” means a
-packet-pipeline boundary or lifecycle endpoint, **not** a tunnel that owns the
-`line_t`. Nothing in a correct chain finishes that exact role, so a `Finish`
-arriving in that handler and direction means a neighbour broke the contract:
+Relay `Init`, `Est`, `Pause`, `Resume` and `Finish` in the received direction
+when the transform has no local obligation. For an adjacent hop use
+`tunnelNextUpStream*` or `tunnelPrevDownStream*`. For a selected branch use
+[resolved-target dispatch](./part2-lines-and-callbacks.mdx#dispatch-through-helpers).
+Never reflect an event to its sender.
 
-- **never** call `lineDestroy()`;
-- **fail loudly** — `LOGF(...)` then `abortProgramNow(1)`, the project's
-  packet-line contract-violation policy;
-- never convert it into normal connection teardown;
-- leave the real destruction to `tunnelchainDestroy()`.
-
-That is exactly what the anchoring adapters do:
-
-```c
-void tundeviceTunnelDownStreamFinish(tunnel_t *t, line_t *l)
-{
-    discard t;
-    LOGF("TunDevice: unexpected downstream Finish on worker packet line %u", (unsigned int) lineGetWID(l));
-    abortProgramNow(1);
-}
-```
-
-Examples include `TunDevice` and `RawSocket`; the upstream packet sides of
-`PacketsToConnection` and `PacketsToStream`; the downstream packet side of
-`StreamToPackets`; `PacketSplitStream`; the packet modes of `TesterClient` and
-`TesterServer`; and the packet-line role of `WireGuardServer`. These are
-per-handler classifications, not labels for the whole tunnel: the same bridge
-may own normal lines on its other side and close those normally.
-
-`tests/unittests/tunnels/abort/tunnels_abort_runtime_test.c` proves the covered anchoring calls
-do not return.
-
-### Category 2 — transparent middle transform: forward lifecycle
-
-A middle tunnel that transforms packet payloads does not thereby own or terminate
-the line lifecycle. It must forward `Init`, `Est`, `Pause`, `Resume`, `Finish`,
-and any other callback unrelated to its transform in the same direction:
-
-- upstream callbacks continue with `tunnelNextUpStream*`;
-- downstream callbacks continue with `tunnelPrevDownStream*`;
-- a received callback is never reflected toward its sender.
-
-Layer 3 has no per-connection TCP window, but that does not erase local scheduling
-or queue pressure. Packet/stream bridges and active packet producers still follow
-[Part 2's flow-control roles](./part2-lines-and-callbacks.mdx#flow-control-roles-and-admission).
-Transparent packet transforms relay signals. A local Pause originator combines
-its hold with received pressure for the same producer; a documented packet
-endpoint may absorb signals. Keep packet loss/admission policy explicit and never destroy the
-persistent packet line to implement per-flow pressure handling.
-
-`PingClient`, `PingServer`, `Ping6Client` and `Ping6Server` inherit these lifecycle pass-throughs from
-`packettunnelCreate()`. Payload support
-is a separate contract: all four Ping/Ping6 endpoints require the chain's exact worker
-packet line for buffer ownership and worker validation. Their supported edge
-orders are:
-
-```text
-TunDevice -> PingClient -> RawSocket
-RawSocket -> PingServer -> TunDevice
-```
-
-An ordinary normal-line topology such as
-`UdpListener <-> PingServer <-> UdpConnector` is therefore not a supported Ping
-composition. `packettunnelCreate()` keeps standard lifecycle pass-throughs,
-but an implemented payload handler may still enforce a stricter packet-line role.
+A local Pause originator combines its own holds with received pressure for
+that producer. Bridges and active producers retain [their own admission and
+pressure limits](./part2-lines-and-callbacks.mdx#flow-control-roles-and-admission).
+A documented endpoint can absorb pressure. Preserve the packet drop policy
+when a flow or queue is full.
 
 #### Replies produced after forwarding {#replies-produced-after-forwarding}
 
@@ -190,13 +128,9 @@ the path while the worker packet line stays alive. In either `Finish` handler,
 received direction. After the handoff confirms the line is alive, the pending
 callback emits its reply only if `tunnelIsActiveForLine(t, line)` is still true.
 
-### Category 3 — intentional terminal absorber: handle locally and document
+### Terminal absorbers {#category-3--intentional-terminal-absorber-handle-locally-and-document}
 
-A packet line is still a `line_t`, and a chain may legally terminate one at a
-packet-capable terminal adapter. That adapter borrows the packet line without
-owning it and may close its own side for a documented reason.
-
-One shipped example is an active `BlackHole` behind `PacketGenerator`:
+Consider an active `BlackHole` behind `PacketGenerator`.
 
 ```text
 PacketGenerator ──(worker packet line)──> BlackHole(mode=active)
@@ -211,7 +145,7 @@ that worker's timer and send loop because receiving `Finish` permanently closes
 the upstream destination.
 
 An adapter that requires normal connection lines is not a packet-line terminal.
-`UdpConnector` is layer-4-only: a packet path must use
+`UdpConnector` requires layer 4. A packet path can use
 `PacketGenerator -> PacketsToStream -> UdpConnector`, with `StreamToPackets` on the
 receiving side when the payload returns to layer 3. The bridge owns the normal
 line and handles its recreation without closing the persistent packet line.
@@ -219,261 +153,83 @@ line and handles its recreation without closing the persistent packet line.
 This classification is directional. `PacketGenerator` downstream is an absorber,
 while its upstream handler remains fatal because the chain head has no `prev`
 that could legally send it a callback. `PacketCounter` is another intentional
-absorber: it owns no per-line state, may terminate either end of a chain, and
+absorber. It owns no per-line state, may terminate either end of a chain, and
 reports completion through its timer and report path rather than `Finish`.
-Its required `protocol-number` selection controls per-source/protocol counters;
+Its required `protocol-number` selection controls per-source/protocol counters.
 `expected-packets-per-ip` applies to each selected protocol, while all matched
 arrivals remain counted even when they exceed that expectation. `ALL` selects
 protocol numbers 0–254, matching `PacketGenerator`.
 
-Propagate the close, release what you own, report a violation — or state in the
-handler that you own no per-line state and have no onward direction, so absorbing
-the close really is the whole job. A body that is nothing but `discard` statements
-does not distinguish the last case from a bug.
+`BlackHole` itself is a terminal sink that borrows every line. Document
+intentional absorption in the handler, including any timers or other work
+that must stop. A sequence of `discard` statements alone gives no rationale.
 
-The legitimate absorbers today are `BlackHole` (a chain-end sink that borrows
-every line), `PacketCounter` (a chain end that reports by timer and file), and
-`PacketGenerator` downstream (Category 3 above).
+### Dual-role handlers must check the exact role first {#dual-role-handlers-must-check-the-exact-role-first}
 
-Review each `tunnels/*/{upstream,downstream}/fin.c` against its exact line role.
-An intentional no-op needs a written rationale in the handler; runtime tests
-must cover the propagation or owner close required by nonterminal handlers.
+First check packet identity. Then handle each normal line according to
+its creator. For example, the upstream Finish handler of `WireGuardServer`
+rejects a packet-line close and detaches the borrowed normal ingress locally.
+There is no onward side on that normal line. By contrast, the downstream
+handler of `PacketsToStream` must check that the normal line is its attached
+stream and destroy that stream before scheduling a replacement.
 
-So the question to ask is never only “is this a packet line?” or “is this tunnel
-at a chain end?” It is **“what role does this exact handler and direction play,
-what does the tunnel keep on this line, and who is still waiting on it?”**
+Document these decisions at the handler and cover each role and direction
+with a regression test.
 
-### Dual-role handlers must check the exact role first
+## Two kinds of packet tunnels {#two-kinds-of-packet-tunnels}
 
-Some nodes see **both** a persistent packet line and normal lines they own. The
-handler must decide which one it was given before doing anything:
+Choose the constructor from the state and callbacks the node needs.
+Use the actual line identity for runtime decisions.
 
-- `WireGuardClient` owns one normal carrier on worker 0 and accepts persistent
-  worker packet lines on its inner side. `WireGuardServer` borrows ingress normal
-  lines and publishes inner packet lines. Only PTC creates/destroys connection-mode
-  inner normal lines. Packet-line Finish is fatal; carrier Finish is local.
-- `PacketsToStream` and `PacketsToConnection` anchor bridge state on the packet
-  line while owning the normal lines they create behind it.
+### Pure packet tunnels with `packettunnelCreate()` {#1-pure-packet-tunnels-packettunnelcreate}
 
-Use the chain to identify the role — never a name or a guess:
+`IpOverrider`, `IpManipulator`, `PingClient` and `PingServer` use this
+constructor. It requires `lstate_size == 0` and returns `NULL` for nonzero
+line state or invalid state geometry. Check the result before assigning
+callbacks or using tunnel state. Heap allocation follows the
+[fatal policy](./part5-tunnel-anatomy.mdx#heap-allocation-failure).
 
-```c
-if (tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l))
-{
-    LOGF("MyNode: unexpected Finish on worker packet line %u", (unsigned int) lineGetWID(l));
-    abortProgramNow(1);
-}
-/* from here on this is a normal line: apply the Part 2 owner postcondition */
-```
+Override both payload callbacks. Their defaults log a fatal error and call
+`abortProgramNow(1)`. Lifecycle defaults forward in both directions, including
+upstream `Est` and downstream `Init`, which ordinary `tunnelCreate()` rejects.
+Override these defaults where the handler needs to anchor, absorb or perform
+local work before forwarding.
 
-Any intentional classification that differs by line role or direction must be
-documented at the handler and covered by a regression test.
+A zero-sized slot alone says nothing about permitted payloads.
+`kNodeLayerAnything` nodes can also handle normal lines. Ping and Ping6
+payload handlers require an exact worker packet line, so a normal-line
+`UdpListener -> PingServer -> UdpConnector` chain is unsupported.
 
-## Packet Lines Are Shared Worker State
+### Bridges and mixed line roles with `tunnelCreate()` {#2-packet-line-anchored-bridges-tunnelcreate}
 
-Because one packet line serves many unrelated packets on a worker, anything stored
-on it is **worker-local scratch state**, not per-connection identity. Be
-especially careful with:
+Use `tunnelCreate()` where the node needs per-line state. A bridge
+may store its worker-local state on the packet line, keep a parser on
+each normal line, or do both. `WireGuardServer` reserves
+`sizeof(server_line_t)` for the borrowed ingress role even though its
+inner output is packet-oriented. `PacketSplitStream` splits packet
+traffic across stream paths. For lwIP bridge state and worker placement
+see [PTC and CTP ownership](./packets/lwip.mdx#packetconnection-bridge-ownership).
 
-- `routing_context.src_ctx` and `routing_context.dest_ctx`
-- any tunnel line state stored on the packet line
-
-These fields are overwritten packet-to-packet. Do **not** treat them as a stable
-peer, flow, or session. If you store state on a packet line, that state must make
-sense as one of:
-
-- per-worker state,
-- packet-pipeline scratch state,
-- bridge state anchored to the worker packet side.
-
-Checksum repair intent belongs to each ordinary packet's `sbuf_t`, not the
-shared line. Queued, duplicated and retained packets carry independent requests,
-including during reentrant callbacks on the same worker.
-
-If you need real per-flow or per-connection lifecycle behind packet traffic,
-**create normal lines behind the packet side** — do not try to make the packet
-line behave like a connection.
-
-## Two Kinds of Packet Tunnels
-
-Not every tunnel that touches packet lines is the same kind of tunnel. There are
-two distinct categories, and they have different rules.
-
-### 1. Pure Packet Tunnels (`packettunnelCreate`)
-
-Some tunnels are created with `packettunnelCreate()` instead of `tunnelCreate()`.
-From `ww/net/packet_tunnel.c`:
-
-```c
-tunnel_t *packettunnelCreate(node_t *node, size_t tstate_size, size_t lstate_size)
-{
-    if (UNLIKELY(lstate_size != 0))
-    {
-        return NULL; // pure packet tunnels have no per-line state
-    }
-
-    tunnel_t *t = tunnelCreate(node, tstate_size, 0);
-    if (! t)
-    {
-        return NULL; // invalid or overflowing state size
-    }
-
-    // ... explicitly installs upstream Est and downstream Init forwarding ...
-    // ... installs mandatory packet-payload defaults ...
-    return t;
-}
-```
-
-Key facts:
-
-- `packettunnelCreate()` **requires `lstate_size == 0`** and returns `NULL` when
-  that contract or state-size validation fails. Heap allocation follows the
-  [fatal policy](./part5-tunnel-anatomy.mdx#heap-allocation-failure). Pure packet tunnels
-  have no per-line state, and their constructors must check the result before
-  assigning callbacks or accessing tunnel state.
-- They are expected to **override the packet payload callbacks**.
-- The default payload callbacks are intentionally invalid: they call `LOGF(...)`
-  and `abortProgramNow(1)`, so they crash loudly if you forget to override them:
-
-```c
-static void packettunnelDefaultUpStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
-{
-    LOGF("Unexpected call to default up stream payload for a packet tunnel, "
-         "this function must be overridden");
-    abortProgramNow(1);
-}
-```
-
-- `Init`, `Est`, `Pause`, `Resume`, and `Finish` use same-direction lifecycle
-  pass-throughs. `packettunnelCreate()` explicitly installs upstream `Est` and
-  downstream `Init` forwarding because `tunnelCreate()` rejects those events.
-  An individual tunnel overrides one when its handler role requires an
-  anchoring rejection, local handling before forwarding, or an intentional
-  terminal absorption as classified above.
-
-Examples: `IpOverrider`, `IpManipulator`, `PingClient`, `PingServer`,
-`WireGuardServer`.
-
-For pure packet tunnels:
-
-- Do not add connection-style line lifecycle logic casually.
-- `lstate_size == 0` does **not** mean "packet lines only". A
-  `kNodeLayerAnything` packet tunnel also carries normal connection lines.
-- Some default callbacks deliberately abort; know which ones you must override.
-
-### 2. Packet-Line Anchored Bridges (`tunnelCreate`)
-
-Other tunnels are ordinary `tunnelCreate()` tunnels that **use the worker packet
-line as an anchor** for worker-local bridge state. They cross the boundary between
-packet-oriented runtime and connection-oriented runtime.
-
-Examples and what they anchor:
-
-| Bridge | Role |
-| --- | --- |
-| `PacketsToStream` | packet line to a worker-local stream-facing line; stores that line and a read buffer |
-| `StreamToPackets` | borrowed stream lines to packet lines; each stream has a parser, with a shared source registry and per-flow return-carrier selection |
-| `PacketsToConnection` | packet traffic to lwIP to normal WaterWall connection lines behind the packet side |
-| `PacketSplitStream` | splits packet traffic across stream paths |
-
-State stored on a packet line is worker-local bridge state, not per-connection state.
-If you need closable per-connection behavior behind packet traffic, create or
-manage normal lines behind the packet line instead of closing the packet line.
-
-### Stream/packet bridge flow control
+### Stream and packet bridge flow control {#streampacket-bridge-flow-control}
 
 `PacketsToStream` owns its normal stream lines and keeps its bridge state on each
 worker packet line. `StreamToPackets` borrows normal stream lines and stores its
-parser state on those lines; its packet lines are forwarding targets. Both are
-endpoints for the exact lines they join. Neither may use permanent tunnel bypass:
-payload still requires IPv4 boundary parsing, carrier ownership and
-mapping between different line identities.
+parser state on those lines. Its packet lines are forwarding targets. Both are
+endpoints for the exact lines they join. Neither may use permanent bypass.
+They must parse IPv4 boundaries, track carrier ownership and map payloads
+between different line identities.
 
 Keep their endpoint Pause state. `PacketsToStream` maps stream pressure to the
 packet source and drops additional packets while paused. `StreamToPackets`
 excludes a paused carrier from return selection and drops return packets if no
 eligible carrier remains. Repeated notifications are idempotent, not counted
-holds. Sensitive-mode Ping and Pong may cross Pause; they do not release ordinary
+holds. Sensitive-mode Ping and Pong may cross Pause. They do not release ordinary
 packet admission or suspend the Pong deadline.
 
-`StreamToPackets` detaches the old source's stream entries and takes one
-reference per evicted line under the registry lock. A stream owner may finish
-its detached line before the eviction post. An accepted post transfers the
-reference to the task or its cancellation callback. On refusal the caller keeps
-it through recovery. Delivery skips an already-finished line. Return writes
-retain the selected stream identity and generation, so old writes cannot follow
-a later stream from the same IP.
+[Carrier selection, heartbeats and replacement](./packets/stream-bridges.mdx)
+describe how to preserve pressure and arrival order if a stream disappears.
 
-`PacketsToStream` tracks one outstanding Ping per worker. Arm its reply timer
-before handing off the Ping and publish a fresh monotonic deadline at handoff,
-before a synchronous Pong or Finish can arrive. A matching Pong must be
-processed before that deadline. An early timer wake rechecks the current wait
-and rearms for the remaining time if needed. Expiry retires only the owned
-normal stream line and preserves the worker packet line for its replacement.
-
-After creating a live, unpaused stream line, `PacketsToStream` sends packet-side
-Resume so a Pause from an earlier carrier cannot strand the packet producer.
-Replacement Init must settle first; a Pause during Init prevents that release.
-If creation happened while handling a packet or heartbeat, settle that buffer
-before Resume can reenter and release more input. Reset, failed Init and shutdown
-do not send a recovery Resume.
-
-A downstream Finish must target the attached normal stream. It clears that
-stream's state and destroys the stream before queuing its replacement in the same
-worker FIFO as packet deliveries. A packet queued after the replacement can use
-the new stream once Init succeeds and the stream is unpaused.
-
-We accept the extra retry path to preserve that ordering. Using `wloopDefer` for
-every replacement would let a later packet run first and be dropped while the
-stream is missing. If the FIFO post is refused while normal admission is open,
-the replacement has no place in that queue. An intervening packet or heartbeat can
-create the stream first. Otherwise, `wloopDefer` retries creation on a later turn
-so a paused producer can recover even with heartbeats disabled and no further
-packets. Worker quiescence cancels the retry.
-
-A Finish targeting the packet line is fatal. If the owner loop has closed
-normal admission, final packet payload can use a still-attached stream.
-Once that stream closes, late packet payload is recycled without creating a
-replacement or restoring parser state that worker Stop already released.
-
-### Obfuscator stream and packet roles
-
-ObfuscatorClient encodes upstream and decodes downstream. ObfuscatorServer
-decodes upstream and encodes downstream, so framed traffic arriving through a
-server-side TcpListener is unwrapped before forwarding to the next application
-node. Bridge reverses callback direction; two transport-at-next Bridge legs use
-the Client role. Shared codec operations make no tunnel callbacks; wrappers keep
-same-direction publication and the exact line's lifecycle obligations.
-
-With `tls_record_header` enabled, ObfuscatorClient and ObfuscatorServer reserve
-normal-line receive state through `tunnelCreate()`. Both supported Init directions
-initialize that state before forwarding; upstream Est remains pass-through.
-Exact worker packet lines bypass this state and preserve one-packet/one-record
-validation, checksum requests, and oversized-datagram drops. Packet Finish remains
-same-direction forwarding and never destroys the packet line.
-
-Ordinary stream deliveries split into records with at most 65,535 body bytes.
-XOR and skip operate per record. One encoded aggregate is sent per delivery;
-complete received records become one decoded aggregate, with partial tails kept
-for later input. Receive retention is bounded by 2 MiB plus one maximum wire record
-(65,540 bytes), for a fixed total of 2,162,692 bytes. This is independent of
-pool sizes, RAM profile and splice settings.
-Pause/Resume use transparent defaults in both directions, including repeats.
-Complete records decode into the current aggregate without waiting for Resume;
-only an incomplete suffix remains in the read stream. XOR and record processing
-remain necessary for every payload, so these nodes do not permanently bypass.
-Aggregate
-transformation follows [Part 2's FIFO and advisory Pause rules](./part2-lines-and-callbacks.mdx#flow-control-roles-and-admission).
-Malformed records and overflow close the borrowed normal line through its owner.
-Record the Init source direction before forwarding. Error close destroys local
-state, finishes the opposite side, then the still-live source side while holding
-a line reference. This supports both upstream and downstream Init without
-destroying a right-side owner's line before left-side cleanup. Received Finish
-releases state and continues only away from its sender.
-
-## Packet-Line Initialization
-
-Packet lines are initialized differently from connection lines.
+## Packet-line initialization {#packet-line-initialization}
 
 During startup, NodeManager queues one upstream `Init` per worker for **each
 chain head whose outgoing edge resolves to layer 3**. This also applies when
@@ -491,52 +247,25 @@ packet-side consumers on each worker. For example, `StreamToPackets` queues
 that work from its own `onStart()` and the worker delivers `Init` when its loop
 starts.
 
-```c
-static void streamtopacketsQueueWorkerPacketInit(void *worker, void *arg1, void *arg2, void *arg3)
-{
-    discard worker;
-    discard arg2;
-    discard arg3;
-
-    tunnel_t *t = arg1;
-    line_t   *l = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), getCurrentWorkerWID());
-
-    if (UNLIKELY(! lineCallWithRef(l, tunnelNextUpStreamInit, t)))
-    {
-        LOGF("StreamToPackets: worker packet line died during packet-side init");
-        abortProgramNow(1);
-    }
-}
-
-void streamtopacketsTunnelOnStart(tunnel_t *t)
-{
-    for (wid_t wi = 0; wi < getWorkersCount(); wi++)
-    {
-        if (UNLIKELY(
-                sendWorkerMessageForceQueueWithCleanup(wi, streamtopacketsQueueWorkerPacketInit, NULL, t, NULL, NULL) !=
-                kWorkerMessageSubmitAccepted))
-        {
-            LOGF("StreamToPackets: failed to admit required packet-side Init on worker %u", (unsigned int) wi);
-            startupFailureRecord(1);
-            return;
-        }
-    }
-}
-```
+In `tunnels/StreamToPackets/instance/start.c`, each forced worker post must
+return `kWorkerMessageSubmitAccepted`. Refusal records a startup failure.
+The worker resolves its packet line and calls `lineCallWithRef()` around
+`tunnelNextUpStreamInit`. If the packet line dies, it logs the invariant
+violation and aborts.
 
 Each `WireGuardServer` instance queues one upstream `Init` per worker from its
 layer-3 output during `onStart()`. Servers on distinct Router branches share
 each worker's packet line and use it to initialize their respective `next` nodes.
 Multiple rules that target the same server share that instance's startup.
 
-### External readers and packet startup
+### External readers and packet startup {#external-readers-and-packet-startup}
 
 **A constructor must not start a reader or enable external callbacks that can
 immediately enqueue packet delivery.** Creating an inactive device handle is
 different from bringing it up and launching its reader. If a creation/open API
 also starts reading, call that API from the later startup callback instead of
 `createHandle`. TunDevice keeps device creation and `tundeviceBringUp()` in
-`onStart`; the latter queues receive activation behind packet Init and opens worker-output
+`onStart`. The latter queues receive activation behind packet Init and opens worker-output
 admission on Linux and Windows. Darwin/BSD retain their external reader.
 Native output remains deferred onto event workers.
 
@@ -544,11 +273,11 @@ The risk is initialization order, even when workers have not started dispatching
 `createHandle` runs before chain finalization establishes packet lines, line-state
 offsets and buffer padding. An early reader can create buffers with insufficient
 padding or enqueue delivery before the packet side's `Init`. Workers wait behind
-`workers_run_flag` until startup finishes, but queued messages retain their order:
-a Payload queued ahead of Init can later access uninitialized state and crash.
+`workers_run_flag` until startup finishes, but queued messages retain their order.
+A Payload queued ahead of Init can later access uninitialized state and crash.
 Do not rely on a quiet device, low packet rates, or sleeps to avoid this.
 
-Use this startup sequence:
+Order the startup hooks so every destination is ready before first delivery.
 
 1. In `createHandle`, validate settings and allocate inactive state. Keep reader
    threads and automatic callback delivery disabled.
@@ -557,294 +286,51 @@ Use this startup sequence:
 3. In `onStart`, bind the publication target and finish reader-visible settings,
    buffer geometry and lifetime gates. Ensure the required packet Init has been
    successfully queued for every destination worker **before** starting the reader.
-   Required bootstrap admission failure must fail startup; do not start reading.
+   Required bootstrap admission failure must fail startup. Do not start reading.
 
 For a layer-3 head, NodeManager queues Init after finalization and before
 `onPrepare` and `onStart`. For a stream-headed chain, a bridge such as
 StreamToPackets or ConnectionToPackets queues its packet bootstrap in `onStart`.
 If another node owns that bootstrap, explicitly establish its ordering before
-reader activation; choosing `onStart` alone does not establish ordering between
+reader activation. Choosing `onStart` alone does not establish ordering between
 different nodes' hooks. Queue admission is not Init completion, but placing Init
 ahead of delivery in the same worker FIFO preserves the required order.
 
 An auxiliary reader thread is not an event worker. Use a device-owned buffer pool
-and an explicit destination worker; never index worker state with its raw
+and an explicit destination worker. Never index worker state with its raw
 `getWID()`, borrow a worker-local pool, or invoke tunnel flow callbacks directly
 from that thread. Post ownership-bearing delivery through
-`sendWorkerMessageForceQueueWithCleanup()` or the existing
+`sendWorkerMessageForceQueueWithCleanup()` or the
 `device_reader_session` APIs. Resolve the packet line and invoke tunnel callbacks
 inside the destination worker callback, using its supplied worker identity.
 Cancellation cleanup must release message-owned storage and references without
-borrowing worker-local state. Follow [Part 1's worker-context rules](./doc1.mdx#choosing-a-worker-context-helper)
-and [Part 7's reader lifetime rules](./part7-shutdown-and-signals.mdx#10-external-devices-and-lwip)
+borrowing worker-local state. Follow the [worker-context rules](./runtime/workers.mdx#choosing-a-worker-context-helper)
+and the [device shutdown rules](./packets/shutdown.mdx)
 to close admission and join the reader before reclaiming its reachable state.
 
-## Paired Tunnel Direction (the PingClient / PingServer Rule)
+## Trace the Ping and Ping6 directions {#paired-tunnel-direction-the-pingclient--pingserver-rule}
 
-Transform role and callback forwarding direction are separate decisions. Both
-pairs encode upstream at the client and downstream at the server. They decode
-downstream at the client and upstream at the server. An accepted native
-packet always proceeds in the callback direction in which it arrived.
-
-### Ping ICMPv4 framing
-
-`PingClient` and `PingServer` exchange independent data packets in each
-direction. Each accepted carrier yields one native packet on the arrival
-worker, including repeated carriers.
-
-```text
-[existing IPv4 header H][ICMP header 8][native payload B][saved protocol 1][sender role 1]
-```
-
-`H` includes IPv4 options and ranges from 20 to 60 bytes. Encode retains the
-IPv4 addresses, TTL, DSCP/ECN, ID, DF and options, sets protocol 1 and updates
-the total length. The eight-byte ICMP header contains the configured type and
-code, the ICMP checksum, and two 16-bit values in network byte order. Setting
-either `identifier` or `sequence-start` enables these fields. The omitted field
-defaults to a stable random nonzero identifier or initial sequence 1. The
-node shares its sequence across workers and advances it modulo 65536 on a
-successful encode. The encoder writes both fields as zero when neither setting
-is present. The checksum covers all `B + 10` ICMP bytes. The penultimate byte
-holds the saved IPv4 protocol, including protocol 0. The final byte holds the
-sender role (client 1, server 2).
-The transmit defaults are type 8 and code 0, and both settings accept byte
-values or supported names. Code names resolve within the selected type.
-
-Decode validates the exact IPv4 length, IPv4 protocol 1, minimum ten-byte
-ICMP message, opposite role, and native transport geometry. TCP data offset,
-UDP length (with IP padding allowed), and minimum ICMP size are checked.
-Other native protocols allow an empty opaque payload. Verify the IPv4 and
-ICMP checksums or complete a pending carrier repair. Receive accepts the
-peer's type, code, and checksummed bytes 4–7. The role check rejects reflected
-Echo payloads from the local node. Unrelated ICMP that passes the same checks
-can be delivered, so select the intended peer at capture.
-
-With `send-replies` enabled, a validated type-8, code-0 carrier also yields an
-Echo Reply toward the incoming carrier's sender. The reply copies the
-identifier, sequence and complete ICMP payload, including the role byte. It
-swaps the IPv4 addresses, sets TTL 64 and recomputes the IPv4 and ICMP
-checksums. The sender's opposite-role check excludes the reply from native
-delivery. A type-0 carrier with the peer's role still follows normal decoding.
-
-The 1,500-byte carrier ceiling leaves 1,490 bytes for the native packet.
-Both nodes reserve ten bytes of left padding for in-place encode, which
-also works with zero tailroom. Decode restores the native protocol and
-length using the IPv4 header as received. Reassemble fragments at the
-packet adapters. The transform rejects MF or a nonzero fragment offset on
-both paths and accepts DF alone.
-
-Before checksum repair or buffer mutation, both paths inspect the IPv4 options
-in the shared header. Drop the packet if it contains Loose Source and Record
-Route (LSRR, type 131) or Strict Source and Record Route (SSRR, type 137), even
-when the recorded route is complete. A source-routed packet's current IPv4
-destination can differ from the destination used for its transport checksum.
-Reject option lengths that prevent safe traversal. Preserve other well-formed
-options.
-
-Encode completes an explicit native checksum repair before framing. For UDP,
-this computes and enables the checksum even if it was zero. Encode then removes
-the source and destination address contribution from TCP and UDP checksums.
-Decode adds the contribution of the received addresses and recomputes the
-IPv4 header checksum. Without native repair, a zero UDP checksum stays zero
-during framing and address rewriting, and corrupt native transport checksums
-retain their residual. A carrier repair covers only the visible IPv4 and ICMP
-checksums. ICMPv4 has no address pseudo-header.
+Draw the chains before choosing the transform. Both pairs inherit the
+packet constructor's lifecycle forwarding.
 
 ```text
 TunDevice -> PingClient -> RawSocket
 RawSocket -> PingServer -> TunDevice
 ```
 
-A direct pair carries the native addresses on the wire. When native and wire
-addresses differ, configure IpOverrider on either side of Ping as required.
-On the native side it sees native protocols and updates TCP and UDP checksums
-for its address rewrites. On the carrier side it sees ICMP and rewrites the
-shared IPv4 header. A fixed inverse mapping can restore a known address pair.
-If several native destinations map to one carrier address, the frame carries
-no original address from which to recover them.
-Protocols that protect the IP addresses themselves need their own policy.
-Capture the peer's wire source address and protocol 1. With IpOverrider
-between RawSocket and the decoder, set `"opaque-flow-mode": "peer"` explicitly
-if peer-based placement is desired.
+| Packet path | Client | Server |
+| --- | --- | --- |
+| Request | Encode upstream toward the device at `next`. | Decode upstream and forward toward `next`. |
+| Response | Decode downstream and forward toward `prev`. | Encode downstream toward the device at `prev`. |
 
-### Ping6 Echo framing
+For example, Ping6Server receives a carrier from RawSocket in an upstream
+callback. It forwards the decoded native packet upstream to TunDevice.
+An optional Echo Reply is a separate packet sent downstream to RawSocket.
+Hold a temporary reference across the reply callback and recheck the line
+before continuing with the still-owned original. Treat each output buffer
+as its own ownership transfer.
 
-Ping6 uses two independent Echo Request sessions. When replies are enabled,
-the exact reply clone travels back toward the sender before the native
-packet continues in its received direction. Ping6Server sends the clone
-with `tunnelPrevDownStreamPayload()` and delivers the native packet with
-`tunnelNextUpStreamPayload()`. Ping6Client uses `tunnelNextUpStreamPayload()`
-for the clone and `tunnelPrevDownStreamPayload()` for native delivery.
-
-Direct Ping6 uses `[existing IPv4 H][Echo 8][native body B][P 1]`.
-Ping6 `ipv6-in-ipv4` uses `[existing IPv4 H][IPv6 40][Echo 8][native body B][P 1]`.
-Actual H = 20..60 includes options, and P = 0..255 is the original protocol in
-the final declared IP byte. Visible IPv4 protocols are 58 in direct mode and
-41 in IPv6-in-IPv4 mode. Echo Request is type 128, Echo Reply is type 129,
-and both use code zero. Framing F is 9 or 49, total length is N+F and tracked
-Echo payload length is B+1. Both inputs and decoded outputs are native IPv4.
-
-Ping6 mode omission selects `direct`; only exact `direct` and `ipv6-in-ipv4`
-strings are accepted. Direct forbids either IPv6 address key by presence and uses
-fixed zero/zero pseudo-addresses, including when unused codec fields are nonzero.
-The new mode requires `local-ipv6`/`peer-ipv6` as actual inner local/peer endpoints,
-mirrored at the peer. Bare IPv6 syntax accepts compressed IPv4 tails, ULA, global
-and link-local unicast; reject unspecified, loopback, multicast, IPv4-mapped,
-brackets, zones, prefixes, malformed encoding and embedded NULs. No public IPv6,
-OS assignment or common subnet is required; the pair is not authentication.
-No negotiation, automatic mode detection or runtime switching is supported.
-
-Generated inner IPv6 has version 6, native TOS as Traffic Class, Flow Label zero,
-Next Header 58, Hop Limit 64 and Payload Length 8+B+1. Admission proves the complete
-base header, exact inner/outer lengths, immediate Next Header 58 and explicit
-peer-to-local 16-byte endpoint pair before repair, reply or tracker admission.
-Extensions, Fragment headers and jumbograms are rejected. Accept other received
-Traffic Class, Flow Label and Hop Limit values, including zero; consume as an
-endpoint without forwarding decrements or outer/inner Traffic Class equality.
-
-ICMPv6 uses Next Header 58, full Echo length (8+B+1), and the actual validated
-inner addresses in the new mode, fixed zeros in direct. Exclude both IP headers
-from Echo bytes and include final P at its actual parity. Preserve arithmetic-zero
-checksums without UDP substitution. The IPv6 header has no checksum. This is a
-fixed WaterWall carrier convention, not a general IPv6 router, full RFC 4213
-implementation or automatic native recovery using ordinary ping tools.
-
-TCP requires a complete minimum header and valid data offset; UDP requires its
-minimum header and a declared length within B, retaining accepted IP padding;
-ICMP requires its generic header. Other protocols are opaque, including empty B.
-A zero trailer is valid; a missing trailer is not. Exact buffer/IP total length
-agreement is mandatory. Valid unmatched replies need no trailer/native framing:
-consume an exact outstanding match or forward the whole carrier unchanged.
-Candidates with unsupported type/code, invalid geometry/checksums or oversize
-are dropped. Valid unrelated protocols retain bytes and pending repair intent.
-The chain selects a dedicated carrier stream: the trailer is not a signature,
-ordinary pings can satisfy the format, and no peer authentication is provided.
-Each node's correlation scope is one logical carrier peer, selected by the chain.
-
-Preserve source/destination, options, ID, DF, TTL and TOS/DSCP/ECN locally. Only
-protocol, length and IPv4 checksum change for framing. Transit changes survive;
-no original header copy exists. No `local-ipv4`, `peer-ipv4`, `ttl` or `tos`
-settings are accepted. Configure `identifier`, `sequence-start`, and
-`send-replies` alongside Ping6's mode-dependent settings above. Empty or
-omitted settings select direct mode. Address rewriting and restoration belong
-to the chain.
-
-```text
-TunDevice -> Ping6Client -> IpOverrider -> RawSocket
-RawSocket -> IpOverrider -> Ping6Server -> TunDevice
-```
-
-Capture the peer's network address and protocol 58 or 41 according to the mode.
-An intervening IpOverrider
-breaks direct decoder discovery, so examples intending carrier locality use
-explicit `opaque-flow-mode: "peer"`. Do not change automatic-neighbour discovery.
-
-Before framing, complete an explicit native repair request under original
-protocol/addresses. Then use `updateIpv4TransportChecksumAddresses()` for TCP/UDP
-actual-address to zero/zero normalization. After stripping, restore zero/zero to
-current addresses and recalculate only the surviving IPv4 header checksum.
-Disabled UDP zero and invalid native residuals survive absent native repair.
-Carrier repair authorizes visible checksums only, never hidden native repair.
-Opaque protocols can protect addresses/header fields themselves; preserve or
-restore those fields or use a protocol-aware transform. ICMP quoted bytes are
-not translated. Native checksum lengths exclude framing/trailer and UDP padding.
-
-Advertise per-instance F = 9 or 49 bytes of left padding during construction;
-never assume tailroom. Encode shifts left F, overlap-safely moves the actual
-header left F then body left one, and writes P into the final free byte. Decode
-saves P, moves body right one then header right F and advances the cursor F.
-Reacquire pointers after shifts. Packed header and byte/checksum operations must support unaligned input.
-Refuse malformed geometry, fragments, excess size and insufficient headroom
-before repair/mutation or sequence/tracker admission; call mutating helpers
-outside assertions so Release performs them too.
-
-Both entry points reject MF or nonzero offset, for all native protocols and with
-either repair-flag value, before native parsing or mutation. DF alone is accepted
-and preserved. Reassemble native fragments before encoding and fragmented
-carriers before decoding; preserve-fragments does not make them admissible.
-Inner IPv6 Fragment headers are rejected rather than reassembled here.
-The 1,500-byte final ceiling permits at most 1,491 bytes of **complete native IP**
-for direct Ping6 or 1,451 for IPv6-in-IPv4 Ping6. The user budgets all chain overhead and actual path MTU through TunDevice device-mtu, applicable CTP/PTC mtu and core misc.mtu in
-both directions. Larger core/device MTUs do not waive the ceiling. No PMTU,
-negotiation, MSS, segmentation, fragmentation or automatic MTU configuration is
-added. Drops retain the shared five-second ERROR limiter and report geometry,
-reassembly, size, checksum, headroom and bounded tracking failures with byte limits.
-
-A new-mode reply also reverses the received inner pair, preserves exact Echo
-length and payload, copies inner Traffic Class independently of outer TOS, and
-sets Flow Label zero, Next Header 58 and Hop Limit 64. Outer reply policy remains
-reverse received addresses, generated ID, TTL 64, copied outer TOS and cleared
-fragment flags. Clone before native restoration/stripping. Carrier repair only
-repairs admitted visible IPv4/ICMPv6; hidden native checksum restoration still
-uses the surviving outer IPv4 pair, never the inner IPv6 endpoints.
-
-Each node has synchronized 1024-entry outstanding/replay rings and a local random
-key. Correlation uses type/code, identifier, sequence, Echo payload length and
-keyed digest of exact normalized body plus trailer, excluding network addresses
-and WID. Matching replies clear their entry; bounded replacement permits an old
-evicted identity to return. Mark requests before callbacks; duplicate requests
-deliver data once while remembered and can receive another optional reply.
-Tracking remains active with send-replies false and works across arrival workers.
-It is bookkeeping, not authentication or reliability.
-
-Send-replies defaults false independently at each endpoint. True clones before
-native restoration, preserving identifier, sequence and exact body/trailer;
-reverse the received addresses, copy TOS, use TTL 64, the existing reply-ID
-generator and cleared fragmentation flags. Recalculate checksums over actual IHL
-and full Echo length. Do not repair hidden native checksums in the clone. Hold a
-temporary line reference and check logical aliveness across the reply callback
-before continuing with the still-owned original. These zero-line-state middle
-transforms retain lifecycle forwarding and never create/destroy normal lines,
-destroy packet lines, start private readers or redistribute native packets.
-
-The procedure for any packet tunnel:
-
-1. Draw the packet flow with arrows.
-2. Place the encode/decode step in the callback direction that flow requires.
-3. Use `tunnelNextUpStreamPayload()` only for upstream forwarding and
-   `tunnelPrevDownStreamPayload()` only for downstream forwarding.
-4. Do not treat packet lines as per-connection lines.
-5. Do not call `lineDestroy()` on packet lines at runtime.
-6. Do not add stream-style lifecycle to a pure packet tunnel unless its design
-   requires it.
-
-## Rules for Packet-Oriented Changes (Summary)
-
-- Do not close packet lines during runtime, and never `lineDestroy()` one.
-- The owner Finish postcondition from Part 2 does **not** apply to packet lines.
-- Classify each packet-line `Finish` handler and direction as one of three roles:
-  an anchor rejects an impossible close with `LOGF` + `abortProgramNow(1)`; a
-  transparent middle transform forwards it in the same direction; an intentional
-  terminal absorber documents why there is nothing to forward or release.
-- `PacketGenerator` is direction-specific: downstream absorbs a legitimate close
-  from a packet-line terminal such as an active `BlackHole`, while upstream
-  remains fatal. `PacketCounter` is also an intentional terminal absorber.
-- A handler that can receive both a packet line and a normal line must branch on
-  the exact role (`tunnelchainIsWorkerPacketLine()`) before any cleanup.
-- `packettunnelCreate()` only means `lstate_size == 0`; several such nodes are
-  `kNodeLayerAnything` and carry ordinary connection lines too, which is why its
-  lifecycle callbacks stay plain pass-throughs.
-- A `Finish` handler that does nothing must say why: propagate, release, report,
-  or document that you own no per-line state and have no onward direction.
-- Do not run normal per-connection `Finish` logic on packet lines unless the exact
-  handler-role contract explicitly requires it.
-- Treat packet-line state as worker-local shared state.
-- Treat routing context as mutable packet-line scratch metadata,
-  never as durable session identity.
-- For per-flow lifecycle, create normal lines behind the packet side.
-- A `packettunnelCreate()` tunnel has no per-line state (`lstate_size == 0`).
-- A bridge that anchors state on the packet line keeps that state across many
-  packets on the worker.
-- If your code depends on packet-line init, verify where that init comes from.
-
-The single most common mistake to avoid:
-
-```text
-Using packet lines as if they were normal connection lines with an ordinary
-Init -> Payload -> Finish per-connection lifecycle. They are not.
-```
-
-## Packet checksum repair boundaries
+## Packet checksum repair boundaries {#packet-checksum-repair-boundaries}
 
 Use `sbufSetRecalculateChecksum()` / `sbufGetRecalculateChecksum()` for an
 outstanding repair request on an ordinary resident packet. False does not prove
@@ -857,17 +343,20 @@ the span length. Pass a null view for validation alone. Callers apply checksum
 and fragment policy. `ipv4packetviewParse()` can read a complete IPv4 packet at
 the start of a larger span.
 
-`packettunnelTakeChecksumRequest(buf)` clears and returns that buffer's request.
-`packettunnelConsumeChecksumRequest(buf)` takes it and validates exact IPv4
-structure before performing requested repair. Validation is unconditional:
-malformed input, IPv6 and trailing bytes are refused even when unrequested.
-These are terminal boundaries; refusal discards the packet. A transform that can
-refuse and pass unchanged must preflight and preserve bytes and intent on refusal.
+`packettunnelTakeChecksumRequest(buf)` clears and returns the request.
+Use `packettunnelFinalizeChecksumRequest()` to apply a saved request to
+normalized bytes. `packettunnelConsumeChecksumRequest(buf)` combines both
+steps on one buffer. Finalization rejects malformed IPv4, IPv6 and trailing
+bytes even if no repair was requested.
+
+The caller still owns the buffer on either result. At a terminal boundary,
+discard it on refusal. A transform that can pass a packet through unchanged
+must preflight the input and preserve its bytes and intent on refusal.
 
 TunDevice, RawSocket and packet/connection bridges consume the actual packet's
-request. Aligned copies retain intent locally until finalization; raw-byte
+request. Aligned copies retain intent locally until finalization. Raw-byte
 ConnectionToPackets messages complete repair before queueing. Packet/stream
-bridges finish repair before serialization; no local flag is serialized. Ping
+bridges finish repair before serialization. No local flag is serialized. Ping
 preflights geometry, fragmentation, size and headroom before native repair and
 framing. Its receive repair covers the visible carrier. The decoder restores
 the native TCP and UDP address contributions while preserving unmarked transport
@@ -882,1769 +371,49 @@ according to existing repair behavior. Incremental IpOverrider/ProtoSwap address
 corrections preserve earlier requests unless a complete repair satisfies them.
 Buffer-owning queues and affinity messages need no parallel request boolean.
 Raw-byte SmuggleFin handoffs retain one explicitly and restore it onto the newly
-constructed packet. No request grants checksum assurance or enables offload;
-trusted TUN/PTC input still honors explicit repair requests.
+constructed packet. No request grants checksum assurance or enables offload.
+Trusted TUN/PTC input still honors explicit repair requests.
 
-## Device implementation boundaries
+## Receive locality and consumer ownership {#receive-locality}
 
-Raw and capture handles are opaque. Production callers use the public lifecycle,
-write, and status APIs; backend layouts belong to private headers. A status load
-requires a live handle and supplies no lifetime reference. Capture's status
-accessor preserves the relaxed `up` publication used during startup and stop.
-Receive callbacks consume buffers on the selected event worker. A successful raw
-write transfers buffer ownership to the queue; refusal leaves it with the caller.
-Stop requests do not join threads or authorize destruction.
+Device placement keeps related arrivals in order. A stateful consumer chooses
+the worker for its current tuple after decoding or rewriting. Both decisions
+matter. If a reader distributes segments `1,2,3` to workers `0,1,0`, a delayed
+worker 1 can deliver `1,3,2` to the consumer. Its FIFO cannot recover the
+original order because it has yet to receive segment 2. See
+[receive keys and consumer affinity](./packets/packet-affinity.mdx) for
+the dispatcher contract and regression test.
 
-Linux TUN keeps lifecycle/open/rollback coordination in `tun_linux.c`, worker
-receive and GSO adaptation in `tun_linux_reader.c`, native writes in
-`tun_linux_io.c`, fixed multiqueue setup in `tun_linux_queues.c`, and
-interface/route/DNS configuration in `tun_linux_config.c`. Capture keeps lifecycle coordination in
-`capture_linux.c`, reader and residual drain work in `capture_linux_io.c`,
-Netlink parsing/transactions/verdicts in `capture_linux_nfqueue.c`, and firewall
-identities, command supervision and reconciliation in `capture_linux_rules.c`.
-Linux capture worker-steering predicates live in `capture_linux_steering.c`;
-they use flow ports to select a receive queue, not to exclude TCP ports from
-capture.
-These are private implementation boundaries, not interchangeable device backends.
+## Device and protocol references {#device-implementation-boundaries}
 
-A TUN write injects an incoming packet into the OS; a TUN read collects a packet
-transmitted by the OS. `device-mtu` configures that interface's transmit MTU and
-must not reject an otherwise supported ordinary write. TunDevice validates exact
-IPv4 structure and supports writes up to 65,535 IP bytes, independently of the
-configured MTU. Checksum requests, backend size bounds and queue admission still
-apply. A native Unix `EMSGSIZE` refusal is local to the attempted packet or GSO
-record: recycle its buffers and continue with later packets, without failing the
-device. Reader sizing,
-GSO segmentation and GSO coalescing eligibility retain their separate MTU rules.
+The [device source map](./packets/device-readers.mdx#source-map) identifies
+the files that own native I/O, steering and lifecycle coordination.
 
-TunDevice makes a best-effort attempt to place the first byte of each received IP
-packet on a 32-byte boundary, independently of GSO and trusted-checksum mode.
-Ordinary reads and Wintun copies use the aligned start of a padded buffer. Linux
-receives virtio metadata before that start, in reserved headroom; Darwin receives
-the utun family word separately with `readv()`. These layouts preserve the
-onward chain's padding without inserting bytes into the IP packet.
-
-This placement preference is not a negotiated capability or an input requirement
-for other nodes. A path that cannot preserve it may still deliver a valid packet.
-Consumers must not infer alignment from the source node or checksum trust flags:
-check the actual address before using aligned accesses. Other packet carriers,
-header removal and cursor shifts can change alignment, and an aligned IP header
-does not imply an aligned TCP/UDP payload. Existing alignment checks and copy
-fallbacks remain necessary where their own operations require them.
-
-`device_fragment_policy.h` defines only the policy enum. Pure packet hashing is
-provided by `device_flow_hash.h`; worker reduction and posting remain in
-`device_flow_affinity.h`. Checksum provenance and validity helpers live in
-`device_packet_checksum.h`; their callers retain their distinct trust and repair
-policies. Hash values, fragment keys and packet-admission rules do not depend on
-this source organization.
-
-## Worker-owned TUN receive
-
-Linux and Windows TUN receive runs on ordinary event workers, without a dedicated
-application reader thread. Each native receive source has exactly one owner.
-Linux installs a nonblocking readiness watcher through a worker message queued
-behind packet Init; poller creation/registration refusal propagates through
-`wioAdd()` without publishing an active watcher. Windows uses a one-shot Wintun read-event wait whose foreign
-callback only posts a coalesced notification to worker 0. Windows workers copy
-and release ring packets before forwarding ordinary buffers. An empty ring
-rearms the native wait; a budget-limited drain queues a continuation. Windows
-callbacks admit at most 128 received records or 256 KiB, counting discarded
-records too. Linux callbacks attempt at most 256 reads and stop after 256 KiB;
-a single native record can exceed the remaining byte quantum.
-
-TunDevice's boolean `multi-queue` setting defaults to `true`. In that mode a
-newly created Linux device attempts one queue per event worker. All queues and
-fixed eBPF steering must be established before interface activation. Unsupported
-multiqueue/steering or refused extra-queue setup leaves one queue owned by worker
-0; extra descriptors are closed before publication. Existing legacy interfaces
-keep the single-queue attachment path. Queue count and steering stay fixed through
-a run; there is no automatic live queue migration. Queue mode is independent of
-checksum/GSO framing, and startup logs both choices. With `multi-queue: false`,
-Linux skips `IFF_MULTI_QUEUE`, eBPF steering and extra queue attachment, and uses
-one queue owned by worker 0. The configured processing worker count remains
-unchanged; complete native TCP/UDP flows retain per-flow receive locality across
-those workers, while opaque IPv4 follows the resolved `opaque-flow-mode`. Consumers still establish any
-required ownership at their own processing boundary. Native writes use the same resulting
-queue set. Invalid types, including `null`, are rejected at node construction.
-Other platforms accept the boolean and retain their existing receive arrangement.
-
-Ingress steering uses the same symmetric address/port/protocol hash as consumer
-affinity for unfragmented IPv4 TCP/UDP packets with both ports present. With all
-worker queues active, these packets begin processing on their receiving worker,
-and connections between the same hosts can use different queues. This steering
-preserves locality; it is not a consumer's proof of ownership after tuple changes.
-IPv4 header and declared-length bounds
-are checked before reading ports, including when IP options are present.
-
-Device receive selection uses the shared pure 32-bit worker hash, reduced with
-`hash32 % worker_count`. The full64 flow hash remains separate for carrier
-selection and fragment consistency; it is not truncated or reduced for workers.
-C software, Linux TUN eBPF and Linux capture cBPF use the same endpoint encoding
-and calculation for their shared supported IPv4 domain. Plain IPv6 TCP/UDP
-software selection retains its existing address folding and parsing bounds while
-using the common32 calculation. IPv6 kernel steering, extension-header walking
-and IPv6 opaque-prefix classification are not added.
-
-The worker calculation decodes each IPv4 address as a big-endian 32-bit word
-and each port/prefix as a big-endian 16-bit word, zero-extended to 32 bits.
-All following arithmetic wraps at 32 bits, and shifts are logical:
-
-```text
-E(address, word) = address XOR (word * 0x9E3779B1)
-M(x):
-    x = x XOR (x >> 16)
-    x = x * 0x85EBCA6B
-    return x XOR (x >> 13)
-
-h = (M(E(src_address, src_word)) + M(E(dst_address, dst_word)))
-    XOR protocol XOR fragment_key
-h = h * 0x9E3779B1
-H32 = h XOR (h >> 16)
-worker = H32 % worker_count
-```
-
-Swapping both addresses and their corresponding words leaves the sum unchanged.
-Each mixing step is invertible over 32-bit values: the multipliers are odd,
-and XOR with a logical right shift is reversible. With either encoded endpoint,
-protocol and fragment key fixed, adding that endpoint's mixed value and applying
-the final mix cannot erase changes in the other encoded endpoint. This does not
-make the flow key unique: different address/word pairs can have the same encoding,
-different endpoint pairs can have the same sum, and worker-count reduction also
-allows collisions.
-
-Address/protocol fallback sets both endpoint words and `fragment_key` to zero.
-Device receive selection never includes fragment IDs; the generic software
-worker helper retains its existing fragment classification with
-`fragment_key = 0x10000 | IPv4_ID`. Preserved-fragment association instead uses
-fragment zero's existing whole-packet fields for its stored worker destination,
-separately from the full64 fingerprint.
-
-Fixed H32 examples (`fragment_key = 0`) are:
-
-| Source | Destination | Protocol | H32 |
-| --- | --- | --- | --- |
-| `10.0.0.1:40000` | `10.0.0.2:443` | 6 | `0xC4D8D18A` |
-| `10.0.1.1:40000` | `10.0.1.2:443` | 6 | `0x2DD3FCF0` |
-| `10.0.0.1:10000` | `10.0.0.2:46539` | 6 | `0x79464F88` |
-| `10.0.0.1:42768` | `10.0.0.2:46539` | 6 | `0xAD16E4D0` |
-| `192.0.2.1:0` | `198.51.100.2:0` | 50 | `0x2D2BAE6D` |
-
-The mode-specific capture flow predicates use 61 instructions for prefix and
-64 for peer/spread, within the 64-instruction inline xt_bpf limit. The full64
-calculation and its golden carrier/fingerprint results remain unchanged.
-
-TunDevice and RawSocket share strict `opaque-flow-mode` parsing:
-
-| Requested value | Effective behavior for ordinary opaque IPv4 |
+| Task | Read the matching contract |
 | --- | --- |
-| Omitted or `prefix` | Hash addresses, protocol and the first four IP-payload bytes as source/destination 16-bit big-endian endpoint fields. |
-| `peer` | Hash only addresses and protocol; ignore payload. |
-| `spread` | Retain the backend's per-packet spreading mechanism. |
-| `auto` | Resolve once before native construction/admission to `peer` at an immediate Ping decoder, otherwise `prefix`. |
-
-Only exact string values are accepted; empty/unknown strings, `null` and all
-other types fail construction on every platform and on write-only RawSocket.
-Embedded NUL bytes in a matching setting name or string value also fail
-construction, including a malformed duplicate after a valid setting.
-Omission remains `prefix` beside a decoder. Requested and effective values are
-kept separately. Explicit values are unchanged. Auto checks only the device's
-physical publication neighbour after topology and packet binding are finalized:
-upstream toward `next` requires exact type `PingServer` or `Ping6Server`; downstream toward `prev`
-requires exact type `PingClient` or `Ping6Client`. Instance names, indirect Ping, wrappers,
-encoding directions and opposite RawSocket endpoints do not qualify. Auto never
-selects `spread`. Thus `TunDevice -> PingClient -> RawSocket` resolves to
-`prefix`/`peer`, and `RawSocket -> PingServer -> TunDevice` to `peer`/`prefix`.
-
-Resolve before TUN construction (which installs kernel steering), or before
-capture BringUp. Backends and reader sessions receive only effective
-`prefix`/`peer`/`spread`, fixed for the active generation and retained through
-single-queue fallback and restart. Queue count, GSO and fragment policy do not
-change mode resolution. Startup logs requested/effective modes, selection reason
-and effective queue count. No reader reevaluates topology or learns traffic keys.
-
-Opaque means Protocol other than TCP 6 and UDP 17. After validating the actual
-IPv4 header length and declared total length, prefix uses exactly the first four
-payload bytes, including when IP options are present. An opaque payload of zero
-through three bytes uses the common address/protocol fallback in prefix and peer
-modes; spread still distributes those short opaque packets. Native TCP/UDP always
-uses ports when at least four transport bytes exist, and the fallback otherwise,
-independent of opaque mode. Do not validate TCP flags, UDP length or transport
-checksums merely to select a worker, or read trailing buffer bytes as a prefix.
-
-A stable prefix keeps a visible flow together; fixed XOR may preserve stability,
-while changing masks and arbitrary encryption need not. Peer groups all opaque
-traffic sharing addresses and protocol, concentrating hidden flows on one worker.
-Ping6 can pass unrelated traffic through, so automatic peer also groups unrelated
-opaque traffic; mixed traffic may need an explicit setting. These receive keys
-are locality choices; a stateful consumer still selects its owner after decoding
-or tuple rewriting.
-
-Only spread creates TUN's per-interface `BPF_MAP_TYPE_PERCPU_ARRAY` cursor. Each
-CPU advances a bounded 32-bit cursor using ordinary loads/stores, with a CPU-ID
-offset before queue reduction. Overlapping updates can lose a step: exact global
-order and equal queue counts are not guaranteed. Unsupported cursor/steering
-setup uses the existing one-reader fallback. All complete packets continue on
-their receiving worker with multiple queues. A single reader applies the same
-effective policy before worker FIFO admission; spread uses the session cursor.
-External-reader backends use this policy too. Same-key native and deterministic
-opaque packets stay in one destination FIFO even when other workers are delayed.
-
-All IPv4 fragments, including fragment zero, use the symmetric address-pair and
-protocol fallback, excluding ports and fragment IDs. TCP/UDP packets too short
-to contain both ports use that fallback too. Every fragment of
-one datagram therefore has one receive producer. Ordinary packets and fragmented
-datagrams of the same transport flow can have different readers and can reorder
-across those readers. The shared fragment table preserves assembly and processing
-affinity for preserved fragments; completed packets follow the ordinary reader
-placement policy after reassembly. Spread also permits reordering across readers.
-Kernel write-learned
-queue migration remains bypassed. Malformed headers and unsupported IP versions
-select queue zero and retain the existing downstream validation policy.
-
-All Linux TUN readers share one set of destination FIFOs and a budget of 512
-packet slots and 8 MiB of buffer allocation charge. Within one receive callback,
-the reader groups consecutive ordinary packets for the same worker into one FIFO
-message, up to 32 packets. It reads each native record separately. A destination
-change, a fragment result, or a checksum/GSO work item ends the current group.
-The reader flushes a partial group when it reaches its read limit or the device
-has no more data ready. A single packet can therefore leave in the same callback.
-Even a staged or discarded fragment with no output ends a group. Released
-fragments keep their selected worker and precede the packet that released them.
-After each bounded drain, an inactive lifecycle or closed reader generation
-removes native read interest. Owner quiescence detaches the watcher.
-Nonblocking
-`deviceReaderSessionTryPost()` retains the whole input batch only on capacity
-refusal. Every other result transfers the submitted buffers. If the group
-cannot reserve its credits, the reader retries one packet at a time in order.
-The first singleton capacity refusal leaves the pending suffix and its selected worker
-with the reader. A reader publishes its waiting flag before attempting admission,
-disables read interest while waiting, and resumes from a coalesced capacity
-notification. It must never call
-the legacy blocking admission path. Notification admission is independently
-closed and quiesced before its device context is reclaimed. A Linux reader may
-open a synchronous receive-burst scope on its admitted current worker. A newly
-claimed same-worker FIFO accumulates input without posting a wake, then drains
-one bounded quantum when the scope ends, before the read callback returns.
-An existing scheduled token retains its ownership. Tokens claimed by foreign
-producers or outside a successful scope use the ordinary queued path; foreign
-appends can join an already locally claimed token. New work never
-overtakes a scheduled FIFO head or unfinished GSO work.
-
-`deviceReaderSessionTryBeginBurst()` requires an enabled worker FIFO and returns
-false outside the supplied worker's admitted normal callback. The caller keeps
-a live session reference, never nests scopes for the same queue, and calls
-`deviceReaderSessionEndBurst()` on every successful scope before yielding,
-including capacity refusal, read failure and closure. End clears the scope before
-delivery callbacks; unfinished work keeps its queued continuation and token
-reference. The native reader's generation gate remains held through End.
-
-The shared Linux fragment table uses its existing mutex and device-wide entry,
-range and storage limits. Its assembly and discard paths use detached allocations
-with finalized padding, never another worker's pool. Released fragment pointers
-belong to the caller's result array and survive subsequent offers. Other devices
-retain their exclusively owned reader-pool mode. Each Linux TUN queue owns its
-receive scratch and can retain one ordinary group plus the result of the next
-record that ended it, including up to 17 packets from a fragment release. Each
-ordinary group fits the session's message, packet and allocation limits and the
-worker's delivery byte quantum. These reader allocations are separate from the
-shared queued-work and fragment-storage budgets. Capture's prefetched
-receive inventory and ordinary collector have the separate bounds below.
-
-## Worker-owned Linux capture receive
-
-RawSocket's Linux input uses NFQUEUE, with no dedicated application reader
-thread. `multi-queue` defaults to `true`: capture prepares one independently
-bound Netlink socket/queue per event worker and installs fixed classic BPF
-predicates through iptables. A refused extra queue or steering installation
-falls back to a single queue owned by worker 0 only after partial owned rules
-have been removed and residual packets settled. Incomplete cleanup fails startup.
-`multi-queue: false` skips extra queues and steering. The configured processing
-worker count remains unchanged in either mode. Windows accepts the setting and
-retains its existing capture reader.
-
-Unfragmented IPv4 TCP/UDP records with four transport bytes use the common32
-symmetric endpoint hash, matching TUN and consumer affinity for an unchanged
-tuple. All fragments, including fragment zero, and short TCP/UDP records use the
-common address/protocol fallback. Ordinary opaque IPv4 uses the effective mode
-specified above. Prefix and peer are deterministic and install only flow rules.
-Only spread adds a root opaque cBPF guard feeding a separate chain of
-cascading iptables `statistic --mode random` rules. For N queues, conditional probabilities are
-`1/N`, `1/(N-1)` and so on, with an unconditional final queue. Queues have
-approximately the same share, without exact counts or order; there is no shared
-nth-selection counter. Each complete inline cBPF predicate must fit the
-64-instruction xt_bpf limit, including bounds, fragment handling and lane reduction.
-
-IPv4 header and declared-length bounds are checked before reading ports/prefix.
-Steering does not validate transport contents or checksums. Invalid IPv4 shapes
-retain queue zero for downstream admission checks. With multiple queues, complete
-packets continue on their reader worker. One receive queue applies the effective
-software policy to complete packets before dispatch. Preserved fragments retain
-the shared fragment association and reassembled packets keep the ordinary reader
-placement policy. Native or decoded transport ownership remains the consumer's
-responsibility. A stateless opaque relay that wants packet-level parallelism
-must explicitly select spread.
-
-The active receive queue count Q determines rule placement. With one queue, each
-source range has one direct NFQUEUE rule in `raw PREROUTING`, including when
-multiple workers process packets from that queue. Multiple queues share one
-balanced selector tree per device across its guarded source-range entries. An
-internal node for `[lo, hi)` splits at `lo + (hi - lo) / 2` and tests whether the
-unchanged receive `H32 % Q` is at least that global split. Every predicate uses
-the total active Q; subtree widths and raw hash bits are not substitutes. Invalid
-input returns false and follows lower branches to lane zero. Actual leaves use
-the allocated queue IDs, independent of logical lane numbers.
-
-The tree has Q-1 internal chains and two ordered rules per node: a conditional
-upper action followed by an unconditional lower action, installed with append.
-A deterministic packet visits at most `ceil(log2(Q))` threshold predicates.
-Private child actions use goto; only leaves jump to NFQUEUE with queue bypass.
-Spread adds one root guard, one dedicated opaque chain and Q distribution rules
-in descending lane order; its unconditional lane-zero rule stays inside that
-opaque chain. Deterministic eligible packets cannot fall through into random
-routing, and accepted or bypassed packets cannot fall into a sibling queue.
-
-Every path into an owned selector or opaque-distribution chain is dominated by
-an entry rule enforcing the complete source/local-destination/protocol capture
-predicate. Internal rules perform selection only. Chain names, rule identities
-and their ownership ledger are bounded and allocated before mutations. Fixed
-queue identities and effective opaque mode remain stable throughout an active
-generation. Incomplete graph cleanup fails startup and blocks single-queue
-fallback. Spread can reorder packets before consumer admission, and consumer
-affinity cannot restore that earlier order. Stable-key single-reader input
-retains its per-worker FIFO.
-
-Each worker performs a bounded native drain (256 receive/verdict steps or
-256 KiB) and yields. Receive, verdict sends, dispatch admission and retry paths
-never block the loop. A packet stays private until its NF_DROP verdict succeeds;
-verdict backpressure retains the exact packet/id, enables writable readiness and
-has an absolute 250 ms deadline. Interrupted primitives yield through a queued
-continuation. Shutdown can change an unsent DROP to ACCEPT; an accepted packet
-must never also be published through RawSocket.
-
-Worker queues share one 512-packet / 8 MiB allocation-charge dispatch budget and
-one synchronized fragment table with detached storage. Each reader can retain
-its bounded prefetched receive batch, one fragment-release result of at most
-17 packets, and one ordinary collector of at most 32 packets. Moving a pointer
-between these private inventories transfers its ownership; it does not duplicate
-the packet. Capacity refusal disables native read interest and resumes from
-coalesced credit notifications. Only accepted FIFO work consumes the shared
-dispatch reservation. See [receive batching](#linux-capture-receive-batching)
-for collection and retry bounds.
-
-The baseline kernel allowances of 65,536 packets and 64 MiB of requested receive
-buffering are divided over the active queue set. Startup kernel queue tuning can
-increase them as described below. Kernel socket limits can reduce the actual
-buffer allowance.
-
-Before capture activation, and after owner watchers have detached, the lifecycle
-coordinator alone services inactive queues with NF_ACCEPT. Supervised firewall
-commands invoke bounded nonblocking progress callbacks during normal waits and
-failure cleanup. Every Capture generation is registered, so waiting for one
-device or another component also services other eligible Capture queues.
-After capture activates, service while workers remain behind their startup gate
-uses NF_DROP and queues detached packets through the bounded session FIFO.
-Normal worker activation is queued behind packet Init; the kernel queues and
-session FIFO buffer traffic during that ownership handoff. See
-[Part 7](./part7-shutdown-and-signals.mdx#10-external-devices-and-lwip).
-
-## Startup kernel queue sizing
-
-TunDevice and RawSocket expose `kernel-queue-tune`, a strict boolean defaulting
-to `true` on Linux and `false` elsewhere. Other platforms accept valid settings
-without changing their queues. Numeric overrides are optional whole numbers in
-`1..INT_MAX`; omission selects automatic sizing, while zero, negatives, fractions,
-strings, booleans and null are invalid. Validate settings even when tuning or
-capture is disabled and on non-Linux platforms.
-
-Tuning uses the final active queue count after fallback and never lowers a larger
-existing allowance. TunDevice's `kernel-queue-length` is packets **per queue**.
-RawSocket's `kernel-queue-packets` and `kernel-receive-buffer` are device-wide
-totals divided over active queues; the latter is requested `SO_RCVBUF` bytes.
-Each explicit value replaces its corresponding automatic target. Explicit values
-and larger existing allowances are not constrained by the automatic caps.
-
-| Configured RAM profile | TUN packets per queue | Capture preferred packets per queue | Capture preferred receive-buffer request per queue |
-| --- | ---: | ---: | ---: |
-| S1 / S2 | 1,024 | 1,024 | 1 MiB |
-| M1 (`client`) | 2,048 | 2,048 | 2 MiB |
-| M2 (`client-larger`) | 4,096 | 2,048 | 2 MiB |
-| L1 / L2 (`server`) | 8,192 | 4,096 | 4 MiB |
-
-For `N` active queues, TUN's automatic target is
-`min(profile_target, 131072 / N)`. Capture retains device-wide baseline totals
-of 65,536 packets and 64 MiB of requested receive buffering. Its automatic
-per-queue target for each resource is
-`max(baseline_total / N, min(profile_preferred, automatic_total_cap / N))`, with
-automatic total caps of 131,072 packets and 128 MiB. An explicit total selects
-`max(baseline_total / N, override_total / N)`. Division is integer division.
-These are startup sizing policies based on the configured RAM profile, not host
-RAM detection or runtime load adaptation. Each device has separate allowances.
-
-With tuning disabled, leave TUN's existing queue length unchanged and retain
-Capture's baseline setup, ignoring valid overrides. Tuning is independent of
-Capture's `skip-sysctl` and core `misc.tcp-tune`; it adds no global sysctl writes.
-The userspace receive FIFO and its 512-packet / 8 MiB allocation-charge budget,
-callback quanta and output backlogs remain separate from kernel queue sizing.
-
-Tuning/query failures are best effort: warn and retain otherwise usable queues.
-An unavailable old TUN value must not cause an unchecked reduction. Startup logs
-must also run when tuning is disabled and report the actual queue count and
-`auto`/`override`/`disabled` source. TUN reports old, requested and read-back
-`txqueuelen`, marking unavailable values. Capture reports ACK-confirmed NFQUEUE
-limits, marking unconfirmed limits unknown, plus requested and read-back
-`SO_RCVBUF`. Linux doubles `SO_RCVBUF` bookkeeping values, and host socket caps
-can reduce the request; neither the requested byte total nor packet count is
-actual RSS or a packet-payload byte budget. Increased depth can absorb bursts
-while adding latency and memory use; it does not establish a throughput gain.
-Before increasing `SO_RCVBUF`, apply the request to a disposable socket in the
-same network namespace and read back its effective buffer. Preserve the current
-queue buffer unless that probe confirms an increase. The probe must be closed
-on every result. This avoids relying on a host sysctl file being exposed in the
-namespace and does not authorize a sysctl change or `SO_RCVBUFFORCE`.
-
-## Device ingress fragment policy
-
-Every fresh Linux TunDevice attempts checksum offload independently of `gso`.
-It probes an exclusive new interface with `IFF_VNET_HDR`, selects a 10-byte
-little-endian virtio header and requests `TUN_F_CSUM` first. The existing `gso`
-setting defaults to true and controls TCPv4 segmentation only. When requested,
-a second ioctl replaces the mask with `TUN_F_CSUM | TUN_F_TSO4`; a rejected
-upgrade keeps checksum-only mode on that descriptor.
-
-| Final mode | TUN framing | Active features |
-| --- | --- | --- |
-| Raw fallback | IP bytes | None negotiated |
-| Checksum only | 10-byte little-endian virtio header + IP | `TUN_F_CSUM` |
-| Checksum and TCPv4 GSO | Same virtio framing | `TUN_F_CSUM \| TUN_F_TSO4` |
-
-Unavailable checksum/virtio setup, scratch geometry, capacity-notifier or FIFO
-resources can cause a close/reopen into raw mode before publication. Worker
-FIFO and budget resources remain required for raw worker reads; failure to
-establish them also in raw mode fails startup. Open, MTU,
-nonblocking and other genuine construction failures still fail construction.
-A GSO output-allowance failure disables TSO4 with a successful `TUN_F_CSUM`
-downgrade before publishing checksum-only state; if that ioctl fails, the
-descriptor is closed and reopened in checksum-only or raw mode. The session
-budget is configured once; partial common setup remains session-owned through
-raw fallback and cleanup. Startup logs both the active mode and requested GSO.
-That active mode fixes framing in both directions through stop and restart.
-
-The checksum probe is always exclusive. Requested `gso:false` preserves the
-nonexclusive attachment path for pre-existing raw interfaces, including its
-resolver-baseline ownership; requested `gso:true` still rejects name conflicts.
-No offload is negotiated on a nonexclusively attached interface.
-
-Checksum-only mode rejects every non-NONE GSO type before trust or work admission.
-`TUN_F_CSUM` permits deferred checksums but does not require `NEEDS_CSUM` on each
-record: completed, unmarked and applicable `DATA_VALID` input keep their existing
-validation and admission rules.
-
-Outside the direct trusted pair described below, ordinary `GSO_NONE` TCP/UDP
-records with matching `NEEDS_CSUM` coordinates complete their checksum on the
-selected event worker before packet publication. This covers complete IPv4
-datagrams and plain IPv6 TCP/UDP without extension headers. The reader retains
-generic checksum completion for other metadata and keeps fragment handling
-before worker selection. No accepted record is rejected merely because it cannot
-use worker completion. Compact packet storage and the preflighted checksum plan
-travel through the existing worker FIFO; reader draining remains batched and
-completion cannot alter the transport tuple. Ordinary `GSO_NONE` records of
-either IP family remain accepted. For TCPv4 GSO, the reader validates the entire
-aggregate, selects a worker using the ordinary reader-placement policy, and
-transfers the aggregate buffer and conversion plan to that worker. In single-reader
-mode this is the visible TCP flow's hash worker, matching ordinary records of the
-same flow. The selection survives capacity retries, and all segments of the record
-keep it; a later consumer establishes flow ownership. Outside the
-intact delivery path below, the worker allocates independent MTU-sized packets,
-copies headers and payload, uses the GSO payload size, adjusts TCP
-sequence/FIN/PSH/CWR, and completes IPv4 lengths, IDs, and both IPv4 and TCP
-checksums before normal TunDevice delivery, logging, or packet publication in
-ordinary mode. The direct trusted pair delivers assured
-TCPv4 aggregates intact and omits transport completion as specified below.
-IPv4 and TCP option bytes retain the negotiated contract's copying semantics
-when segmenting. A partial TCP seed must retain the kernel's pseudoheader
-contribution while changing its length; the IPv4 header's current destination
-can be a source-route hop rather than TCP's final destination. Valid negotiated
-TCPv4 GSO traffic is not filtered by a TCP-option allowlist. No virtio metadata or checksum-assurance flag reaches the chain; ordinary
-packet repair requests remain separate from private TUN work.
-
-Ordinary `NEEDS_CSUM` completion uses `tunLinuxOffloadCompleteChecksum()` to
-sum the metadata-selected span, including its existing checksum-field seed.
-That helper stores an arithmetic zero as `0xffff`, matching Linux
-[`skb_checksum_help()` / `CSUM_MANGLED_0`](https://github.com/torvalds/linux/blob/master/net/core/dev.c)
-for any accepted protocol. The rule applies on both the worker and reader
-completion paths. TCP GSO segment completion instead preserves a computed TCP
-zero. Keep this offload encoding outside the generic checksum backend.
-
-Every Linux receive mode has one FIFO per event worker. Ordinary batches,
-checksum work and GSO work share that FIFO, so a later ordinary packet cannot
-overtake unfinished GSO work on the same worker. Each callback shares a budget of 256 packets and
-256 KiB across ordinary packets, GSO segments, and intact aggregates. An intact
-aggregate consumes one packet from that budget and its full IPv4 length from the
-byte budget. Completed small aggregates share remaining capacity with subsequent
-FIFO entries; an aggregate boundary alone does not force rescheduling.
-An unfinished aggregate remains the FIFO head and
-schedules a continuation without needing another TUN read event. Queue locking
-covers work/batch admission and FIFO maintenance, not each generated segment.
-
-The kernel's requested `gso_max_segs` value of 2,048 is best effort: failure
-is logged and GSO continues. It limits some producers, but is not an ingress
-validity bound: forwarded/injected GSO can exceed it. Before publication, the
-device validates and stores scratch capacity, final padding and allocation charge
-from checked best-fit pool geometry without retaining a dummy packet allocation.
-Each reader allocates its own scratch under the fatal heap-allocation policy.
-Unsupported geometry or OS offload setup refusal can fall back to raw-IP framing.
-Segment admission transfers scratch itself to worker work and obtains a
-replacement; the reader does not copy aggregate payloads. Every non-segment
-record, including assured ordinary input, copies only its IP bytes into the
-queried best-fit allocation and retains scratch. Its reservation covers that
-actual allocation and work metadata, one packet slot and no output allowance.
-
-The session's 512 packet-slot and 8 MiB allocation-charge budget covers queued
-ordinary packets and GSO work. Each GSO item reserves its actual aggregate
-allocation, work context, and one maximum output allocation allowance, with two
-packet slots. It retains that allowance through segmented or intact delivery and
-releases the reservation after finishing or being discarded. Workers do not
-wait for capacity. When admission is full, the owning worker keeps its pending
-input, suspends native read interest, and returns to its event loop until a
-session capacity notification schedules a retry. Reader
-drain staging and fragment storage have separate existing bounds; session and
-FIFO-message metadata are bounded separately by packet count. The 8 MiB limit
-is an admission charge, not a total process-memory bound. There is no
-drop-only segment-count limit. Ordinary records retain the existing fragment
-policy; reassembly can publish a complete datagram larger than the TUN MTU
-without re-entering the GSO converter.
-
-TunDevice and RawSocket accept an optional `fragment-policy`, either
-`reassemble` or `preserve-fragments`. Omission selects `reassemble`; an explicit
-invalid value, including `null`, rejects startup. The policy is immutable for
-the reader session and is passed to all TUN and capture backends. Write-only
-RawSocket instances have no ingress to assemble.
-
-Fragment policy does not impose a node-name or topology allowlist. Normal chain
-and layer validation remains in force. Reassembled ordinary packets may pass
-through transforms, branches, packet/stream bridges, egress devices or sinks;
-each component remains responsible for its input and output contracts.
-
-| Boundary | Contract |
-| --- | --- |
-| Device ingress, `reassemble` | Publish complete IPv4 datagrams after bounded assembly; ordinary unfragmented input follows the existing path. |
-| Device ingress, `preserve-fragments` | Preserve fragment bytes/boundaries and fragment-aware worker selection. |
-| `PacketsToConnection`, upstream packet input | Must receive a complete IPv4 datagram before fake DNS, routing or lwIP input. |
-| `ConnectionToPackets`, downstream packet input | Must receive a complete IPv4 datagram before flow lookup, worker injection or lwIP input. |
-| Raw packet egress and packet/stream serialization | Enforce the boundary's packet-size and applicable transmit-MTU limits; ingress reassembly does not provide output fragmentation. |
-| TunDevice write into the OS | Accept supported IPv4 packets up to 65,535 bytes independently of `device-mtu`, subject to structure, checksum, queue and native-backend checks. |
-
-At either packet-to-stack input, MF or a nonzero fragment offset causes a bounded
-input drop; DF alone is allowed. Reject after structural normalization and before
-stack delivery. CTP also filters destination/protocol before rejecting fragments and
-never reads transport ports from rejected fragments. Rejection must recycle the
-input, settle any copied message and ingress gate exactly once, preserve the
-chain-owned packet line, and leave unrelated connections running. The first drop
-logs a warning; subsequent drops increment the instance counter, with its total
-logged at destruction. Structural packet validation/drop behavior remains unchanged.
-
-CTP's two packet-handoff directions share a 16 MiB / 4096-allocation instance
-budget, charged before allocation with metadata and explicit alignment padding.
-Output saturation returns `ERR_MEM`; return saturation drops the packet. Keep
-force-queued delivery and settle every terminal path. A custom pbuf retains its
-charge until actual free, using budget storage independent of tunnel lifetime.
-Egress charges a complete packet-sized sbuf allocation, including its chain
-padding, and transfers that same buffer through the forced worker message. No
-second buffer is allocated at delivery; the next receiver owns its retention
-limit after transfer. First-refusal diagnostics and
-per-direction destruction totals report overload without logging every packet.
-
-PTC fake-DNS cache entries protect the latest successful answer's advertised TTL
-using a shared monotonic clock. Refresh on every committed answer and refuse new
-names with SERVFAIL when no expired, unpinned slot exists. Failed transactions
-preserve names, addresses, leases and LRU order. Accepted names contain ASCII
-letters, digits, hyphens and underscores within DNS labels; reject embedded NUL,
-literal label dots and other unsupported bytes before cache mutation so length-aware
-policy and C-string resolution share one canonical lowercased identity.
-
-Reassemble before these consumers, regardless of whether fragments originate
-from a device or another node. `preserve-fragments` is not rejected at startup
-merely because a stack is downstream: the actual delivered packet is checked.
-A device policy affects only that device's reads. In particular, a direct
-`ConnectionToPackets`/`PacketsToConnection` pair cannot exchange fragmented
-output without an intervening reassembly boundary. Both nodes may still emit
-IPv4 fragments on their packet output sides.
-
-Reassembly accepts the existing 20-byte IPv4-header subset, exact total length,
-valid header checksum, nonempty payload, aligned nonfinal fragments, and payload
-ends at most 65,515. The active direct TUN/PTC pair omits only the header checksum
-verification; TunDevice configures that trust on its fresh fragment table before
-publishing the reader, and the choice remains fixed across session generations.
-Other device fragment tables retain verification. Ordinary unfragmented/non-IPv4
-input bypasses assembly.
-One session owns all incomplete bytes; no incomplete datagram is published.
-Completion requires fragment zero, consistent final end and gap-free coverage.
-Fragment zero supplies the header including TOS, TTL, reserved and DF bits; MF
-and offset are cleared, total length and IPv4 checksum are rebuilt. Transport
-bytes and checksums are unchanged. The direct trusted Linux TUN/PTC pair skips
-whole-datagram transport checksum verification after reassembly. Other routes
-retain their downstream consumer's validation policy.
-Overlaps are dropped without overwriting accepted bytes; conflicting ends and
-range exhaustion poison the identity. Raw overlapping zero with staged tails
-also poisons, preserving the former local rejection rule.
-
-Each session has at most 256 entries, 16 disjoint ranges per entry, and 8,192
-accepted fragments per datagram (enough for a maximum IPv4 datagram composed of
-minimum-size fragments). Normalized storage is bounded to 4 MiB of actual sbuf
-allocation charge, including capacity, padding, header and explicit alignment
-overhead. This accommodates dozens of full datagrams while bounding sparse-tail
-attacks. Growth reserves old plus new allocations simultaneously and copies only
-accepted ranges. Raw mode retains at most 16 pre-zero tails per entry and 256
-in total, under a separate 32 MiB actual allocation-charge limit, allowing the full
-16-tail staging window even with 1 MiB device receive buffers plus overhead. Fixed entry and
-range arrays bound metadata separately. These limits exclude pool caches and RSS.
-
-Entries expire after 15 seconds without deadline refresh. Refusal/expiry keeps
-one fixed 15-second local poison interval; retries do not extend it. Opportunistic
-sweeping can retain bounded expired storage while idle. Retirement releases all
-storage after reader quiescence (or external-thread join) and any required
-pool-owner reset; poison survives restart until its
-local deadline. No downstream timer epoch or residue receipt controls this owner.
-IPv4 identification reuse still has the protocol's inherent delayed-fragment
-ambiguity.
-
-Completed packets retain onward padding and use ordinary reader placement:
-the receiving worker with multiple queues, or the effective complete-packet
-classification (including opaque mode) with a single reader. Queued session messages
-still reject stale generations.
-Once delivered, complete packets follow ordinary buffer ownership, including
-delays, duplication and drops; there is no late device-generation receipt. Raw
-mode preserves fragment bytes and boundaries and stages tails until fragment
-zero supplies the existing field-classification key, including SCTP support.
-The destination uses the common32 worker hash separately from the unchanged
-full64 consistency fingerprint. TCP, UDP and SCTP fragments use the leading
-fragment's port fields under the existing generic parser. SCTP (protocol 132)
-therefore retains port-based fragment association even though device receive
-classification treats its complete packets as opaque. Other protocols retain
-address/protocol fragment association in every mode, including spread; no
-mode-dependent opaque-prefix fragment association is added. This placement makes
-no downstream residue or post-publication generation guarantee.
-
-Assembly may produce complete datagrams up to 65,535 bytes. Packet/stream
-serialization and raw-egress size limits remain; an oversized packet may be
-dropped at those boundaries. TUN writes inject these packets into the OS without
-applying the interface transmit MTU as an incoming size limit. Transforms must
-handle the complete packets they receive within their own contracts. Fake DNS
-sees only complete UDP queries; fragments from any source are dropped at the
-packet-to-stack input.
-
-## Linux capture conntrack policy
-
-Each Linux `RawSocket` capture entry in `raw PREROUTING` checks a source range,
-the device's protocol filter and `addrtype --dst-type LOCAL`. Every path into
-its private selector and opaque-distribution chains must pass through this
-complete admission check; the internal rules only select an allocated queue.
-Capture selects local-unicast input. Ordinary transit traffic, broadcasts and multicast continue through
-the host stack. Active NF_DROP consumes the original before conntrack, DNAT and
-the normal routing decision. No incoming NOTRACK rule is installed. Preserve
-ordinary raw priority, fragment reassembly ordering and the capture payload limit.
-PMTU/ICMP delivery remains separate.
-
-`dont-capture-protocols` is a set of literal IPv4 Protocol bytes (integers
-0..255); omission and `[]` exclude nothing and duplicates are idempotent.
-Alternatively, `capture-protocols` accepts the same values as an allowlist;
-omission selects all protocols and an explicit empty array selects none.
-The two keys are mutually exclusive, including empty arrays. Compile the
-allowlist into the same exclusion predicate once at creation. Apply the same
-predicate to every guarded PREROUTING entry, including direct single-queue
-rules, so an unselected protocol from a configured source reaches ordinary host
-conntrack and firewall processing.
-Filtering only after queue delivery is too late to preserve conntrack. These
-options never change the marked raw socket's OUTPUT exemption.
-
-Capture selection uses source-IP ranges and IPv4 Protocol values, without TCP
-port matching. Selecting protocol 6 captures ordinary TCP as well as fake-TCP
-carriers from matching sources, including SSH/HTTPS between those endpoints.
-A later codec's port rejection cannot return a captured packet to the host stack.
-Flow hashing may still read visible transport ports for worker selection; it
-does not narrow which ports are captured.
-
-Linux builds a fixed-size classic BPF bitmap lookup once during capture creation
-and stores its text on the device. Nonempty exclusions require the iptables
-`bpf` match (`xt_bpf`); empty exclusions add no match. Use the identical predicate
-for insertion, rollback, deletion, and cleanup retries in both tables. Literal
-protocol zero must work despite `iptables -p 0` meaning all protocols. Read only
-the IPv4 Protocol byte; exclusions must not interpret or validate opaque
-transport headers or change normal fragment reassembly. Windows includes the
-same literal exclusions in its WinDivert filter using `ip.Protocol` comparisons.
-The constructor consumes the borrowed exclusion set synchronously; neither
-backend retains a pointer into the node's settings.
-
-Prepare the inactive queue readers before rule installation and service them
-with NF_ACCEPT from the lifecycle coordinator during commands. For multiple
-queues, allocate the complete tree and ownership ledger, create every chain,
-and populate children before parents. Populate the opaque distribution chain
-before publishing its root guard. Publish guarded PREROUTING entries last, only
-after the complete graph is installed. Activate capture after every direct rule
-or entry jump succeeds. Insert those entries at the head of PREROUTING so that
-a later-started device takes precedence when ranges and protocols overlap. An
-admission miss continues at the next calling rule. Append private rules in
-execution order: the root opaque guard first when present, then each node's
-conditional upper action and unconditional lower action.
-
-On rollback or shutdown the lifecycle owner removes single-queue rules directly
-from PREROUTING. For multiple queues, reconcile and remove all entry jumps;
-if any remains installed or uncertain, retain the whole private graph. Once
-entries are confirmed absent, delete exact owned internal rules in
-ancestor-before-descendant order, removing parent gotos and the opaque guard
-before their descendants. If a rule remains present or uncertain, retain all
-chains and the unprocessed remainder for retry. Only after every owned rule is
-confirmed absent, attempt `-X` for each confirmed-owned chain independently. A
-busy or outcome-unknown chain must not prevent deletion of other confirmed-owned
-empty chains. Preserve every unresolved chain's ledger state and keep fallback
-and restart blocked until all objects are resolved. Never flush foreign contents.
-
-Track every entry, internal rule and chain independently as absent, installed
-or outcome-unknown. Add/delete specifications and ownership comments must be
-identical. Reconcile uncertain outcomes in their actual chains. In `iptables -S`
-output, read chain names and input and output interface names literally. Quotes
-and backslashes can be part of a name. Consume the interface name as one argument
-even when it resembles an option. A quoted comment may span lines. If another
-quoted argument crosses a newline, or the listing is otherwise ambiguous or
-incomplete, preserve outcome-unknown state. A same-named empty chain alone
-cannot establish ownership after uncertain creation. Retain unresolved cleanup
-for bounded retry and report the token or chain name. Even a remaining empty
-chain blocks fallback and restart. Closing native descriptors
-must not discard the ledger needed for cleanup retries. Do not mutate it from a
-normal worker receive callback or run blocking firewall commands in the
-stop-request phase.
-
-Queue-number selection must inspect filter INPUT and the entire raw table,
-including unlinked chains, to avoid reactivating stale or foreign queue rules.
-An unsuccessful or oversized inspection cannot establish availability. Closed
-queues use `--queue-bypass`. Accepted packets resume at later tables, skipping
-remaining rules in the queued table. Early accepted packets
-can undergo normal conntrack processing. Residual NFQUEUE rules still require
-cleanup; this implementation never reclaims another process's rules.
-`skip-sysctl` suppresses Capture's global sysctl tuning batch only, never queue
-rules or the independent per-device `kernel-queue-tune` setting.
-
-## Linux raw output conntrack policy
-
-Linux raw output always bypasses conntrack. An explicit `mark` must be an
-integer from `1` through `UINT32_MAX`, dedicated to WaterWall traffic. Validate
-before narrowing to `uint32_t`; reject zero, fractions and other types. The exact
-configured value serves both policy routing and the output NOTRACK rule. Shared
-marks also exempt unrelated traffic, so their dedication is an operator contract.
-Omitting `mark` requests automatic selection on each start. Keep the configured
-mark separate from the effective mark so restarts preserve explicit values and
-repeat automatic collision checks. Windows WinDivert behavior is unchanged.
-
-When no mark is configured, the Linux raw device selects a random mark from values at least `0x00010000`,
-preferring the high half of the 32-bit space. Selection checks `iptables-save`
-mark comparisons/literal assignments and IPv4 `ip rule` fwmark selectors. It
-preserves their match results for an unmarked packet, including masked and
-inverted comparisons: the socket mark affects routing before `raw OUTPUT`.
-These snapshots provide best-effort avoidance, not a global reservation of
-marks on other sockets, native nftables/tc/eBPF rules, or future/concurrent
-policy changes. Do not claim that a high range is reserved for WaterWall.
-
-Set `SO_MARK` and install the exact-mark `CT --notrack` rule in `raw OUTPUT`
-before publishing the writer. Inspection, selection, socket-option, or rule
-installation failure must fail startup and roll back. Keep the ordinary raw
-hook priority and packet-size policy. No per-packet firewall commands are
-needed; normal routing/firewall, MTU, and ICMP-delivery responsibilities remain.
-Host conntrack-based NAT cannot be relied upon for the exempted output.
-
-Only the lifecycle owner runs firewall commands. Stop requests remain
-nonblocking. Close raw-output admission and wait for admitted native sends before
-removing the exemption. Queued and partially sent batches are discarded only after
-native access has ended; stale retry callbacks cannot use a restarted socket.
-There is no raw writer thread to join. Record a rule as pending before
-insertion because a failed or timed-out command may have committed. Remove by
-exact mark and per-installation `WWRAW_NOTRACK_...` comment, reconciling failed
-deletion against `raw OUTPUT`. Retain pending cleanup for retry during teardown
-and report the mark/comment when it remains unresolved. Abrupt process death
-can leave a rule that an administrator must remove; never flush foreign rules.
-
-## Linux capture receive batching
-
-Each worker-owned NFQUEUE socket uses nonblocking `recvmmsg()` with up to 256
-separate packet buffers. It collects only available datagrams and never waits
-for a batch to fill. Queue-local descriptor arrays and unused buffers are reused.
-The per-queue capacity is the smaller of 256 and its share of an 8 MiB prepared
-buffer allowance, using the pool's queried allocation charge. At least one buffer
-per queue remains available even when that existing baseline exceeds the share.
-This allowance excludes descriptor metadata, pool caches, session FIFO storage
-and the fragment table, which retain their separate bounds.
-
-A newly bound empty queue receives an acknowledged cumulative-verdict capability
-probe before capture rules are installed. A supported queue can settle a received
-FIFO prefix with `NFQNL_MSG_VERDICT_BATCH`, using its last wire packet ID, including
-across ID wraparound. This path requires consecutive IDs modulo 32 bits; gaps use
-explicit verdicts to avoid ambiguous signed sequence comparisons after lost
-notifications. Unsupported queues use nonblocking `sendmmsg()` with explicit
-per-packet verdicts. A batch containing an unrecoverable envelope error uses
-explicit IDs for its remaining known verdict obligations before reporting failure.
-Never read a newer batch while any record in the current batch remains unsettled.
-
-Treat kernel error replies separately from captured packet messages. A complete,
-validated `NLMSG_ERROR` with `-ENOENT` for `NFQNL_MSG_VERDICT` or
-`NFQNL_MSG_VERDICT_BATCH` yields `kNetfilterPacketStaleVerdict`: the kernel no
-longer has a matching queued packet or prefix to settle. Validate the sender,
-outer envelope, embedded request header, echoed payload or capped reply, and
-any extended ACK attribute boundaries before allowing that recovery. No packet
-ID is fabricated, no new verdict is owed, and no buffer is published. Both
-scalar and batched receives consume these replies within their work bounds,
-including the coordinator's residual drain budget. Mixed batches retain the
-verdict obligations and receive order of the actual packets. Other valid
-negative error replies retain their kernel errno; invalid control envelopes
-fail rather than being classified as stale. Count rejected verdict messages
-separately from packet discard counts and rate-limit the warning per queue.
-
-Only a successfully sent DROP permits publication of that packet's buffer.
-Partial verdict sends retain their unsent suffix in order. FIFO capacity refusal
-suspends new native reads and retains bounded batch state until capacity returns.
-Pending verdicts must progress before FIFO admission, independently of delivery
-credits. Native `EAGAIN` may defer their suffix while the committed prefix publishes;
-writable readiness and the absolute verdict deadline remain active even when the
-FIFO is full. Settled or failed verdict I/O cancels its timer rather than repeatedly
-rearming an expired deadline during a delivery stall.
-Each receive callback prepares at most 256 received records or 256 KiB of captured
-input, allowing the final record to cross the byte boundary; it also bounds
-native-call attempts separately.
-A prefetched suffix continues through a worker message without requiring a new
-socket-readiness event. Fragment classification and publication preserve receive
-order. Each packet still follows ordinary packet-line buffer ownership.
-
-### Capture worker-message collection
-
-Within one prefetched native batch, Linux Capture collects contiguous ordinary
-ready packets for one destination WID into a single device FIFO message. Each
-packet has already committed its NF_DROP verdict, completed fragment
-classification, and selected its destination once. That destination survives
-capacity retries. A target sequence A, A, B, B, A produces separate groups
-A/A, B/B, and A; collection does not regroup later packets around intervening
-destinations.
-
-The private collector and session message capacity are 32 packets. The session
-fixes its message geometry before the first message-pool allocation and keeps it
-across restart. Every submitted prefix also fits the configured packet limit,
-the sum of real buffer allocation charges, and the shared worker delivery byte
-quantum. A packet larger than the byte quantum uses the existing singleton
-progress exception. Smaller configured budgets shorten the group rather than
-leaving a permanently inadmissible batch at the FIFO head.
-
-Flush the collector before a destination change, a static bound, a fragment
-barrier, or the end of the prefetched batch. Also flush on a nonfatal native
-yield or callback packet/byte limit, including a committed prefix before an
-unsent verdict suffix yields with EAGAIN. Collection never waits for more
-packets, installs a fill timer, or carries a group into the next native batch.
-Pending verdict work retains priority even when FIFO capacity is exhausted;
-its writable interest, continuation, and absolute deadline remain independent
-of a blocked collector.
-
-Every fragment-affinity result except NotFragment is an ordering barrier.
-Dispatch and Complete results retain their own ordered output; Staged and
-ConsumedDrop remain barriers even when they return no output. Flush older
-ordinary packets first, settle that result's output before preparing the next
-record, and never merge it with an adjacent ordinary group. Released tails and
-their deciding packet share the fragment's selected worker, with the tails
-submitted first. Reassembled packets retain the ordinary destination policy
-while crossing this barrier. A capacity retry retains the prepared result and
-never offers the same fragment again.
-
-TryPost admission is all-or-nothing for each submitted prefix. Accepted
-transfers every submitted pointer; Closed consumes every submitted pointer;
-Capacity retains them all. After a grouped Capacity result, retry the same group
-in scalar mode, advancing only after an accepted singleton and stopping at the
-first singleton Capacity result. Keep the unconsumed suffix, selected WID, and
-scalar mode across the ordinary capacity notification; reset that mode only
-after the group settles. Fragment-result prefixes follow the same bounded
-fallback. Publish the reader's waiting flag before each admission attempt, and
-capture packet lengths and charges before transferring ownership.
-
-A destination worker can refuse its drain notification while capture admission
-is still open. In that case Closed settles the submitted prefix. The reader
-continues with the unsubmitted suffix and any prefetched records in order,
-within the usual work limits. Once capture admission closes, the lane owner
-retires its remaining private buffers.
-
-This collection changes device-message contents. Generic worker drain bounds,
-coalesced destination tokens, same-worker burst ownership, and packet-batch
-participant scopes retain their existing roles. Delivery still invokes one
-ordinary packet callback at a time, with the per-packet admission checks
-described in [Part 7](./part7-shutdown-and-signals.mdx#10-external-devices-and-lwip).
-
-## Linux capture packet validation
-
-Linux NFQUEUE capture must preserve deliberately invalid IPv4/TCP/UDP checksums
-and opaque transport bytes, including XORed headers, unusual TCP flags, invalid
-TCP data offsets, and inconsistent UDP lengths. Transport interpretation belongs
-to the receiving tunnel. The capture boundary requires a complete IPv4 packet:
-at least 20 bytes, version 4, a bounded IHL, and an IPv4 total length matching the
-captured payload. Netlink envelope/attribute bounds, kernel sender verification,
-packet IDs, actual truncation detection, and the 1,500-byte capture limit remain
-enforced. Truncation/oversize logging counts only those size failures; malformed
-Netlink messages or invalid basic IPv4 structure use a separate diagnostic.
-
-Only explicit `NFQA_SKB_CSUMNOTREADY` metadata authorizes checksum completion.
-For an unfragmented packet, capture attempts to finish this pending kernel work
-when its headers can be interpreted safely. If completion cannot be performed,
-the bytes remain unchanged and capture still admits the packet. Without that
-metadata, capture neither validates nor rewrites checksums. Fragments are not
-normalized here: the selected shared fragment policy validates them and may stage, reassemble, or
-reject them. Windows capture retains its
-checksum-provenance validation policy.
-
-Windows capture keeps the 1,500-byte receive limit. WinDivert's
-`ERROR_INSUFFICIENT_BUFFER` means that one captured packet was truncated: recycle
-the reader buffer, emit a rate-limited warning and continue while capture remains
-active. Never publish the truncated bytes or fail the device for this packet-local
-outcome. Other terminal receive errors retain the existing device-failure and
-shutdown path.
-
-## Shared lwIP checksum backend
-
-The shared lwIP build, including both packet/connection bridges, routes its
-generic Internet sums through `LWIP_CHKSUM = wwLwipChecksum`. The adapter calls
-`calcGenericChecksum()` and removes the final complement without swapping bytes
-or normalizing zero. For example, bytes `01 02` produce raw sum bytes `01 02`
-and completed checksum bytes `fe fd`. lwIP retains responsibility for pbuf-chain
-parity, IPv4/IPv6 pseudoheaders, checksum fields, and protocol zero semantics.
-
-`calcGenericChecksum()` returns the final complemented checksum in network byte
-order, including a legitimate zero result; it performs no zero normalization.
-Verification includes the checksum field and any required pseudoheader seed and
-expects a result of zero. Verification and raw-sum callers must preserve that
-arithmetic result. Applying `0 -> 0xffff` in the generic backend would break
-those consumers.
-
-Protocol and offload helpers own output encoding. Enabled UDP generation stores
-an arithmetic zero as `0xffff`; in IPv4 UDP, a transmitted zero means checksum
-disabled ([RFC 768](https://www.rfc-editor.org/rfc/rfc768.html)). Ordinary TCP and
-IPv4 header generation preserve a computed zero. Ordinary TUN `NEEDS_CSUM`
-completion follows the Linux offload rule described above. These encoding
-decisions belong after calculation in the appropriate helper, never in
-`calcGenericChecksum()` or `wwLwipChecksum()`.
-
-The adapter accepts a nonnegative `int` length and readable storage for that
-span; zero length permits a null pointer and returns raw zero. Spans exceeding
-65,535 bytes use even 65,534-byte chunks, combining raw sums with end-around
-carry. It neither traverses pbuf chains nor allocates or copies payload bytes.
-It must call only the generic backend path, never packet-checksum helpers that
-can re-enter lwIP.
-
-The checksum function pointer starts at the portable implementation, including
-for standalone lwIP callers before application startup. `checkSumInit()` selects
-AVX2 when compiled and supported, otherwise SSE3 or portable C. Selection is a
-startup-only operation before concurrent checksum users are published; checksum
-calls perform no lazy initialization or locking.
-
-The portable backend reduces its 64-bit payload accumulator before adding saved
-overflow carries. It combines the resulting 32-bit sum and the generic checksum
-seed in a 64-bit temporary before final folding, preserving end-around carry at
-both stages.
-
-Checksum-on-copy and generation/verification support remain enabled globally.
-Ordinary PCBs cache and combine payload contributions across writes and
-retransmissions. Per-netif checksum controls initially enable every check and
-generator. Only the direct trusted pair below changes checksum policy; IPv4
-header generation remains enabled on every route.
-
-### Direct TunDevice / PacketsToConnection checksums
-
-Only a reciprocal immediate Linux `TunDevice -> PacketsToConnection` pair may
-select trusted IPv4 header and TCP/UDP transport checksums. Both nodes advertise
-`kNodeFlagSupportsTrustedPacketChecksums`. TunDevice selects its private receive
-policy and publishes `kNodeFlagTrustedPacketReceiveChecksumsActive` on both
-instances before starting device threads. This happens automatically in raw,
-checksum-only and GSO modes, independently of `gso`; no extra setting is needed.
-Non-Linux devices, interposed nodes and a pair of TUN devices retain ordinary
-verification. PTC reads the published receive mode when each owner-worker route
-is created lazily, regardless of node start order. The mode remains immutable
-through quiescence, pending work settlement and teardown.
-
-This pair assumes all IPv4 input supplied by the kernel TUN interface has valid
-IPv4 header and TCP/UDP checksums, including forwarded input that the kernel may
-not have transport-verified. Corrupted payload can therefore be accepted,
-acknowledged and forwarded through a new connection with a fresh valid checksum.
-This is the kernel-boundary contract, independent of checksum metadata assurance.
-Other packet consumers and devices do not inherit it.
-
-The active TUN validates IPv4 structure without verifying its header checksum,
-including fragment admission and trusted ordinary/GSO writes. It skips TCP/UDP
-receive verification for unmarked ordinary records, after reassembly, and before
-GSO segmentation. The active PTC netif and fake DNS omit incoming IPv4 header and
-TCP/UDP checksum verification. Structure, exact lengths, metadata consistency,
-partial-fragment rejection, reassembly limits, repair requests, alignment copies,
-flow lookup, receive credit and output admission remain enforced. IPv6 and
-UDP-Lite verification remain enabled. Header generation remains enabled: lwIP
-output, reassembly, segmentation and GSO aggregation still produce valid IPv4
-header checksums.
-
-Complete TCP/UDP records with matching `NEEDS_CSUM` coordinates, or applicable
-`DATA_VALID`, carry positive assurance only in TUN-private queued work.
-Simultaneous flags are rejected. Receive trust does not manufacture positive
-metadata assurance for unmarked records. Ordinary records, generated GSO
-segments and intact aggregates share the existing bounded worker FIFO; no
-checksum-assurance marker is added to an sbuf or line. The sbuf repair request
-is separate and never certifies received bytes.
-
-With active GSO on this pair, preflighted, assured TCPv4 GSO is delivered intact
-as one complete, unfragmented IPv4 packet of at most 65,535 bytes. PTC's custom pbuf
-wraps the aggregate for lwIP input without userspace segmentation or transport
-checksum completion. The aggregate retains its position in the device worker FIFO; PTC establishes
-the current tuple's flow worker internally before stack input. lwIP sees one larger TCP segment;
-no GSO metadata or original segment count is passed into the stack. Unmarked GSO
-uses the existing segmentation path without pre-segmentation transport checksum
-verification. Supported partial GSO seeds retain the kernel pseudoheader
-destination; segmentation adjusts the transport length and completes IPv4
-headers. Generic offload coordinates retain materialization; partial IP
-fragments are rejected. Preserved ordinary fragments reach PTC's bounded
-input-drop path. IPv4 UDP checksum zero remains disabled and TCP zero remains a valid
-checksum. UDP lengths must be bounded by the IP payload. Positive offload
-assurance and partial writes require an exact UDP span; a shorter declaration
-retains ordinary conversion instead of certifying its unchecked suffix.
-
-Receive trust and transmit capability are independent. After successful Linux
-virtio/checksum setup, validated scratch geometry and worker FIFO setup, TunDevice also
-publishes `kNodeFlagTrustedPacketChecksumsActive` on both instances. This transmit
-mode requires actual negotiated checksum support and ready resources, including
-checksum-only mode with `gso:false` or a rejected GSO upgrade; raw fallback does
-not qualify. PTC's `ww_trusted_receive_checksums` controls the receive exemption;
-`ww_partial_transport_checksum` controls only the negotiated transmit policy.
-Never enable partial transmit checksums solely because receive trust is active.
-
-Only transmit-enabled, exactly bound IPv4 PCBs copy TCP payload without
-checksum-on-copy work. These copy-only writes keep ordinary copying below 64
-bytes and call WaterWall's `wwMemoryCopyLarge()` entry point for larger spans,
-without requiring aligned payload addresses. Uncomputed segment caches remain
-invalid through append and split operations. When a full output sum is needed,
-an invalid cache selects a checksum over the actual pbuf chain. Raw TUN retains
-complete software-generated output checksums and checksum-on-copy.
-
-In negotiated transmit mode, complete IPv4 TCP/UDP output fitting the actual
-netif MTU may omit its transport sum. The transport paths call `ip_output_if` with
-no IP options and account for its generated `IP_HLEN` header; other callers must
-supply their actual header length. Output needing fragmentation receives a full
-transport checksum first, including oversized UDP and exceptional TCP
-retransmissions. Fake DNS uses the same immutable route MTU and header geometry.
-Its receive exemption applies only on the receive-trusted instance; other
-instances still validate UDP before cache mutation.
-
-The transmit-enabled ordinary TUN writer replaces each complete supported
-packet's checksum field with the folded, non-complemented pseudoheader seed and
-emits ten-byte little-endian virtio metadata: `NEEDS_CSUM`, `GSO_NONE`, exact
-checksum start and offset, and zero GSO fields. A zero partial UDP seed is valid.
-Fragments and other protocols retain zero metadata; no fragment requests
-whole-datagram completion. The kernel can deliver partial packets locally or
-complete/offload them when forwarding. `DATA_VALID` is never used to ask a TUN
-writer to repair bytes. ConnectionToPackets, raw/capture devices and ordinary
-PTC netifs retain full checksum behavior, including when sharing an engine with
-an active route.
-
-### PTC output dispatch and TUN TCP aggregation
-
-PTC detaches one owned best-fit sbuf from lwIP output. Only its reciprocal
-immediate enqueue-only TunDevice sink may receive it inline on the exact packet
-worker; other neighbours stay deferred. The same rule covers fake-DNS fragments.
-Normal-line callbacks retain their deferred reentry boundary.
-
-TUN output is deferred onto the submitting event worker, with one pending flush
-per worker FIFO. Workers may write the native device concurrently; no application
-mutex covers native writes. FIFO order is preserved within each worker, and
-direct PTC flows stay on their owning packet worker. There is no total order between
-independent workers. Admission remains bounded across the whole device.
-
-On an active direct trusted Linux pair with active TCPv4 GSO, each worker
-collects only already-available FIFO entries, without a fill timer or per-flow
-cache. It combines only adjacent exact IPv4 TCP data packets with IHL 20, valid
-headers, original lengths within MTU, identical flow/ACK/window/options/DF/TTL/TOS
-and reserved/urgent semantics, consecutive IDs and contiguous wrapping sequence
-numbers. Only ACK and final PSH are supported. The first payload sets `gso_size`;
-a shorter final member or PSH closes the record. An aggregate is at most 65,535
-IPv4 bytes and 64 members. Controls, UDP, fragments and incompatible packets keep
-ordinary order and framing; no packet-line or sbuf GSO marker is introduced.
-
-A private header carries the combined IPv4 length/checksum, first ID/sequence,
-final PSH and folded non-complemented pseudoheader seed for the complete TCP span.
-Ten-byte little-endian virtio metadata requests TCPv4 GSO and checksum completion
-at TCP offset 16. The native `writev()` receives that header and original payload
-slices as one record. EINTR retries retain ownership; a short result is never
-replayed. Linux TUN's pre-injection `EINVAL` rejection falls back to originals and
-atomically disables aggregation for that device generation with one diagnostic,
-leaving framing and checksum trust unchanged. Already-admitted writes on other
-workers may complete. Checksum-only writers never form GSO records; trusted
-ordinary TCP/UDP writes retain partial seeds and `NEEDS_CSUM` with `GSO_NONE`,
-while untrusted ordinary writes use zero metadata and complete IP bytes.
-Invalid generated metadata remains a defect. Other I/O errors
-retain the device's existing transient, packet-local and fatal handling.
-
-## Consumer-owned packet worker affinity {#decoded-packet-worker-affinity}
-
-`packet_affinity.h` provides a fixed consumer continuation, bounded shared
-fragment storage and one FIFO per destination worker. Complete IPv4 TCP/UDP
-packet-line input selects the shared symmetric 32-bit worker hash. The consumer decides
-where that requirement begins: device receive steering is a locality choice,
-not a substitute for ownership at a later transformed tuple.
-
-Single-reader native TCP/UDP receive locality must be preserved even when a
-consumer applies affinity later. Assigning ordered segments `1,2,3` to workers
-`0,1,0` can deliver `1,3,2` when worker 1 is delayed. The consumer FIFO cannot
-recover the earlier receive order because segment 2 has not reached it yet.
-ECH-SNI then treats the sequence gap as a capture failure and marks the current
-flow generation passthrough. Keeping each visible flow in one receive FIFO
-prevents this artificial gap; it does not repair network reordering. Opaque
-receive placement follows the effective device mode; spread retains parallel
-distribution and its possible earlier reordering. The
-`testReaderSkewPreservesClientHello` ECH regression exercises this requirement
-through the real reader, consumer dispatcher and capture paths.
-
-PTC invokes the dispatcher before its stack entry. IpManipulator installs an
-upstream entry boundary only for `first-sni`, `smuggle-sni`, `overlap-sni`,
-`synfin-sni`, `ech-sni-trick` or `smuggle-fin`; downstream it dispatches after
-protocol/port restoration and before stateful processing. Plain ProtoSwap
-encoding and decoding stay on the arrival worker; protocol/checksum conversion
-does not require a flow owner. PingClient/PingServer forward decoded native packets on their arrival worker.
-WireGuard wrappers marshal protocol work to worker 0 and publish decoded packets
-on that worker's persistent packet line; PTC then establishes its flow ownership. PacketsToStream and
-StreamToPackets map decoded packets to the receiving stream worker's packet
-line; StreamToPackets rechecks the authorized source generation before
-publication and retains return-carrier rendezvous selection. The next stateful
-consumer establishes its own ownership. TesterClient/TesterServer do so at
-packet input when `packet-ipv4.worker-affine-flow` is enabled, before accessing
-the selected worker's verification state. Stateless relay paths need no affinity,
-and opaque protocols without a native TCP/UDP tuple stay local. CTP retains its
-existing connection-owner lookup and output
-routing rather than adding a generic input hash before the exact-owner lookup.
-
-A `flowAffinityTunnelCreate()` helper is available for an actual chain boundary.
-It is internal, has no JSON-registered node or user setting, and dispatches only
-its constructor-selected upstream or downstream payload direction. Opposite
-payload and lifecycle callbacks pass through. Before forwarding Finish, the
-helper closes that exact packet worker lane and discards its queued payload;
-already-published task/cancel tokens still settle before destruction. It owns its
-metadata and dispatcher, not a neighbour or normal line. Its owner inserts it during mutable construction
-and destroys it after runtime settlement. PTC and IpManipulator use the dispatcher
-internally, preserving their exact processing boundaries and physical adjacency.
-
-Each context accepts at most 512 retained packets and 8 MiB of allocation charge
-across all destinations, counting queue records and the active packet through
-continuation return. Fragment staging has its separate existing bounds. Capacity
-refusal drops the new packet. All accepted local, foreign and reentrant producers
-join the same destination FIFO; a local arrival never bypasses older admitted
-work. An empty local queue can drain synchronously inside an admitted normal
-callback, inheriting its packet-batch scope. Otherwise one coalesced worker token
-yields after 256 packets or 256 KiB and requeues unfinished work; one packet can
-cross the remaining byte quantum. Each deferred drain opens a packet-batch scope
-so consumers retain ACK batching.
-
-A scheduled destination retains its worker packet line; records own their sbufs
-and carry their checksum requests. Worker-message refusal or cancellation drops
-that destination's accepted FIFO. Cancellation uses detached destruction and no
-worker pool or owner-only tunnel state. Context mutex and queue storage remain
-live until producers, callbacks and messages settle. Context destruction then
-releases staged fragments and synchronization storage.
-
-Preserved TCP/UDP fragments use the leading fragment's ports to select the same
-worker as complete packets in that flow. Later fragments arriving first are held
-within the existing shared fragment limits, not hashed independently by IP ID.
-The helper preserves fragment bytes and boundaries; pending fragment checksum
-requests are completed before storage. It never moves normal lines. Other
-protocols and one-worker execution continue directly. FIFO order is admission
-order at this boundary; the dispatcher cannot reconstruct global packet arrival
-order across independently running readers.
-
-## ProtoSwap checksum representation
-
-ProtoSwap normalizes the TCP/UDP checksum's source and destination address
-contributions to zero before mapping, then restores the current addresses'
-contributions when decoding. The actual IP addresses stay intact. The mapped
-checksum still uses the native TCP (`6`) or UDP (`17`) pseudo-header protocol,
-not the mapped number. Address rewrites between endpoints therefore preserve
-valid checksums after decoding, without payload scans, packet expansion, or
-per-flow state. Both endpoints must use this checksum convention.
-
-Without an existing recalculation request, the incremental adjustment preserves
-invalid checksum residuals and detection of payload corruption. Disabled IPv4
-UDP checksum zero stays zero; enabled UDP arithmetic zero is transmitted as
-`0xffff`. TCP zero is an ordinary checksum value.
-
-Every fragment receives the protocol mapping. Only the fragment containing both
-transport checksum bytes receives the address adjustment, including a later TCP
-fragment after an 8- or 16-byte first fragment. Fragmentation may occur before
-encoding or between endpoints; checksum conversion itself needs no reassembly
-or ordering state. Plain ProtoSwap forwards decoded fragments on the current
-worker; any required fragment association belongs to the later consumer.
-Fragments of one datagram must receive consistent final addresses. Malformed
-IPv4/transport lengths, partial checksum fields and invalid local fragment
-geometry pass through unchanged, with their pending request preserved. Trailing
-buffer bytes are excluded from the transform; final writers still validate the
-packet length.
-
-Native shaping and port ghost run before upstream normalization. An existing
-checksum request is completed under the native protocol and actual addresses
-before encoding, in either callback direction; a failed request prevents mapping.
-For fragments, that request repairs only the IPv4 header. Decoding restores the
-address contribution and native protocol before downstream port restoration or
-TCP/TLS parsing. Existing downstream checksum requests are handed onward;
-upstream decoding can complete them immediately. ProtoSwap creates no new
-recalculation request. Arbitrary payload edits while mapped require a transform
-that understands this checksum convention.
-
-The shared `updateIpv4TransportChecksumAddresses()` helper takes an effective
-TCP/UDP protocol separately from the visible IP protocol and explicit old/new
-address contributions in network byte order. This byte-oriented helper must
-never manage an sbuf's checksum request. It applies RFC 1624 equation 3 with 16-bit complements and
-end-around carry, and changes at most the two transport checksum bytes.
-For whole packets, validate TCP minimum header/data offset or UDP declared length
-against IPv4 total length using the effective protocol. For fragments, compute
-`fragment_start = fragment_offset * 8` and locate TCP offset 16 or UDP offset 6
-relative to the original IP payload. Never form a later-fragment TCP-header
-pointer or require every fragment to contain a full transport header.
-
-Preflight the complete transition before any mutation or request consumption.
-A no-match or rejected transition must leave bytes and the request unchanged.
-A successful encoder must not hand a normalized packet with an unsettled request
-to a generic writer: mapped protocol `1`, for example, would select ICMP checksum
-logic. Preserve the post-transition request per duplicate or delayed packet;
-never restore a consumed request from an earlier cached boolean. An already
-mapped upstream packet is decoded exactly once at this node and forwarded native.
-
-## Encryption packet profile
-
-`EncryptionClient` and `EncryptionServer` use normal L4 lines by default.
-At `Init` they choose stream records for TCP or a flexible offer, and one
-authenticated record per datagram for exact UDP.
-
-Explicit `packet-mode: true` selects Layer-3 metadata, zero line-state size
-and packet-tunnel defaults. The client encrypts upstream and the server encrypts
-downstream. Each decrypts in the reverse direction. Both borrow chain-owned
-packet lines and synchronously forward each accepted packet in the original
-callback direction. Malformed input, wrong keys and authentication failure
-cause the packet to be recycled locally.
-There is no record reader, chunking, retained fragment, per-flow state or timer.
-
-The packet profile only accepts `xchacha20-poly1305`, also its omitted-algorithm
-default. Normal L4 lines support ChaCha20-Poly1305 and AES-GCM.
-Only the L4 profile accepts `max-frame-size`. Both profiles use the salt as the
-BLAKE2s key for the first round, so the salt may contain at most 32 bytes.
-Repeated rounds use the password directly on normal L4 lines, where more than one
-round limits the password to 32 bytes. Packet mode uses SHA-256(password) as
-the fixed-size key for repeated rounds and derives separate client-to-server
-and server-to-client keys from the resulting base key. Each outgoing packet
-draws a fresh 24-byte nonce from the cryptographic random source. Opposite
-directions cannot decrypt one another's packets. Receivers can decrypt packets
-after loss or reordering. They can also accept a replayed authenticated packet.
-
-```text
-plain:     [IPv4][visible TCP/UDP header + options][transport payload]
-encrypted: [IPv4][visible TCP/UDP header + options][nonce:24][ciphertext][tag:16]
-```
-
-There is no TLS-like or second IP header. Actual IPv4 IHL/TCP data offset locate
-the payload. Header/options, addresses, ports, sequence, acknowledgment and flags
-survive; only IPv4 length, UDP length and visible checksums change. The visible
-protocol is AEAD associated data. Mutable IP/transport headers are not protected,
-allowing `IpOverrider`, port rewriting and TTL updates; ciphertext authentication
-does not claim header integrity. Empty transport payload is valid.
-
-Admission requires exact, complete unfragmented IPv4 TCP or UDP, valid TCP header
-bounds, and UDP length exactly equal to IPv4 payload length (no UDP padding).
-Reject MF/nonzero fragment offsets, IPv6, trailing bytes and unsupported visible
-protocols. DF alone is accepted. Ordinary input must have valid visible IPv4 and
-TCP/UDP checksums; disabled UDP checksum zero is accepted and preserved. Checksum
-repair intent authorizes outgoing repair and waives only visible received checksum
-authority, never geometry or AEAD verification. Explicit repair enables a UDP
-checksum even from zero. Successful transforms settle checksum intent.
-
-Expansion is exactly 40 bytes. Final IPv4 length cannot exceed 65535; the generic
-codec does not impose FakeTcpHeader's 1500-byte cap or discover the path MTU.
-It advertises 24 bytes of left padding and manages the tag's required capacity.
-It never adjusts TCP sequence/ACK, MSS or application MTUs. Callers must plan
-payload expansion where sequence or MTU accounting belongs.
-
-## FakeTcpHeader checksum and packet representation
-
-`FakeTcpHeaderClient` and `FakeTcpHeaderServer` reuse the existing IPv4 header,
-insert fake TCP immediately after its actual IHL, then insert one byte recording
-the original IPv4 protocol `P`. The native IP payload follows that byte; there is
-no second IPv4 header, footer or protocol setting. One configured pair can carry
-TCP, UDP, ICMP and opaque protocols packet by packet. Native TCP and its carrier
-both expose protocol 6, so callback orientation selects encoding versus decoding.
-
-```text
-native:  [IPv4, protocol P][original IP payload]
-carrier: [same IPv4, protocol 6][fake TCP + options][P: one byte][original IP payload]
-decoded: [same IPv4, protocol P][original IP payload]
-```
-
-An optional nonempty strict-string `password` creates a private Encryption child
-during chain construction: after FakeTcpHeaderClient, before FakeTcpHeaderServer.
-The child is configured with `packet-mode: true`, `algorithm: "xchacha20-poly1305"`
-and that password, retaining Encryption's default salt/iterations. It participates
-in ordinary layer validation, padding, chain length and destruction. Resolve its
-node type through the registry rather than linking FakeTcpHeader to the optional
-Encryption module. An unavailable required Encryption type must fail startup;
-omitting the password requires no Encryption node and must retain the plain path.
-Each node's own `password` setting alone determines whether it creates its
-private helper. Allow an adjacent, explicitly configured packet-mode Encryption
-stage and allow `FakeTcpHeaderClient -> FakeTcpHeaderServer` to chain directly.
-With matching passwords, the direct pair expands to the client, its private
-EncryptionClient, the server's private EncryptionServer, and the server.
-
-The child's visible transport is fake TCP, so its encrypted payload is the
-protocol byte plus the entire native IP payload, including native TCP/UDP headers.
-Receive decrypts/authenticates before FakeTcpHeader restores native protocol and
-checksum address contributions. Protocol changes such as ProtoSwap must occur
-after encryption on send and be reversed before decryption on receive. Ordinary
-address rewriting remains valid. The helper adds 40 bytes; FakeTcpHeader owns
-both the sequence reservation and final 1500-byte admission including that known
-expansion. Encryption never edits sequence/ACK. Operators must pair any extra
-encryption stages in reverse order on receive and budget their expansion
-separately for the path MTU and sequence progression. Authentication failure drops one
-packet, without destroying the shared line; neither profile rejects valid replays.
-
-All protocol byte values `0..255` are representable. TCP requires its minimum
-header and valid data-offset bounds; UDP requires its minimum header and a
-declared length within the native span. ICMP requires its eight-byte base header
-without interpreting type/code. Other protocols receive only exact IPv4 framing
-checks and their bodies remain opaque, including an empty body. Receive requires
-at least one fake TCP payload byte for the tag. A tag-only carrier is valid only
-for opaque protocols; zero is a present, valid tag value. Reserved or unknown
-protocol values imply neither OS nor downstream protocol support.
-
-Reject duplicate keys in the top-level `settings` object for either node, even
-when both values are identical. Name the repeated key in the diagnostic.
-
-The recommended defaults are `"sequence": "random_port"`,
-`"increment-sequence": true`, `"acknowledgment": 0`,
-`"increment-acknowledgment": false` and `"flags": [{"ack": true, "psh": true}]`.
-`sequence` accepts an integer `0..4294967295`, `"random_node"`, or `"random_port"`. A number seeds every
-client port with that value. `random_node` draws one random 32-bit value for every port to start from;
-`random_port` draws an independent value per port. Draws happen during node
-creation, including when incrementing is disabled; first use and new native
-flows never initialize or reset them. All 32-bit values, including zero, are
-valid and independent draws need not be distinct. Node recreation draws again
-in either random mode or restores the configured numeric start. No mode draws
-a new sequence on every packet.
-
-Each node instance owns the selected starting values and, with incrementing
-enabled, a counter for each selected client port, shared safely across all its
-workers. Encoding uses the selected port's current counter, then advances it by
-one protocol byte plus the complete native IPv4 payload length, plus 40 when its
-password helper is configured, plus one for
-each selected fake SYN or FIN bit, modulo `2^32`. Both bits set add two; other
-flags add none. Payload length includes native transport headers and any
-payload padding, but excludes IPv4 and fake TCP headers/options. SYN/FIN
-consume sequence positions without adding packet bytes. Native flows and peers
-sharing a client-port slot share its counter; new flows do not reset it. Counters are node state,
-never per-line connection state. Ports advance independently, including when
-`random_node` gives them the same starting value.
-
-An encoding refusal must leave sequence counters unchanged as well as preserving
-the buffer. Successful encoding consumes the sequence range even if a later
-node drops the packet. Counter reservation across workers does not guarantee
-wire or arrival order. The exposed fake TCP checksum must cover the actual
-sequence written. With `increment-sequence` set to `false`, numeric and
-`random_node` modes repeat the one chosen value on every outgoing packet;
-`random_port` repeats the chosen value for the selected port.
-
-`acknowledgment` independently accepts an integer `0..4294967295` (default `0`),
-`"random_node"`, `"random_port"`, or `"random_packet"`. With the default
-`increment-acknowledgment: false`, a number stays fixed. `random_node` draws one
-32-bit ACK during node creation for all ports; `random_port` draws one
-independent ACK per selected client port during creation and retains those
-values across all workers and native flows. New native flows do not reset them.
-ACK draws are separate from sequence draws. All 32-bit values, including zero,
-are possible and independent draws may coincide. `random_packet` draws once
-for each successfully encoded packet, only after every expected refusal.
-
-`increment-acknowledgment` is an optional boolean, default `false`. When `true`,
-numeric, `random_node` and `random_port` choices seed separate ACK counters for
-each selected client port. A successful encoding emits the selected counter's
-current value, then adds exactly one modulo `2^32`, independent of payload size.
-For example, `acknowledgment: 5000` gives `5000`, `5001`, `5002` for successive
-encodings on one port; an omitted acknowledgment starts each port at `0`.
-`random_node` supplies the same initial value to all ports, but their counters
-can diverge as traffic uses different ports. All workers and native flows using
-a port share its counter safely, and new flows never reset it. These counters
-belong to the node, never to a packet line. Worker scheduling and network
-reordering prevent any guarantee of consecutive ACKs on the wire.
-
-`increment-acknowledgment: true` with `acknowledgment: "random_packet"` must be
-rejected, not silently adjusted. Neither ACK setting changes `increment-sequence`;
-both sequence-increment settings remain valid with every valid ACK combination.
-An encoding refusal must consume no ACK draw or sequence/ACK increment, and must
-preserve the buffer. A later downstream drop does not undo these operations.
-The fake TCP checksum must cover the actual ACK and sequence written. For
-`acknowledgment`, only the stated integers and exact strings are valid; numeric
-strings, unsupported strings, booleans, fractions and `null` must be rejected.
-For `increment-acknowledgment`, accept only JSON booleans, rejecting strings,
-numbers and `null`.
-
-Receiving packets changes neither outgoing counters nor ACK values. No mode
-derives ACKs from received bytes. Client upstream and server downstream encode
-independently, so peers may use different sequence and ACK modes or initial
-values. Decode consumes no ACK draw or sequence/ACK increment and does not use
-these fields to gate admission or reorder packets; normal carrier checksum
-verification remains in effect. Sequence counters provide approximate byte
-progression. ACK incrementing is a synthetic packet counter, not a real TCP
-acknowledgment or receipt confirmation; random ACKs can deliberately perturb the
-apparent ACK history. Neither adds TCP session tracking, a delivery guarantee
-or a guaranteed benefit against observers or TCP-aware networks.
-
-`flags` is a strict nonempty array of at most 32 objects. Each entry accepts
-only `fin`, `syn`, `rst`, `psh`, `ack`, `urg`, `ece` and `cwr`, with JSON boolean
-values; omitted keys mean false, and `{}` emits zero flag bits. Reject unknown
-or duplicate flag names, embedded NUL characters, non-booleans, non-object
-entries and arrays outside the bound. The default one-entry script is
-`[{"ack": true, "psh": true}]`, retaining ACK|PSH on every carrier. `options`
-remains the independent hexadecimal-options setting.
-
-Each selected client port owns an outgoing script position starting at zero on
-node creation, shared safely across workers, native flows and peers selecting
-that port. A successful encoding consumes its current entry and advances toward
-the last; the position saturates at the final entry, which repeats indefinitely.
-It never loops or restarts for a new native flow. Node recreation resets it.
-Client upstream and server downstream maintain independent scripts; peers may
-use different settings. Rejected encodings consume no script position, sequence
-or ACK increment, or per-packet ACK draw. Later downstream drops do not roll
-these operations back. Worker scheduling and network reordering can change
-wire/arrival order.
-
-Every script entry still encapsulates the native packet that caused encoding.
-SYN does not synthesize a handshake-only packet, and encoding does not wait for
-any reply. FIN/RST never close the node or its packet line, nor do they close
-an encapsulated native connection. Sequence advancement uses the selected fake
-SYN/FIN bits as described above; a later flag rewrite cannot retroactively
-change that reservation. ACK generation and optional ACK incrementing remain
-independent even when the selected ACK bit is false, so the ACK field always
-receives its configured value or mode's output. The carrier checksum covers
-the actual flags, sequence and ACK written. Decode does not interpret flags,
-require an expected script entry, advance script state or compare against local
-outgoing flags; normal geometry and checksum verification still apply. These
-scripts are intentional header patterns, not TCP session or reliability logic.
-
-The codec reuses the shared checksum helpers without depending on IpManipulator.
-Encoding first completes any native repair request under the original protocol
-and current addresses. TCP, UDP and ICMP use the existing full-packet repair
-behavior. For opaque protocols the helper repairs only the IPv4 header; the
-opaque body remains untouched, with no claim that its integrity was repaired.
-
-Only TCP and UDP use `updateIpv4TransportChecksumAddresses()`: encode normalizes
-native checksum address contributions to zero/zero while retaining native
-protocol and transport length. The packet's actual address fields are not zeroed.
-Decode restores the contributions of the current addresses. Invalid native
-checksum residuals survive without native repair; disabled UDP zero, enabled UDP
-arithmetic zero and TCP zero retain the shared helper's semantics. UDP checksum
-coverage uses its declared length, excluding permitted trailing IP payload
-padding. ICMP has no surrounding IPv4-address pseudo-header and receives no
-address adjustment. Without native repair its complete message remains unchanged,
-including checksum bytes and quoted IP headers in error messages. Opaque body
-bytes are also preserved without checksum interpretation or normalization.
-
-Fake TCP uses the real current addresses and protocol 6. Its checksum covers
-its header/options, the protocol byte and the entire native body. The native
-checksum excludes the tag. Decode normally verifies visible IPv4 and fake TCP
-checksums. A carrier repair request makes only those visible checksums
-non-authoritative; it never waives framing, ports, tag presence, native shape,
-fragment or size checks and never authorizes hidden TCP, UDP, ICMP or opaque
-repair. After removing framing, decode restores TCP/UDP address contributions
-and rebuilds only the surviving IPv4 header checksum. Successful encode/decode
-consumes the request. Every refusal must leave bytes, headroom, cursor, length
-and intent unchanged before the node recycles its locally owned buffer.
-
-Source/destination, IPv4 options/IHL, ID, DF, TTL and DSCP/ECN survive. Only
-protocol, total length and IPv4 checksum change; the header checksum is rebuilt
-over the actual IHL. Transit changes remain visible after decode. No original
-addresses are saved: chain configuration must restore the native tuple wherever
-a receiving TUN or connection stack needs it. Address rewriting while encoded
-adjusts visible IPv4/fake TCP; native TCP/UDP decode consistently with the final
-addresses. Opaque carriage provides no equivalent guarantee for protocols such
-as UDP-Lite or AH that can protect addresses or other header fields. Required
-fields must be preserved/restored or handled by a protocol-aware transform.
-Preserving ICMP quoted bytes does not translate their embedded addresses.
-Arbitrary hidden-byte edits require understanding the native representation.
-
-For every original protocol, both codec entry points require complete,
-unfragmented IPv4 datagrams. Encode must reject MF or nonzero fragment offset
-before native transport parsing, repair or mutation, including with repair intent
-and when the fragment is too short for a native header. This drops first, middle
-and final fragments. Decode retains the same MF/offset refusal. DF alone is
-accepted and preserved. Reassemble native fragments before encoding and
-transit-fragmented carriers before decoding; `preserve-fragments` does not make
-fragments admissible. This restriction does not apply to ProtoSwap's
-fragment-aware protocol/checksum conversion described above.
-
-With actual IPv4 length `H = 20..60`, fake TCP length `F = 20 + options length`
-(`20..60`) and metadata length `M = 1`, total inserted overhead is `O = F + 1`
-(`21..61`). The tag is at `H + received F`, and native bytes begin one byte later.
-Fake TCP's data offset is `F / 4` and excludes the tag. IPv4 total length and fake
-TCP checksum include it. Encoded length is native IPv4 length plus `O`; the
-1500-byte final-packet cap permits `1500 - O` native bytes: 1479 without options,
-1475 with four option bytes, or 1439 with forty. For a 20-byte IPv4 header and
-8-byte UDP header, the corresponding UDP data limits are 1451, 1447 and 1411.
-With a password, total expansion is `F + 1 + 40`; native limits become 1439,
-1435 and 1399 respectively, and UDP application limits become 1411, 1407 and
-1371. Outgoing admission must reject before reserving sequence, ACK or flag
-state if the final encrypted carrier would exceed 1500. Receive's final-cap
-check must include the 40 bytes already removed by the private decryptor.
-Outgoing drop logs include the private helper in total overhead. Incoming drop
-logs add back its 40 bytes when enabled, reporting the carrier length before
-decryption alongside the 1500-byte limit.
-
-Both nodes advertise 61 bytes of left padding. Encode moves only the existing
-IPv4 header backward by outgoing `O`; decode moves it forward by received `F + 1`
-and advances the cursor by that amount. Native body bytes stay in place and need
-no extra tail space. Header moves must be overlap-safe when IHL exceeds overhead.
-The odd overhead can unalign headers, so use packed headers and unaligned-safe
-byte/endian/checksum operations. The tag changes checksum byte parity; it cannot
-be summed separately from native bytes without accounting for that parity.
-Peers may use different outgoing options; receiving uses each carrier's data
-offset. Configure both peers' native TUN/CTP/PTC and core MTUs for the largest
-outgoing overhead. The nodes add no fragmentation, PMTU discovery, handshake,
-retransmission or reliability.
-
-Client upstream and server downstream encode; client downstream and server
-upstream decode. Each forwards exactly once in its callback direction or recycles
-once on refusal. They use chain-owned worker packet lines, no line state, and
-never destroy packet lines. `client-port` selects exactly one port;
-`client-port-range` selects an inclusive `[first, last]` range containing
-`1..1024` ports. Both forms require integer ports in `1..65535`, cannot be
-combined, and must exclude `server-port`. Omitting both selects `40001..40016`.
-The codec retains a first client port and number of client ports internally.
-Its client-port index is computed from the native packet before insertion using
-`deviceFlowWorkerHash()` modulo that number. The helper recognizes
-TCP/UDP/SCTP ports when present and otherwise uses its existing fallback; no
-per-session ICMP or opaque distribution is promised. Endpoint symmetry gives
-the same request/reply index only when the encoders see reversed tuples;
-arbitrary address rewrites may change it. Decoding checks the configured port
-range rather than recomputing the native hash. `ConnectionToPackets` and
-`PacketsToConnection` remain TCP/UDP-only; direct suitable packet paths such as
-TUN can use broader carriage.
-
-## Worker-owned lwIP bridge engines
-
-PTC validates a complete IPv4 packet, settles its checksum request, rejects
-fragments and establishes affinity from the current TCP/UDP tuple before any
-engine/netif or flow lookup. Its continuation selects the destination packet
-line's engine and verifies exact current worker ownership. Earlier packet nodes
-establish their own state ownership at their own tuple boundaries; they do not
-select PTC's owner. The dispatcher stays inside PTC, so the immediate TUN topology,
-startup-negotiated checksum trust and certified inline output remain intact.
-
-CTP selects the borrowed normal line's owner engine, which can differ from the
-packet hash worker. Return input resolves the full node flow key, WID and
-generation, force-queues detached bytes to that owner, then rechecks the entry,
-engine and exact netif before injection. No flow-registry lock encloses stack
-execution or neighbour publication.
-
-Both bridges disable Nagle on their TCP data PCBs: CTP calls
-`tcp_nagle_disable()` before connecting, and PTC calls it for each accepted child
-before normal-line Init. Neither bridge re-enables Nagle.
-
-lwIP allocation pools remain process-wide and grow on demand under startup
-`misc.lwip-memory-budget` (default 512 MiB). Independent startup limits default to
-655,360 TCP PCBs, 65,536 UDP PCBs, 1,024 TCP listeners, 1,048,576 TCP segments and
-262,144 PTC RX wrappers. These count protocol objects, including handshakes and
-closing states; they are not user counts or guaranteed simultaneous throughput.
-Part 3 defines complete allocation charges, cache reclamation and exclusions.
-The existing `WW_LWIP_MAX_TCP_FLOWS`, `WW_LWIP_MAX_UDP_FLOWS` and
-`WW_LWIP_MAX_TCP_LISTENERS` build options select startup defaults; JSON can
-explicitly override them. Reassembly remains separately bounded.
-
-CTP reserves its source port against both local and remote endpoint identities
-before publishing the flow or sending its SYN. Distinct connected wire tuples
-may reuse a local port across workers; an identical tuple remains reserved through
-PCB reclamation, including TIME_WAIT. Scoped PCB endpoints are immutable.
-Unconnected/wildcard reservations retain conservative global exclusion, and
-explicit binds may not overlap a scoped claim. A single fixed local address and
-remote endpoint still has finite source-port space; additional CTP source
-addresses require separate node instances. Port records contain synchronized
-metadata, never permission to traverse another engine's PCBs.
-
-Netif indices and generations are engine-local and may coincide across engines.
-Identity includes the engine and exact netif. Multiple nodes may use identical
-tuples on different netifs. Each engine has its own 255-index namespace, including
-its loopback; netif exhaustion refuses the affected attachment promptly.
-
-Each owner engine uses `misc.tcp-stack-receive-budget` as a shared advertised TCP
-receive-window target. The RAM profile sets the default from 2 MiB in S1 to
-512 MiB in L2. An explicit value takes precedence. Setting `0` disables
-adaptation and membership bookkeeping, retaining each connection's negotiated
-ceiling. [RAM profile defaults](../01-getting-started/tutorial-part1.mdx#ram-profile)
-
-With a nonzero target, network connections join when their first output/window
-calculation runs; dormant PCBs and listeners do not
-join; joined idle and half-open connections continue to count. The per-flow target
-is the shared target divided by membership, bounded by the negotiated receive
-capacity and a 64 KiB floor. Accepted, uncredited bytes
-consume that share. Raw `rcv_wnd`, receive-credit return, pool sizes and unread-data
-close semantics remain unchanged.
-
-This target is not a hard aggregate memory cap: existing advertised allowance
-remains acceptable, and per-flow floors can exceed the target. A limited PCB
-preserves its successfully committed logical right edge while future grants
-adjust; failed output cannot enlarge that promise. The actual quantized wire
-edge remains separately recorded for ACK/reopening decisions, and scaled rounding
-does not accumulate across outputs. Purge/free unlink membership once. The engine
-caches its clamped share on membership changes. When a release increases that
-share, eligible closed windows are recalculated at the outer owner-engine boundary
-or synchronous ACK-batch end, collecting ACK intent before any output callback.
-Output pops intent before publication so callback-driven retirement remains safe.
-Quiesced/releasing engines emit no redistribution output. No timer or foreign
-callback root is added. Startup-only configuration is copied into each engine;
-`0` disables adaptation without changing native socket policy.
-
-Both bridges still require complete IPv4 datagrams and reject fragments at input.
-Device reassembly precedes worker selection by default. Output fragmentation and
-MTU behavior remain supported; generated IPv4 IDs and IPv6 fragment IDs use
-separate shared sequences. Finite-width wrap is unchanged. Direct bridge pairs
-still require reassembly when exchanging fragments.
-
-TCP option reads stay within the option length declared by the TCP header. In
-`SYN_RCVD`, lwIP checks the segment's sequence against the receive window before
-completing the handshake or calling the accept callback. It trims out-of-order
-segments to the receive window before queuing them. When an in-order segment
-covers a queued FIN, the FIN consumes one additional sequence number and can
-advance `rcv_nxt` only if that sequence number fits in the window.
-
-The receiver negotiates TCP SACK permission and reports up to four retained
-out-of-order ranges. The per-flow queue limit defaults to 32 pbufs on S1, S2,
-and M1, or to 64 pbufs on M2 (`client-larger`), L1, and L2 (`server`). The
-`misc.lwip-max-ooseq-pbufs` startup setting takes precedence and accepts whole
-numbers from 1 through 256.
-SACK blocks must describe bytes actually retained, including after allocation
-refusal or queue eviction.
-
-On a retransmission timeout, lwIP combines `unacked` and `unsent` in TCP
-sequence order. An earlier retransmission that remains in `unsent` after
-refused output stays ahead of later segments and can be retried first.
-When lwIP splits a requeued segment to fit the peer's window, a remainder that
-includes previously sent bytes inherits the prior send timestamp and history.
-
-For SACK peers, the sender uses incoming SACK blocks for RACK loss detection.
-RACK accepts ACK input from the current cumulative position through the next
-send sequence, inclusive. A repeated ACK at the current cumulative position
-can report new SACK blocks. Both RACK ACK hooks use the validation result from
-before lwIP advances the cumulative position or frees any segments.
-
-RACK checks outstanding segments by their most recent transmission times, with
-TCP sequence order breaking ties. A delivered retransmission can therefore
-reveal a loss at a higher sequence number. The loss scan stops at the portion
-of the queue that could only have been sent after the delivered segment.
-If the sender retransmits lower-sequence bytes after sending higher-sequence
-bytes, RACK includes that range until a cumulative ACK covers it. Each ACK
-updates the loss detection RTT from the latest-sent eligible segment it newly
-reports delivered, even if that segment predates the current transmit-order
-marker. RACK checks for reordering against the highest delivered sequence if it
-was already valid when the ACK arrived. A fully acknowledged flight clears the
-transmit-order marker and retains the RTT estimates.
-
-An eligible retransmission can supply the RTT sample used for loss detection.
-Only newly acknowledged first transmissions update the minimum and smoothed RTT
-estimates and supply the fresh sample required to send a tail loss probe.
-
-Timestamp undo requires negotiated timestamps and a first successful retry of
-the oldest outstanding data. The first cumulative ACK covering that retry
-settles the undo decision. Pending losses or another successful retry keep the
-congestion response in place. A proven spurious recovery increases the multiplier
-for the reordering allowance. RACK multiplies the minimum RTT by this multiplier
-before dividing by four, then caps the allowance at the smoothed RTT.
-
-Ordinary recovery retries stay on the unacknowledged queue, where later SACKs and
-timeout recovery can still find them. ACK- and timer-driven retries check the
-peer's advertised window and remaining PRR send credit before each send. Credit
-is charged on successful output. Recovery can start with one retry when needed
-to elicit feedback. Later timer ticks and ACKs without new delivery do not refill
-spent credit. A closed peer window uses lwIP's ordinary zero-window handling.
-
-A successful new-data send or a cumulative ACK advancing delivery restarts
-the tail loss probe deadline. The first probe requires an accepted RTT sample,
-and another probe requires a fresh sample since the previous probe was sent.
-If a fresh sample is unavailable, the sender uses the ordinary retransmission timer.
-
-At most one probe can exceed the congestion window. Its extra bytes count toward
-flight size until a cumulative ACK covers the probe or ordinary retransmission
-timeout recovery takes over. An ACK that ends exactly at a retransmitted probe
-leaves the congestion decision pending unless it confirms duplicate delivery.
-Duplicate delivery can be confirmed by a matching duplicate SACK (DSACK) or by
-a duplicate ACK without SACK that repeats the window advertised in the previous
-valid ACK.
-If an ACK advances beyond the probe without that evidence, TCP reduces its
-congestion window once. Fast recovery or retransmission timeout recovery also
-retires the probe's congestion decision.
-
-Ordinary UDP input validates the declared UDP length before checksum verification
-or pretend-child publication. It must be at least `UDP_HLEN` and no greater than
-the IP-bounded transport bytes. A shorter valid span trims the pbuf, including
-chained storage, before checksumming and delivery. The application receives
-exactly the declared span minus the UDP header; a header-only span delivers one
-empty datagram. Disabled or trusted checksums do not bypass these structural
-checks. UDP-Lite retains its separate checksum-coverage semantics.
-
-Device receive dispatch opens a generic `packet_batch_t` scope around its existing
-256-packet and 256-KiB worker quantum; an oversized ordinary packet travels alone.
-The dispatcher has no lwIP dependency. Consumers join through persistent,
-owner-local participants that supply synchronous begin/end callbacks. Repeated
-joins of one participant share one begin/end pair. Empty scopes invoke no hooks;
-participants and their callback contexts must remain alive until scope end returns.
-Scopes cannot nest or span an event-loop yield. End clears the active scope and
-all participant memberships before flushing callbacks, which cannot open another
-scope; joins during a flush have no active scope.
-
-PTC joins its engine before stack entry, coalescing ordinary established, in-order
-TCP ACK intent before packet construction. Multiple PTC instances on one worker
-share the engine's one participant. A newly created engine can join immediately.
-Device-only traffic does no lwIP batch work, even when another configuration uses
-lwIP on the same worker. Output retains each connection's own interface and chain.
-Worker-owned readers enqueue even when the destination is their current worker.
-Linux readers collect a bounded burst before ending their receive-burst scope.
-With one event worker, receive selection returns that worker without redundant
-tuple hashing. Raw Linux collection and delivery share the packet and byte quantum
-constants. Collection leaves the next record unread when its maximum MTU-sized
-extent would exceed the delivery byte quantum.
-An eligible same-worker FIFO then drains inline through the existing ACK quantum,
-so its packets share ACK state without a receive-dispatch self-wake. Other FIFO
-tokens and unfinished quanta remain queued; same-worker input is not delivered
-during native read collection. Other workers may drain their queues concurrently.
-`wwLwipEngineBeginAckBatch()` and `wwLwipEngineEndAckBatch()` require the owner
-outside stack entry or dispatch. They must pair synchronously, without nesting
-or an event-loop yield. End flushes current cumulative ACK/window state before
-returning; batching introduces no cross-burst timer or delay policy.
-
-PTC and CTP return each complete deferred delivery or Resume credit amount through
-`wwLwipTcpRecved()` while its owner engine is entered. The helper evaluates
-window-update policy once for the full amount; the standard `tcp_recved()` API
-retains its 16-bit argument. This does not open a batch. Standalone credit-only
-updates use `min(64 KiB, negotiated receive capacity / 4)` while the last
-successful wire advertisement leaves more than that much space. Unknown, closed
-or near-closed windows, pending ordinary ACK intent, recovery (including RACK),
-connection-control state and retained out-of-order/SACK state use the original
-update threshold. During RACK recovery, data ACKs bypass WaterWall batching and
-follow lwIP's usual delayed ACK rules.
-Independently returned deliveries can still produce separate window updates.
-
-Eligible receive-credit updates share the queue. Accepted payload that advances
-the receive sequence into an existing out-of-order gap requests an immediate ACK,
-including partial gap progress and a trimmed duplicate prefix, with or without
-a device batch. A receive-window update reaching the existing threshold bypasses
-batching when the last successfully output wire advertisement is unknown or its right
-edge no longer exceeds `rcv_nxt`, using TCP sequence comparisons. The record
-uses the transmitted 16-bit window and negotiated scaling (SYN is unscaled);
-1–127 internal bytes at scale 7 still advertise zero. Capture occurs before
-output consumes the packet, and publication requires actual `ERR_OK` output,
-which records local acceptance without claiming peer receipt. Failed or skipped
-output and RST do not publish an advertisement. Split credit
-returns therefore cannot conceal a closed wire window. Existing connection-control,
-duplicate, out-of-order and SACK paths retain their existing behavior. Eligibility
-and gap state are captured before duplicate trimming or out-of-order queue changes
-can make recovery input appear ordinary.
-Piggybacked or immediate ACK output clears the normal ACK flags, suppressing a
-redundant batch flush. Pending PCBs unlink before purge, free or flush output;
-failed output retains lwIP's existing ACK retry flags and timer.
-## Testing Packet Tunnels
+| Implement a TUN reader or size kernel queues | <Anchor id="worker-owned-tun-receive" />[Receive and capacity retry](./packets/device-readers.mdx#worker-owned-tun-receive), <Anchor id="startup-kernel-queue-sizing" />[kernel sizing](./packets/device-readers.mdx#startup-kernel-queue-sizing) |
+| Select a worker | <Anchor id="decoded-packet-worker-affinity" />[Consumer ownership](./packets/packet-affinity.mdx#decoded-packet-worker-affinity), [opaque flow modes](./packets/packet-affinity.mdx#opaque-flow-mode) |
+| Stage IPv4 fragments | <Anchor id="device-ingress-fragment-policy" />[Reassembly and preservation](./packets/fragmentation.mdx#device-ingress-fragment-policy) |
+| Change Linux capture | <Anchor id="worker-owned-linux-capture-receive" />[Queue selection](./packets/linux-capture.mdx#worker-owned-linux-capture-receive), <Anchor id="linux-capture-receive-batching" />[batching](./packets/linux-capture.mdx#linux-capture-receive-batching), <Anchor id="capture-worker-message-collection" />[message collection](./packets/linux-capture.mdx#capture-worker-message-collection), <Anchor id="linux-capture-packet-validation" />[packet validation](./packets/linux-capture.mdx#linux-capture-packet-validation), <Anchor id="linux-capture-conntrack-policy" />[rule ownership](./packets/linux-capture.mdx#linux-capture-conntrack-policy) |
+| Change native writes | <Anchor id="ptc-output-dispatch-and-tun-tcp-aggregation" />[PTC output and TUN aggregation](./packets/device-writers.mdx#ptc-output-dispatch-and-tun-tcp-aggregation), <Anchor id="linux-raw-output-conntrack-policy" />[raw output policy](./packets/device-writers.mdx#linux-raw-output-conntrack-policy) |
+| Adjust checksums or segmentation | <Anchor id="shared-lwip-checksum-backend" />[Checksum backend](./packets/checksum-and-offload.mdx#shared-lwip-checksum-backend), <Anchor id="direct-tundevice--packetstoconnection-checksums" />[direct TUN/PTC trust](./packets/checksum-and-offload.mdx#direct-tundevice--packetstoconnection-checksums) |
+| Change a stack bridge | <Anchor id="worker-owned-lwip-bridge-engines" />[Worker engines](./packets/lwip.mdx#worker-owned-lwip-bridge-engines), [shared storage](./reference/device-buffer-storage.mdx#lwip-engine-and-shared-buffer-storage) |
+| Change a packet representation | <Anchor id="ping-icmpv4-framing" />[Ping](./packets/packet-formats.mdx#ping-icmpv4-framing), <Anchor id="ping6-echo-framing" />[Ping6](./packets/packet-formats.mdx#ping6-echo-framing), <Anchor id="protoswap-checksum-representation" />[ProtoSwap](./packets/packet-formats.mdx#protoswap-checksum-representation), <Anchor id="obfuscator-stream-and-packet-roles" />[Obfuscator](./packets/packet-formats.mdx#obfuscator-stream-and-packet-roles), <Anchor id="encryption-packet-profile" />[Encryption](./packets/packet-formats.mdx#encryption-packet-profile), <Anchor id="faketcpheader-checksum-and-packet-representation" />[FakeTcpHeader](./packets/fake-tcp-header.mdx#faketcpheader-checksum-and-packet-representation) |
+| Change WireGuard ownership | <Anchor id="wireguard-authenticated-packet-to-connection-ownership" />[Carriers, bindings and retirement](./packets/wireguard.mdx#wireguard-authenticated-packet-to-connection-ownership) |
+| Stop workers or devices | [Device shutdown](./packets/shutdown.mdx) and [Part 7](./part7-shutdown-and-signals.mdx) |
+
+## Rules for packet-oriented changes {#rules-for-packet-oriented-changes-summary}
+
+1. Identify the packet line, any owned or borrowed normal lines, and the worker for each.
+2. Trace the source of `Init` and the order of reader activation.
+3. For each callback direction, classify Finish and check every payload transfer or drop.
+4. Verify that controls, reentry and teardown leave the packet line alive and release all local work.
+5. Check packet geometry, padding, fragment policy, checksum intent and the consumer's worker selection.
+
+## Testing packet tunnels {#testing-packet-tunnels}
 
 Packet tunnel tests must exercise the **real intended direction**. The canonical
-Ping test is one direct packet chain:
+Ping test uses the following direct packet chain.
 
 ```text
 TesterClient(packet-mode=true)
@@ -2661,158 +430,19 @@ adjustment with carrier address rewriting, including a received tuple that
 differs from the original. Ping6 Echo reply and duplicate handling belong to
 the Ping6 frame tests.
 
-The packet-line `Finish` contract has its own coverage, and a new packet-side
-handler belongs in it:
+Cover new packet-side handlers with focused `Finish` tests.
 
 - `tests/unittests/tunnels/abort/tunnels_abort_runtime_test.c` calls the anchoring adapters'
-  `Finish` handlers in child processes; the CMake runner requires exact exit
+  `Finish` handlers in child processes. The CMake runner requires exact exit
   status `1` rather than a return or signal.
 - `tests/unittests/tunnels/packet_io/packetgenerator_orderly_shutdown_test.c` proves that
   `PacketGenerator` cancels a pending worker timer and stops a ready multi-packet
-  batch when a payload emits downstream `Finish` re-entrantly, without
+  batch when a payload emits downstream `Finish` reentrantly, without
   destroying the worker packet line.
 
+Select the affected cases using [Part 6](./part6-build-test-review.mdx#choosing-validation-and-regression-coverage)
+and the [packet and device tests](./validation/packet-tests.mdx).
 
 ---
 
 Continue to **[Part 5: Anatomy of a Tunnel & Workflow](./part5-tunnel-anatomy.mdx)**.
-
-## WireGuard authenticated packet-to-connection ownership
-
-WireGuard protocol state has one event-worker owner per node. Cross-worker input
-is bounded and never borrows a foreign pool. WireGuardClient owns one normal
-carrier and requires one complete WireGuard message per payload callback in both
-directions. Its endpoint seeds the destination address, port and UDP protocol
-before Init without pinning; subsequent nodes apply their ordinary destination
-selection. It neither searches for a named connector nor reads connector-private
-endpoint state. Framing nodes may convert these datagrams to a stream and back.
-The selected transport owns DNS and socket addressing.
-
-Direct engine callers can pass a separate 32-byte private key to
-`wireguardDeviceInit()` or load it into `device.private_key` before initialization.
-Both forms derive the same public identity.
-
-Both wrappers resolve the optional node `mtu` in inner IP bytes at construction.
-An explicit value must be an integer in `68..65535`. When omitted, the padding
-ceiling is the smaller of core `misc.mtu` and `WIREGUARDIF_MTU` (1420 bytes).
-Direct callers of `wireguardDeviceInit()` get a 1420-byte ceiling. For outbound
-transport data below the ceiling, round the inner packet length up to a multiple
-of 16 and cap the padded length at the ceiling. At or above the ceiling, encrypt
-the original length with zero padding bytes added. In server connection mode an
-explicit `mtu` also configures the embedded PTC netif. With the setting omitted,
-the PTC netif uses core `misc.mtu` in full.
-
-The WireGuardClient timer can send handshake datagrams once next Init returns on
-the live current carrier and downstream pressure permits writes. The client
-processes messages from that exact carrier independently of transport Est. The
-client retains up to 128 inner packets and 1 MiB of allocation while waiting for
-a send key. It drains the FIFO before sending fresh packets. If the final send
-check rejects the key, the engine returns the original plaintext and the client
-restores a dequeued packet at the front. The queue expires 90 seconds after the
-last fresh packet accepted into it. Handshakes, queue admission refusals and
-restoring the head leave that deadline in place. The client discards an expired
-queue before admitting fresh packets or draining on a timer tick or handshake.
-Worker 0 recycles packets dropped by the queue at admission, expiry or
-worker stop through its own pool, including packets received from other workers.
-
-Client receive processing binds cookie challenges to a nonzero opaque carrier
-generation, renewed for each created carrier. It does not invent a network
-address or learn the physical endpoint from incoming data. Cryptographic peer
-authentication remains mandatory, and output uses the current owned carrier.
-
-WireGuardServer's UDP ingress snapshots use the source address and
-`routing_context.peer_source_port`; the address context's port can be the local
-listener port. Server cookies bind to that actual remote IP/port, and only
-authenticated proof/data updates a peer's learned endpoint. Server replies retain
-the exact ingress handle.
-
-Both engines track one-way traffic for each peer independently of
-`persistentkeepalive`. Sending the first unanswered nonempty data packet starts
-a 15-second wait for authenticated input. Further sends leave this deadline in
-place. Receiving nonempty data starts a 10-second wait for an authenticated
-reply. An empty transport packet can satisfy either wait without starting
-another one. When the send-side wait expires, the peer initiates a handshake.
-An outstanding initiation retries with a fresh handshake after five seconds,
-even while the previous key can still carry traffic. The initiation timers add
-up to 333 ms of jitter and run on the next protocol tick. A passive peer's
-handshake attempt expires after 90 seconds. Fresh local demand can start
-another attempt. Key age requests rekey once per key. A delayed cookie for an
-expired initiation cannot renew its attempt. An active client continues trying
-to connect while keyless.
-
-Traffic timers use the owner loop's cached monotonic time to schedule keepalives
-and detect unanswered data. The client samples fresh monotonic time for its
-400-ms carrier retry limit. The engine uses fresh time to space ordinary
-handshake initiations and enforce the 90-second retry window. A valid cookie
-reply only caches the cookie and its receipt time. The next scheduled initiation
-or response to a valid initiation uses the cached cookie while it remains valid.
-The client uses fresh time for queue expiry, and the server samples fresh time
-when it holds a packet and before releasing it for encryption. Transport key
-rejection and session-secret erasure check fresh time. Generating a cookie
-secret during construction uses a thread-independent clock. The on-wire TAI64N
-timestamp uses wall time.
-
-An already paused carrier or refused worker handoff leaves a due keepalive
-pending for the next protocol tick. When many peers are due together, the timer
-rotates send opportunities across peers and still checks each peer for expired
-keys on every pass. A datagram admitted before Pause can finish its handoff on
-the live, authorized carrier.
-
-In either server mode, an inner packet for a previously authenticated peer
-with a live carrier can trigger a handshake when its send key is unavailable.
-The server may retain the first packet on that binding for up to 90 seconds.
-Each binding retains at most one existing buffer with an allocation charge of
-at most 128 KiB. All bindings share the node's `max-pending-rekey-bytes` budget.
-Charge the allocation on retention and return it on transfer or discard. Further packets while that slot is occupied are
-dropped. A usable send key releases the held packet to the same authorized
-binding and carrier. Expiry, loss of the carrier, binding retirement and
-shutdown release the held buffer.
-
-Session-secret erasure is armed independently of current-key validity. The first
-unfinished handshake arms cleanup, and successful session derivation resets its
-540-second deadline, including responder next-only sessions. Ordinary data and
-retries do not extend it. Erasure securely clears all session slots and unfinished
-handshake state while preserving static peer configuration and the greatest
-authenticated initiation timestamp. The fixed 165-second receive rekey deadline
-also runs independently of persistent keepalive scheduling.
-Current, previous and next keypairs are also zeroed individually when each reaches
-180 seconds or its local sending-message limit. This leaves the independent
-handshake cleanup deadline armed. Session installation passes the new keypair by
-pointer so the caller can wipe its temporary without an extra by-value copy.
-
-Configured private, public and preshared keys require canonical Base64 encoding
-of exactly 32 bytes. Decode with an explicit 32-byte output capacity; checking the
-decoded length after an unbounded write cannot protect the destination.
-
-WireGuardServer's connection pipeline
-is `server (L3) -> PTC -> user binding -> UserController -> configured next`.
-The helper attaches a consistent current account/profile to each PTC-owned normal
-line before Init, preserving its inner client source. UserController reserves the
-inner source IP key, counts TCP/UDP flows, and charges inner payload only.
-
-Key/range continuity uses installed-table generations and a credential continuity
-floor preserved only across unchanged key/range membership. The 400 ms owner
-timer checks cached eligibility for every active connection-mode binding, even
-on the same generation. Expiry and local quota exhaustion start retirement even
-when the peer sends no traffic. A fresh packet checks its own binding, and a new
-table generation triggers reconciliation. The owner indexes live peers by public
-key and WireGuard receiver index. IP routing and address reservations use prefix
-lookups. Worker messages identify bindings by a non-reused epoch and revalidate
-them under the bindings lock. A retiring range stays in the reservation index
-after its cryptographic peer is removed.
-
-Close the binding gate before posting range retirement to every PTC owner.
-Retire owned normal lines, UDP entries and child PCBs, pending TCP PCBs/TIME_WAIT
-and post-line closers. Release
-reservations through ordinary closure. The old range stays reserved until all
-owner acknowledgments settle. Input affinity, deferred Init and reverse output
-carry/check a non-reused binding epoch. A stale packet cannot acquire the range's
-next owner. Cancellation only notifies the barrier and keeps admission closed.
-
-An already authenticated, usable binding validates its saved identity, key/range
-continuity and cached account eligibility during control credential rejection;
-it may rekey even after its crypto keys expire. An occupied provisional slot does
-not qualify. New peer bindings and every new PTC-owned inner Init require current
-fresh admission, including Init delayed across rejection. Denying one new flow
-must close only that flow. Retirement, key/range reassignment, cached account
-revocation and terminal continuity still close the binding gate.

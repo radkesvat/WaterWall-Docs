@@ -2,131 +2,238 @@
 sidebar_position: 2
 title: "Developer Guide Part 2: Lines, Callbacks & Lifetime Safety"
 sidebar_label: "Part 2: Lines & Lifetime"
-description: "The connection lifecycle, re-entrancy hazards, line references, and the clean-finish patterns that keep WaterWall tunnels free of use-after-free bugs."
+description: "Classify each line, dispatch callbacks, handle reentrancy, combine pressure and close safely."
 ---
 <!--
 Documentation version: 208
 -->
 
+import Anchor from '@docusaurus/Link'
+
 # Part 2: Lines, Callbacks & Lifetime Safety
 
-This part covers the contracts that cause the most crashes when they are broken:
-the per-connection callback lifecycle, who owns a line, and how to survive the
-re-entrant callbacks that can destroy a line out from under you.
+A single connection can use several `line_t` objects. For each callback, trace
+the exact line from its creator to its active neighbors. Identify who can close
+it and what could change before the call returns. See [Part 1](./doc1.mdx)
+for the objects and chain directions.
 
-If you read only one part of this guide before touching connection flow, read
-this one. Prerequisite: [Part 1](./doc1.mdx) (objects, directions, lifecycle).
+## Reading path {#reading-path}
 
-## Reading path
+| Question | Contract |
+| --- | --- |
+| Who owns this line? | [Roles](#who-may-destroy-a-line) and [logical lifetime](#line-lifetime-refcount-and-alive) |
+| Which callback can I send? | [Dispatch](#dispatch-through-helpers) and [initialization](#how-a-line-starts) |
+| Can I keep using this state? | [Reentrant calls](#protecting-a-line-across-re-entrant-callbacks) and [bypass](#permanent-per-line-tunnel-bypass) |
+| When can I send data? | [Startup before Est](#startup-without-est) and [producer pressure](#flow-control-roles-and-admission) |
+| Who must receive Finish? | [Close decisions](#synchronous-normal-line-finish) and [sibling notifications](#sibling-notifications-during-finish) |
+| Can I defer this work? | [Deferrals, line tasks and cancellation](#deferred-work) |
+| How do I verify a change? | [Worked trace](#worked-example-tracing-a-payload), [checklist](#checklist-for-this-part) and [protocol references](#specialized-line-and-protocol-cases) |
 
-- [Callback, Init and line-lifetime contracts](#the-six-flow-callbacks)
-- [Re-entrant calls and Finish ownership](#protecting-a-line-across-re-entrant-callbacks)
-- [Transport readiness and flow control](#est-pause-and-resume)
-- [Worked payload trace and checklist](#worked-example-tracing-a-payload)
-- [Specialized line and protocol cases](./reference/line-protocols.mdx#specialized-line-and-protocol-cases)
+## Who may destroy a line? {#who-may-destroy-a-line}
 
-## The Six Flow Callbacks
+Find the actual `lineCreate()` or `lineCreateForWorker()` site. A name such
+as “Client” or “Listener” cannot tell you who owns the line. An OS resource
+has its own lifetime, even if a tunnel holds both the resource and the line.
 
-Every connection is driven by six events, each in two directions (upstream toward
-`next`, downstream toward `prev`):
+| Role of the current tunnel | Close responsibility | Example |
+| --- | --- | --- |
+| **Owned normal** | Only the creator calls `lineDestroy()`. Its close returns with this line logically dead. | TcpListener creates a line per accepted connection in `tunnels/TcpListener/common/helpers.c`. |
+| **Borrowed normal** | Clear local state. Deliver any owed owner-facing Finish synchronously. Never destroy the line. | TcpConnector owns its socket and borrows the line. |
+| **Packet** | The chain creates and releases the persistent worker line. Classify the exact handler and direction under [Part 4](./part4-packet-tunnels.mdx#runtime-finish-on-a-packet-line). | Packet transforms share a worker's line across many packets. |
+
+Classify each role even when one handler sees several lines. MuxClient borrows
+children and owns the parent carrier. HttpClient borrows the application line
+and owns its HTTP/2-capable carrier or the two split transports. H2-capable
+HttpServer and TCP VmessServer borrow the wire and own service lines.
+Socks5Server, TrojanServer and VlessServer borrow client lines and own their
+UDP remotes. Cover each creator and Finish boundary in the component tests.
+
+### Ownership and topology {#ownership-and-topology}
+
+The common stream path runs from a creator on the left through borrowers.
+
+```text
+TcpListener -> middle tunnels -> TcpConnector
+  creator      upstream →          borrower
+               ← downstream
+```
+
+Here, downstream leads back to the owner. A middle node initiating close
+finishes the initialized, still-open borrowing side first and the owner-facing
+side last. A node receiving Finish forwards only away from its sender.
+“Left” describes the route to this line's creator. An internal transport can
+start in the middle of the configured chain.
+
+Trace these exceptions before applying the ordinary close sequence.
+
+- ReverseClient can initiate downstream. Bridge turns that Init into upstream
+  Init on its paired branch and continues borrowing the same line.
+  `Bridge → ReverseClient` and `ReverseServer → Bridge` require direct adjacency,
+  even where startup cannot enforce it. See [reverse topology](./runtime/topology.mdx#bridge-and-reverse-node-adjacency).
+- In a packet chain, WireGuardClient owns a normal worker-0 carrier whose
+  initial UDP destination can change through routing. WireGuardServer borrows
+  normal UDP ingress. [PacketsToConnection](./packets/lwip.mdx#packetconnection-bridge-ownership)
+  owns the inner normal lines it creates.
+- A downstream Init handler alone establishes no ownership. Follow the
+  creator of each companion separately.
+
+## Line lifetime, references and `alive` {#line-lifetime-refcount-and-alive}
+
+A normal line has one logical lifetime. Its allocation can survive that
+lifetime while other frames hold references. See `ww/net/line.h`.
+
+| Operation | Effect |
+| --- | --- |
+| `lineRef(line)` | Increment the atomic reference count and keep the allocation present. This grants no lock, worker affinity or access to retired state. |
+| `lineUnref(line)` | Drop one reference. Releasing a live line to zero is a fatal invariant failure. |
+| `lineDestroy(line)` | Mark the line logically dead and release the creator's reference. |
+| `lineIsAlive(line)` | Test logical life while the caller has valid access to the allocation. |
+
+A test can retain an observation reference to check immediate logical death.
+Here the known downstream target is the active creator of this normal line.
+
+```c
+lineRef(l);                  /* keep the allocation present for the assertion */
+tunnelDownStreamFin(owner, l);
+assert(! lineIsAlive(l));    /* logical death is immediate */
+lineUnref(l);                /* physical free may occur right here */
+```
+
+A logically dead line must never receive another flow callback. Clear each
+tunnel's state before propagating the final owner-facing Finish. Final release
+checks zeroed state in Debug, frees owned routing domains and clears user
+credentials. The provider retains domains marked `domain_constant`.
+
+### Reclamation across workers {#reclamation-across-workers}
+
+The final releaser can be the owner, a different event worker or an
+unregistered thread. Only the owner uses its worker-local pool. Other threads
+return the allocation through the thread-safe shared pool. The shared master
+must outlive outstanding references. Chain teardown treats checked-out
+line-pool items as an ordering violation.
+
+Each acquire-release decrement publishes the releasing thread's teardown
+writes. The decrement that observes `1 -> 0` acquires the release sequence
+before reading `alive`, zeroed tunnel state, routing domains or credentials. Code that adds another
+direct reference-count decrement must preserve this release/acquire protocol.
+Do not rely on worker-message locks or an unrelated readiness flag to publish
+line state to a foreign final releaser.
+
+Line reference counters use `atomic_u32_t` from
+`ww/libc/watomic.h`. Access published counters through its `atomic*U32*`
+helpers, including in tests. The generic atomic API uses pointer-sized storage
+on the Windows fallback and cannot operate on these 32-bit fields. Incrementing
+a zero or maximum reference count is a fatal invariant violation.
+
+## The six flow callbacks {#the-six-flow-callbacks}
+
+Each event can travel upstream toward `next` or downstream toward `prev`,
+subject to the constructor defaults and the initialized path.
 
 | Event | Meaning | Direction notes |
 | --- | --- | --- |
-| `Init` | A line is starting; initialize this tunnel's per-line state. | Flows upstream from the creating adapter. |
-| `Est` | Repeatable notification that an adapter's transport is established (e.g. the remote socket connected); protocol negotiation is separate. | Normally relayed downstream, back toward the originating adapter. |
+| `Init` | Initialize this tunnel's state for the line. | Usually upstream from the creator. Some paths start downstream. |
+| `Est` | Repeatable notification that an adapter's transport is established. Protocol negotiation is separate. | Normally relayed downstream, back toward the originating adapter. |
 | `Payload` | A chunk of data (`sbuf_t`) to transform and forward. | Either direction. |
-| `Pause` | Repeatable request to stop production; local originators combine their hold with received pressure. | Either direction, independently for each exact line and producer. |
-| `Resume` | Repeatable request to resume production after local and received holds clear. | Either direction; nodes without local holds relay it transparently. |
-| `Finish` | This direction is closing. | Directional and destructive. See below. |
+| `Pause` | Repeatable request to stop production. Local originators combine their hold with received pressure. | Either direction, independently for each exact line and producer. |
+| `Resume` | Repeatable request to resume production after local and received holds clear. | Either direction. Nodes without local holds relay it transparently. |
+| `Finish` | This direction is closing. | Never send a callback back toward the sender on this line. |
 
-A tunnel implements only the handlers whose behavior differs from its constructor
-defaults. `tunnelCreate()` terminates on upstream `Est` or downstream `Init` unless
-the node explicitly overrides that callback; its other flow defaults forward to
-the neighbor. Packet constructors preserve both-direction lifecycle forwarding.
-For example, an encryptor overrides `Payload` in both directions but can leave
-`Pause`/`Resume` at default.
+Register only handlers whose behavior differs from constructor defaults.
+`tunnelCreate()` terminates on upstream Est or downstream Init unless the
+node explicitly overrides that callback. Other ordinary defaults pass through
+in the same direction. Packet constructors preserve lifecycle forwarding in
+both directions. A transform may override Payload and inherit Pause/Resume.
 
-### Dispatch Through Helpers
+### Dispatch through helpers {#dispatch-through-helpers}
 
-All inter-tunnel flow events must use `tunnelNextUpStream*`,
-`tunnelPrevDownStream*`, `tunnelUpStream*`, or `tunnelDownStream*`. This applies to
-all six events in both directions, including delivery to a selected branch.
-The helpers enforce the line's active-tunnel mask at delivery time.
+| Where dispatch begins | Upstream | Downstream |
+| --- | --- | --- |
+| Adjacent tunnel | `tunnelNextUpStream*` | `tunnelPrevDownStream*` |
+| Resolved target, including the target itself | `tunnelUpStream*` | `tunnelDownStream*` |
 
-Treat the `fnInit*`, `fnEst*`, `fnPayload*`, `fnFin*`, `fnPause*`, and `fnResume*`
-fields as handler-registration slots. Tunnel constructors may assign their
-handlers. Outside handler assignments, production tunnel code must not access
-these fields, including invocation, caching, copying or passing callbacks
-elsewhere; only the framework's dispatch implementation
-may invoke them directly. Keep `tunnel_t` visible in the header so the dispatch
-helpers can remain inline. Struct visibility does not authorize direct dispatch.
+Use these helpers for every inter-tunnel flow event. Resolve a branch entry
+with `tunnelGetBranchEntry()` when topology may include private predecessors.
+The helpers check the active mask **at delivery**, so they skip tunnels that
+have bypassed this line. In `ww/net/tunnel.h` the target helpers for Finish
+end in `Fin`, while the adjacent helpers end in `Finish`.
+
+Treat the `fnInit*`, `fnEst*`, `fnPayload*`, `fnFin*`, `fnPause*` and
+`fnResume*` fields as registration slots. Constructors may assign handlers.
+Production tunnel code must never read, invoke, cache, copy or pass the
+fields to other functions. Their visibility lets the framework implement
+inline dispatch. Lifecycle hooks such as `onChain`, `onIndex` and `onStop`
+have separate contracts.
+
+Pass a dispatch helper to a reference guard or scheduler. For example, when
+calling Init on a resolved target and continuing afterward, check the result.
+
+```c
+if (! lineCallWithRef(line, tunnelUpStreamInit, target))
+{
+    return; // No pending local payload in this example.
+}
+```
+
+In a separate Payload handler, if forwarding is the last operation, transfer
+ownership and return. The target must still be selected and initialized.
+
+```c
+tunnelUpStreamPayload(target, line, payload);
+return;
+```
+
+See `routerForwardPayload()` in [Router's upstream handler](https://github.com/radkesvat/WaterWall/blob/main/tunnels/Router/upstream/payload.c)
+for both adjacent and resolved-target delivery. If a callback can invalidate the selected association, check its
+[local validity](#protecting-a-line-across-re-entrant-callbacks) before reuse.
 
 Pause/Resume defaults forward every notification, including duplicates. Dispatch
 does not store a paused bit, count holds, gate Payload, or infer a node's role from
 its chain position. Registered handlers still run, including handlers that map
 different lines or combine local and received pressure. Nodes without local holds
 use the forwarding defaults. This transparency is separate from permanent per-line
-bypass: a node that still transforms payload or owns state must remain active.
-
-For a known target, use `tunnelUpStream*` or `tunnelDownStream*`; these include
-that target in bypass resolution. Pass the helper itself to reference guards
-and line-task schedulers, so the mask is checked when delivery actually occurs:
-
-```c
-lineCallWithRef(line, tunnelUpStreamInit, target);
-lineCallWithRefWithBuf(line, tunnelUpStreamPayload, target, payload);
-```
-
-Do not pass `target->fnInitU` or `target->fnPayloadU` instead. The existing
-reference, buffer-transfer and scheduling contracts still apply. This rule
-covers flow delivery, not the separate framework lifecycle hooks such as
-`onChain`, `onIndex` and `onStop`.
+bypass. A node that still transforms payload or owns state must remain active.
 
 `tests/tunnel_callback_dispatch_policy_test.py` checks tunnel C sources and
 headers for callback-field reads, including direct calls and captures, while
 allowing handler assignments and ignoring comments and literals. Run it through
-the production `source-policy` selection; it does not require a compiled binary.
+the production `source-policy` selection. It does not require a compiled binary.
 
-## How a Line Starts
+## How a line starts {#how-a-line-starts}
 
-A normal connection begins with `Init`, originated by an adapter:
+In the ordinary stream path, TcpListener accepts a socket, creates a normal
+line and sends upstream Init. Each active tunnel initializes its slot before
+calling the next node. The tail adapter starts the network operation when
+Init reaches it.
 
-1. An adapter (e.g. `TcpListener`) accepts a socket and creates a `line_t`.
-2. It calls `tunnelNextUpStreamInit()`.
-3. That invokes the next tunnel's `fnInitU`, which initializes its own line state
-   and forwards `Init` further upstream.
-4. Each middle tunnel initializes its per-line state in turn.
-5. The final adapter (e.g. `TcpConnector`) starts the real network operation.
-
-:::danger Init is not isolated
-A tunnel's `Init` can synchronously trigger more callbacks **before it returns** —
-`Payload`, `Est`, `Pause`, `Resume`, or even `Finish` — because the downstream
-tunnel it called into may immediately push data back or close. This is the same
-re-entrancy hazard described below; it simply starts at line birth.
+:::danger Init can close the line
+The upstream neighbor called by `tunnelNextUpStreamInit()` can immediately
+send Payload, Est, Pause, Resume or Finish back down the chain. Publish
+everything those callbacks need **before** dispatching Init.
 :::
 
-Rules for `Init`:
+Initialize local state on entry even if outward Init must wait. Later callbacks
+may assume initialization. Do not mask an ordering error with an `initialized`
+flag. A role that genuinely requires state before ordinary Init needs an
+explicit contract and focused coverage of that exception.
 
-- Initialize **this tunnel's** line state in `Init`. Later callbacks are allowed
-  to assume that state already exists.
-- Do **not** add an `initialized` boolean to guard later callbacks. In the normal
-  WaterWall lifecycle `Init` always runs first for a tunnel; an `initialized`
-  flag is almost always a band-aid over unsafe control flow. Add one only when an
-  explicitly documented line-role/callback contract truly requires state before
-  ordinary `Init`, and cover that exception directly.
-- If your `Init` calls a re-entrant forwarding helper and then still needs to
-  touch the line afterward, protect it (see [Line References](#protecting-a-line-across-re-entrant-callbacks)).
-  If your `Init` just forwards and returns, you do not need to hold a reference.
+### Resolve context before propagating Init {#resolve-context-before-propagating-init}
 
-### Resolve Context Before Propagating Init
+A selector, rewriter or validator must finish its own context and admission
+decisions before dispatching Init on that line and branch. Publish the
+address or domain, port, protocol, source identity, target and association
+first. The next node may snapshot all of them during Init.
 
-For a **normal line**, a node that selects, changes, or validates source or
-destination context must complete its own context decision, including any
-admission or branch decision that determines that handoff, **before propagating
-`Init` to the next stage**. Publish the resulting address/domain, port, protocol,
-source identity, selected branch, and required association state before calling
-out. The next stage may immediately consume or snapshot that context in `Init`;
-changing it afterward cannot repair an earlier routing or connection decision.
+- If ready, decide and dispatch during Init.
+- If the decision needs bytes or asynchronous work, process it locally.
+  Keep input ordered and bounded until the decision completes. DomainResolver
+  may need DNS, HeaderServer a port or PROXY header, and a protocol server
+  the requested backend. Never send Payload into an uninitialized branch.
+- If the decision fails, finish only initialized sides. A later node can
+  still rewrite its own context. A separately created carrier has its own
+  handoff and can begin before negotiation that needs that transport.
+
+#### Transport offers {#transport-offers}
 
 The creator publishes the destination's TCP, UDP, or TCP-and-UDP offer before
 the exact normal line's first outward Init, including a private or cross-worker
@@ -145,26 +252,21 @@ preserves the destination endpoint and independent routing metadata. Source
 protocols remain exact observations used separately for ingress roles and
 return dispatch.
 
-Initialize this node's local per-line state as soon as `Init` arrives. Holding
-propagation does not defer local initialization. If the necessary information is
-already available, complete the decision and propagate during `Init`. If it
-requires incoming bytes or asynchronous work, process that work locally and
-withhold outward `Init` until the decision is complete. Retained input must stay
-ordered and bounded. Do not forward Payload into a stage that has not received
-`Init`; preserve the startup FIFO and re-entrancy rules when releasing input.
-If the decision rejects the line, close only the stages already initialized,
-following the ordinary Finish and line-ownership rules.
+Preserve a borrowed normal line's source protocol when framing or wrapping
+payloads. Nodes such as `TcpUdpListener` use it to route returning callbacks.
+Split ENet, GNS and KCP endpoints select the incoming transport on the borrowed
+line and publish their output transport on a new companion line. Explicit
+source reconstruction, such as HeaderServer applying PROXY fields, follows
+its documented contract.
+When a node handles streams and datagrams differently, select its mode during
+`Init`, before a neighbor can change these fields. See
+[Choosing an L4 payload kind at Init](./runtime/topology.mdx#choosing-an-l4-payload-kind).
 
-This requirement concerns **this node's own decision for the exact line and
-branch being initialized**. A later node may legitimately perform its own
-context rewrite. A separately created child or carrier line has its own context
-handoff and ownership; initializing that transport does not require completing
-protocol negotiation that needs the transport to exist. `Est` remains transport
-readiness and follows [its separate forwarding rules](#est-is-transport-readiness).
+#### Copying a companion's context {#copying-line-context}
 
-Examples include DomainResolver waiting for destination DNS, HeaderServer waiting
-for its port or PROXY header, and protocol servers publishing their selected
-target and association before backend `Init`.
+Servers creating owned UDP backend lines must copy the observed client's source
+address with `addresscontextCopy()` before backend Init so admission
+can enforce source-IP limits while preserving the requested UDP destination.
 
 Use `lineCopyIngressContext(destination, source)` when a companion normal line
 inherits the source address context, observed peer source port, local listener
@@ -184,65 +286,56 @@ Read preferences, fallback, the detected peer write-shutdown marker and the fina
 selection remain explicit in the node. A line mark belongs to the logical connection.
 Neither generic context-copy helper transfers it to a new line. The cross-worker
 pipe explicitly carries it when continuing the same connection. Address flags,
-port and optional metadata follow the selected endpoint; `addresscontextCopy()`
-copies the IP or domain endpoint, not an observed name attached to an IP. When
-continuing the same route, explicitly duplicate such an observed name with
+port and optional metadata follow the selected endpoint.
+`addresscontextCopy()` copies the IP or domain endpoint. When an IP has a
+separate observed name and the new line continues the same route, copy it with
 `addresscontextSetObservedDomain()` and preserve its resolution meaning. Do not
 carry a cover destination into an authenticated request's selected target.
 Callers must still follow
-[metadata ownership](./part5-tunnel-anatomy.mdx#address-context-metadata-ownership)
+[metadata ownership](./runtime/routing-context.mdx#address-context-metadata-ownership)
 when preparing an independent outer carrier. Use selective address/user copying
 when only part of the source context belongs on the new line.
 
+#### Pressure while waiting for Init {#pressure-before-init}
+
 An ordinary middle node that defers upstream Init must retain the latest
-outstanding upstream Pause until that branch exists; an early Resume clears it.
+outstanding upstream Pause until that branch exists. An early Resume clears it.
 Once branch Init starts, relay every Pause/Resume, including repeats, and clear
 any older pending notification before calling out. After Init returns, replay a
 remaining Pause once, clearing it before dispatch and before releasing initial
 payload or bypassing the node. Keep the startup FIFO guard and a line reference
-across replay, then recheck both logical life and the gate's local validity:
-bypass, branch/association changes and an owner's still-unwinding close can
-retire local state without providing a general same-line death proof. This pending notification does not
-grant a middle node permission to gate payload replay on Resume.
+across replay. Recheck logical life and the gate's local validity. Bypass,
+a changed association or an owner's active close can retire state on a live
+line. A pending notification must not make a middle node wait for Resume
+before replaying payload.
 
-Preserve a borrowed normal line's source protocol when framing or wrapping
-payloads: nodes such as `TcpUdpListener` use it to route returning callbacks.
-Split ENet, GNS and KCP endpoints select the incoming transport on the borrowed
-line and publish their independent output transport on a new companion line. Explicit source reconstruction,
-such as HeaderServer applying PROXY fields, follows its documented contract.
-When a node handles streams and datagrams differently, select its mode during
-`Init`, before a neighbor can change these fields. See
-[Choosing an L4 payload kind at Init](./part5-tunnel-anatomy.mdx#choosing-an-l4-payload-kind).
-
-### Shared deferred next-Init gate
+### Shared deferred next-Init gate {#shared-deferred-next-init-gate}
 
 HeaderServer and SoftIpLimiter embed `Internals/NextInitGate` in their borrowed
 normal-line state. The component has no chain position or line ownership. Each
-node can be built independently with this internal dependency; neither depends
+node can be built independently with this internal dependency. Neither depends
 on the other node. Parsing, context/admission decisions, close policy and final
 bypass remain with the node.
 
-The gate distinguishes **waiting**, **starting** and **open**. Waiting retains
-only the latest upstream Pause/Resume while the node prepares the destination
-side. Before opening, the node publishes its forwarding phase and records that
-next Init will be dispatched. The gate enters starting before calling next Init,
-then replays any still-current Pause, the original input and the nested FIFO in
-that order. Starting lasts through every replay callback; input arriving from
-Init, Pause or Payload reentry joins the FIFO behind older input. Open means the
-FIFO is empty and later payloads may forward directly. Pause/Resume during
-starting or open clear stale pending Pause and relay immediately, including
-repeats; they never make replay wait for Resume.
+| Phase | Gate behavior |
+| --- | --- |
+| Waiting | Retain only the latest upstream Pause or Resume while the node prepares the destination. |
+| Starting | Publish the forwarding phase and record that the next Init will run. Enter this phase before calling Init. Replay any outstanding Pause, the original input and then the nested FIFO in order. All input reentering during Init or replay joins the FIFO behind older input. |
+| Open | The FIFO is empty. Later payloads can forward directly. |
+
+During starting and open, relay Pause and Resume immediately, including
+repeats, and clear stale pending Pause. Keep replay independent of Resume.
 
 The opening call owns the nullable original buffer and holds a line reference
 through the entire sequence. After every callback it checks logical line life,
 then the node's callback-free validity predicate, before accessing gate state.
 The predicate must also reject a destroyed borrowed state on a still-live line.
 On interruption the gate recycles any undelivered original buffer through the
-captured line pool; the node's destroy path releases queued input. A gone result
+captured line pool. The node's destroy path releases queued input. A gone result
 forbids subsequent line/state access. A ready result leaves open state and an
 empty FIFO, with no further callbacks inside the helper. HeaderServer then
-destroys its state and bypasses itself; SoftIpLimiter stays active. See
-[startup retention](./reference/protocol-buffers.mdx#deferred-next-init-input)
+destroys its state and bypasses itself. SoftIpLimiter stays active. See
+[startup retention](./protocols/headers.mdx#deferred-next-init-input)
 for bounds and buffer ownership.
 
 HeaderServer publishes its established phase before next Init, so downstream
@@ -254,372 +347,12 @@ SoftIpLimiter enters its established or passthrough phase immediately before
 next Init. It uses that phase to decide whether an upstream or internal close
 owes Finish to next.
 
-## Line Lifetime: refcount and `alive`
-
-A `line_t` carries an exactly 32-bit atomic `refc` and a boolean `alive` (see `ww/net/line.h`).
-These are two different ideas, and conflating them causes bugs:
-
-- `lineRef(line)` increments `refc`. It guarantees the allocation memory will not
-  be freed while you hold the reference. A line reference is **not** a mutex or
-  lock: it provides no mutual exclusion and does not transfer worker affinity.
-- `lineUnref(line)` releases one reference. A final release physically reclaims
-  only a logically dead line; releasing a live line to zero is a fatal contract violation.
-- `lineDestroy(line)` sets `alive = false` and drops the creator's reference.
-- `lineIsAlive(line)` reports whether the line is still **logically** open.
-
-The crucial distinction:
-
-> Holding a line reference keeps the **allocation memory** valid. It does **not**
-> lock line contents, grant cross-thread access, or mean the line is still
-> logically alive. After a re-entrant callback, a referenced line may be
-> `alive == false`. Always re-check `lineIsAlive()` before continuing.
-
-**Logical death is immediate; physical reclamation is not.** `lineDestroy()`
-clears `alive` and drops one reference. If anyone else still holds a reference
-via `lineRef()` the allocation remains present until they unref — which is
-exactly what makes the owner postcondition below both checkable and cheap:
-
-```c
-lineRef(l);                  /* keep the allocation present for the assertion */
-owner->fnFinD(owner, l);
-assert(! lineIsAlive(l));    /* logical death is immediate */
-lineUnref(l);                /* physical free may occur right here */
-```
-
-A logically dead line must never receive another flow callback, and by the time
-it is reclaimed every tunnel's line state must already be zeroed. Final release
-frees owned domain names in both routing address contexts and clears the line's
-user credentials before returning the allocation to the pool. Domains marked
-`domain_constant` remain owned by their provider.
-
-The thread which drops the final reference is not necessarily the line's event
-worker. A device thread or unregistered scheduler can hold
-a legitimate reference while the owner destroys the line and closes message
-admission. The final `lineUnref()` therefore returns the allocation through a
-thread-safe shared-pool path when no registered event worker is current; only a
-registered event worker may use the local-pool fast path. Chain teardown treats
-checked-out line-pool items as a hard ordering violation, so the shared master
-pool remains alive until every outstanding reference is gone.
-
-The reference count is also the publication edge for final reclamation. Every
-acquire-release decrement publishes the releasing thread's preceding teardown
-writes; the RMW which observes `1 -> 0` acquires that release sequence before reading `alive`, zeroed
-tunnel state, routing/domain storage, or credentials. Code that adds another
-direct reference-count decrement must preserve this release/acquire protocol.
-Do not rely on worker-message locks or an unrelated readiness flag to publish
-line state to a foreign final releaser.
-
-Line reference counters use `atomic_u32_t` from
-`ww/libc/watomic.h`. Access published counters through its `atomic*U32*`
-helpers, including in tests. The generic atomic API uses pointer-sized storage
-on the Windows fallback and cannot operate on these 32-bit fields. Incrementing
-a zero or maximum reference count is a fatal invariant violation.
-
-### Owner-local deferral
-
-Use `wloopDefer(loop, &record, run, userdata)` for a pure callback-stack boundary
-on the same owner loop, rather than a 1 ms timer or a force-queued line task.
-The caller owns a zero-initialized `wloop_deferred_t` at a stable address; it
-must not move, be copied or be freed while pending. A successful submission
-only queues a wakeup, never transfers ownership of a line, buffer or session.
-A duplicate or refused submission returns false without adding work or
-removing a prior accepted record. The queue's work inventory remains the
-component's responsibility.
-
-Submission and cancellation require the owning worker. On a standalone loop
-they require the exclusive loop owner. A wrong-thread call logs a fatal error
-and aborts the process immediately.
-
-At the start of an outer iteration, before polling, the loop captures the
-pending FIFO (or continues a previously captured suffix). It polls without
-blocking, dispatches normal pending events, then runs at most 64 captured
-deferred callbacks. Work queued during that iteration waits for a subsequent
-snapshot; a surviving older suffix retains priority. Recursive
-`wloopRun()` or `wloopProcessEvents()` from a callback is rejected. There is
-no ordering guarantee against independently queued worker messages or timers.
-
-`wloopDeferPending(&record)` is an owner-local query.
-`wloopDeferCancel(loop, &record)` removes that exact entry even from the captured
-snapshot, without invoking the normal callback or a cancellation callback.
-It is idle before delivery, so the callback can free or requeue it. Register
-the obligation before submitting; cancel before reclaiming its storage;
-on refusal or shutdown settle the inventory through the existing safe
-fallback or worker Stop. Never invoke normal deferred work inline to
-compensate for refusal. Use a real deadline timer for time-dependent work.
-
-For sibling notifications, use one wakeup per existing FIFO/session rather
-than a record per event when possible. A distinct sibling's notification
-may wait for the owner turn; the exact owned line's Finish may not.
-
-Do not move work that relies on message-queue order into this local queue.
-ConnectionToPackets and PacketsToConnection cross or serialize lwIP engine
-and event-worker boundaries; WireGuardServer's orphan close is selected under
-a shared binding lock and can target another worker. PacketsToStream deliberately
-keeps two scheduling paths. It queues stream replacement in the same worker FIFO
-as packet deliveries and uses `wloopDefer` only if that post is refused. Traffic-shaper
-and test-generator pumps retain their pacing, fairness and task settlement contracts.
-
-### Scheduled Line Tasks
-
-`lineScheduleTask()`, `lineScheduleTaskWithBuf()`, and the two delayed variants
-transfer one task to the immutable event worker recorded by the line. Immediate
-work and a delayed call with `delay_ms == 0` are always queued for a later loop
-iteration; neither executes inline. Timer creation and task execution remain
-owner-worker-affine even when submission originates on another worker, the
-device thread or an unregistered thread.
-
-Dispatch checks line life, not whether the submitting node still permits local
-work. Bypass, selection changes, a detached sibling obligation, or an owner's
-still-unwinding close can retire local state while a borrowed line remains alive.
-None permits delaying an owed owner-facing Finish on that exact line. The task
-must independently check local publication permission before sending; cleared
-state must mean that permission is closed.
-Closing permission invalidates pending output without removing its scheduled
-task. An executing task recycles any still-owned buffer when publication is
-closed; if the line dies first, scheduler cancellation settles it instead.
-
-#### Submission precondition
-
-The caller must hold an independently synchronized **live handle** until the
-scheduler takes its own line reference. That means both:
-
-- a physical reference keeps the allocation present; and
-- a gate, registry lock, or equivalent publication protocol prevents
-  `lineDestroy()` from racing the call.
-
-An unprotected raw pointer is invalid. A physical reference alone is also
-insufficient because it does not keep `alive` true. The scheduler retains the
-line after the call, but it does not retain the supplied `tunnel_t`; the runtime
-or component must keep that tunnel valid until task-or-cancellation settlement.
-
-#### What the result proves
-
-Every scheduling result is `line_task_submit_result_e` and must be inspected:
-
-| Result | Synchronous proof |
-| --- | --- |
-| `kLineTaskSubmitRejectedSettled` | The task will not run. Optional cancellation notification and all scheduler-owned record, line-reference, and buffer settlement have completed before return. |
-| `kLineTaskSubmitAcceptedAsync` | Ownership entered an asynchronous queue or setup path. It does **not** prove that a positive-delay timer is armed, that the task remains pending when observed, or that the task will run. |
-| `kLineTaskSubmitTimerArmed` | A non-zero-delay call made on the line's owner worker installed its timer before return. Later line death or quiescence can still cancel it. |
-
-The immediate APIs never return `TimerArmed`. Delayed zero returns
-`AcceptedAsync`. A positive delay submitted on the owner returns `TimerArmed`
-after successful installation. The same positive delay submitted from any
-other thread returns `AcceptedAsync` once owner-side setup is queued.
-
-Scheduling records and timers use normal fail-fast allocation. Positive-delay
-worker messages install their timer with `wtimerAddDeadline()`. The minimum delay
-runs from owner-side arming and uses monotonic time, including when the calendar
-clock changes. On the loop's owner
-worker, timeout records use `genericpoolGetItem()` from a worker-local pool
-backed by `GSTATE.masterpool_timers`. Local width is `RAM_PROFILE`; master width
-is `2 * RAM_PROFILE`. Pool constructors double those widths for cache capacity,
-and local refills request `RAM_PROFILE` records. Allocation either supplies
-storage or terminates the process; heap exhaustion is not a scheduling
-cancellation reason and does not invoke cancellation cleanup.
-
-Every pooled checkout resets the record. Expiry, explicit deletion,
-quiesced/deferred deletion, loop destruction, and pending-event reclamation
-return records only at final release; an executing callback's pending timer
-cannot be reused by a nested submission. Worker pools outlive loop cleanup and
-the shared master outlives all workers. Foreign startup callers and standalone
-loops without a pool use normal event allocation without borrowing an owner's
-local pool. Period timers also retain normal event allocation.
-
-Shutdown admission can still refuse timer installation. On the owner worker,
-that refusal reports `AdmissionClosed` and returns `RejectedSettled`. A foreign
-submission returns `AcceptedAsync` once setup is queued, and may subsequently
-be canceled before arming. Cancellation may be delivered before, concurrently
-with, or after the submitter observes acceptance. The task never runs inline:
-doing so would violate its minimum delay and can make a self-rescheduling task
-recurse without bound.
-Independent delayed tasks have no equal-deadline FIFO guarantee. Ordered work
-belongs in one explicit queue drained by one scheduled task.
-
-#### Exactly one terminal outcome
-
-A non-null `LineTaskCancelFn` makes the public outcome exactly one of task or
-cancellation. Cancellation may run synchronously and re-entrantly before the
-scheduling call returns, later on the owner worker, on the submitting thread,
-or during detached-queue teardown. The scheduler holds its physical line
-reference during notification, but the line may already be logically dead and
-its tunnel line state may already be destroyed. The callback is notification
-only: it owns neither a transferred buffer nor scheduler cleanup.
-
-Set a pending latch **before** submission so synchronous cancellation can settle
-it. A cancellation handler may touch only state whose lifetime and concurrency
-are independently proved, such as an atomic tunnel-state latch kept alive by the
-component lifecycle. It must not restart normal work during quiescence or
-teardown. Passing `NULL` deliberately declines notification; internal ownership
-still settles exactly once.
-
-Cancellation reasons are precise:
-
-| Reason | Meaning |
-| --- | --- |
-| `kLineTaskCancelTargetUnavailable` | The target WID has no ordinary event-worker queue. |
-| `kLineTaskCancelAdmissionClosed` | The target no longer admits normal work or timer setup. |
-| `kLineTaskCancelEnqueueFailure` | Queue-size geometry or wake publication refused submission. |
-| `kLineTaskCancelQuiesced` | Worker quiescence settled accepted work before execution. |
-| `kLineTaskCancelTeardown` | Detached queue teardown settled the task. |
-| `kLineTaskCancelLineDead` | Dispatch found the retained allocation logically dead. |
-
-After foreign admission, submitter and owner progress independently:
-
-```text
-submitter lane -> setup admission commits result -> return/observe AcceptedAsync
-owner lane     -> accepted setup may be canceled -> cancellation(Quiesced)
-                 cancellation may precede, race with, or follow submitter observation
-```
-
-Memory and resource safety are unconditional; task progress is not. Required
-work therefore needs a synchronous `RejectedSettled` fallback and an
-authoritative owner/Stop path for cancellation after acceptance. Deliberately
-lossy payload and observational-statistics work may pass `NULL` and explicitly
-discard the typed result:
-
-```c
-const line_task_submit_result_e result =
-    lineScheduleDelayedTask(parent, muxclientLogStatsTask, 5000, t, NULL);
-discard result; /* statistics are intentionally best effort */
-```
-
-A required pending-state design can use an independently safe atomic latch in
-tunnel state. Both terminal callbacks clear the same latch; neither assumes that
-a timer was armed or reaches into possibly destroyed line state:
-
-```c
-static void retryCancelled(tunnel_t *t, line_t *line, line_task_cancel_reason_e reason)
-{
-    retry_tstate_t *ts = tunnelGetState(t);
-    atomicStoreExplicit(&ts->pending[lineGetWID(line)], false, memory_order_release);
-    discard reason; /* owner drain is authoritative after cancellation */
-}
-
-atomicStoreExplicit(&ts->pending[wid], true, memory_order_release);
-const line_task_submit_result_e result =
-    lineScheduleDelayedTask(line, retryTask, delay_ms, t, retryCancelled);
-if (result == kLineTaskSubmitRejectedSettled)
-{
-    /* retryCancelled already cleared pending; perform only safe inline policy. */
-}
-```
-
-Do not let both a cancellation callback and the `RejectedSettled` branch perform
-the same fallback. Notification has already run when that result is returned.
-
-The shared `pipe_tunnel` follows the same rule for ordered cross-worker streams.
-Before publishing the companion line's Init, copy the ingress source address
-context, the observed peer source and local listener ports, and the user markers.
-Worker migration must not erase source metadata used by downstream routing or
-admission. This snapshot is taken while the source is owned by the calling
-worker and the companion is still unpublished.
-One explicit pair owner holds the borrowed/owned roles and references; any lost
-Init, data, control, or Finish atomically makes the pair terminal. Each side
-detaches on its owner worker, only the created companion line is destroyed, and
-the owner-worker drain is the no-message fallback. The pair retains
-both physical line references until both sides and every queued message have
-detached; releasing a target reference at the first-side detach would let a
-concurrent sender race storage reuse.
-
-### Who May Destroy a Line
-
-Only the tunnel that **created** a line may call `lineDestroy()` on it —
-`lineCreate()` or `lineCreateForWorker()` for that **exact `line_t` instance**.
-
-Ownership belongs to the line, not to the node type. Do not infer it from a name
-such as "Client", "Server", "Listener", or "Connector":
-
-- `TcpListener` calls `lineCreate()` for every accepted connection and is that
-  line's owner.
-- `TcpConnector` owns a **socket**, not a line. It calls neither `lineCreate()`
-  nor `lineDestroy()`; it consumes a line created toward the `prev` side. Owning an
-  OS resource is not owning a `line_t`.
-- A tunnel routinely **mixes roles**: `MuxClient` owns its parent/carrier line
-  while borrowing every child line; `HttpClient` owns the HTTP/2-capable carrier
-  and the HTTP/1 split upload/download transport lines while borrowing their
-  application/main line; H2-capable `HttpServer` and TCP `VmessServer` own service
-  lines while borrowing their wire lines; `Socks5Server`,
-  `TrojanServer`, and `VlessServer` own UDP remote lines while borrowing the
-  client line. Decide per line, in the same handler, before cleaning anything up.
-
-Trace each production creation site during review and keep its ownership and
-Finish behavior covered by the owning component's runtime tests.
-
-Servers creating owned UDP backend lines must copy the observed client's source
-address with `addresscontextCopy()` before backend Init so admission
-can enforce source-IP limits while preserving the requested UDP destination.
-
-### Ownership and topology
-
-For ordinary connection streams, the usual layout is:
-
-```text
-creator/owner -> middle tunnels -> borrowing socket adapter
-     left              upstream toward next ->       right
-```
-
-Normal lines are almost always **left-owned** in this layout. The creator sends
-upstream `Init`; middle tunnels and the right-side adapter borrow that same line.
-The owner may itself be a middle node creating a separate parent, child, or
-transport line. "Left-owned" describes the path back to that exact line's
-creator, not the first node in the configuration file or its chain-array index.
-`TcpListener` and `UdpListener` follow this pattern for accepted connections or
-incoming peers. Closing their OS resource at a borrowing node does not transfer
-ownership of the line.
-
-An ordinary middle stream tunnel may use the upstream-then-downstream local
-Finish sequence below under this topology contract. The downstream Finish
-travels back to the owner and may destroy the line; it must be the last use of
-that line in the close path. This is distinct from handling a received Finish,
-which is forwarded only away from its sender.
-
-Keep these special cases separate:
-
-| Line/path | Ownership and lifetime |
-| --- | --- |
-| Worker packet line | Shared worker-local packet state, allocated and released by the chain. It stays logically alive throughout runtime; a node must never destroy it on Finish. Worker affinity is not per-connection ownership. |
-| Reverse nodes and Bridge | Bridge forwards the same line while reversing callback direction; it does not become the owner. Follow the exact reverse-node ownership contract at the direction-changing boundary. |
-| Internal companion transport line | A node that creates one owns that normal line, even inside a packet chain. For example, WireGuardClient owns one normal carrier on worker 0; its Init travels upstream with an initial UDP destination that later nodes may override through ordinary routing. WireGuardServer borrows UDP ingress lines and PTC owns inner normal lines. These are not persistent worker packet lines or ordinary left-owned stream ingress. |
-
-The reverse topology has two mandatory direct connections:
-
-```text
-Bridge -> ReverseClient
-ReverseServer -> Bridge
-```
-
-**No node may sit between either pair**, including a transparent transform,
-logger, or limiter. Put extra processing outside these gaps. In particular,
-ReverseClient's downstream Init must reach Bridge directly; Bridge turns it
-into upstream Init on the paired branch. An intervening ordinary stream tunnel
-cannot rely on the usual left-owner model at that boundary. These rules define
-supported configurations even though startup does not currently enforce the
-adjacencies automatically; see [Part 5](./part5-tunnel-anatomy.mdx#bridge-and-reverse-node-adjacency).
-
-Do not infer that every normal line in every topology is left-owned, or that an
-explicit downstream Init handler changes ownership. Trace special/internal
-creation paths before applying the ordinary stream close sequence. A physical
-reference keeps allocation memory available; it does not keep a destroyed line
-logically alive.
-
-## Protecting a Line Across Re-entrant Callbacks
-
-These inter-tunnel calls can indirectly close the line before they return. Treat
-every one of them as dangerous:
-
-```c
-tunnelNextUpStreamInit       tunnelNextUpStreamPayload
-tunnelPrevDownStreamInit     tunnelPrevDownStreamPayload
-tunnelNextUpStreamEst        tunnelNextUpStreamPause      tunnelNextUpStreamResume
-tunnelPrevDownStreamEst      tunnelPrevDownStreamPause    tunnelPrevDownStreamResume
-```
-
-After any of these returns:
-
-- the line may already be dead,
-- this tunnel's line state may already be destroyed and zeroed,
-- any code that touches `line` or `ls` is unsafe unless you protected the line.
+## Protecting a line across reentrant callbacks {#protecting-a-line-across-re-entrant-callbacks}
+
+Inter-tunnel Init, Payload, Est, Pause and Resume can close the line before
+returning. If dispatch is your final operation, return immediately. If you
+will use the line again, protect its allocation across the call and recheck
+its logical life. Then ask which local state can still be used.
 
 After checking `lineIsAlive()`, use local state only if its lifetime is still
 guaranteed. For a borrowed line, trace what the callback can close. If it can
@@ -630,7 +363,7 @@ returns the address of the same embedded slot even after teardown clears it.
 A delayed line task checks its own publication permission as well as line life.
 For example, SpeedTestServer checks that its report is still scheduled before
 logging or rearming it. Finish clears that flag. Such a guard protects task
-validity; it never authorizes an intermediary to postpone same-line owner-facing
+validity. It never authorizes an intermediary to postpone same-line owner-facing
 Finish.
 
 A check whose only purpose is to detect local teardown is redundant if every
@@ -644,28 +377,11 @@ reachable local retirement, and the callback boundary that proves death before
 removing a guard. A live bypass, detached sibling, changed association, protocol
 phase or publication permission defeats a blanket `lineIsAlive()` proof.
 
-### Method A — `lineCallWithRef()` (preferred)
+### Using `lineCallWithRef()` {#method-a--linecallwithref-preferred}
 
-`lineCallWithRef()` and `lineCallWithRefWithBuf()` hold a temporary reference across
-the callback and tell you whether the line survived. Their actual implementation
-(see `ww/net/line.h`) is:
-
-```c
-static inline bool lineCallWithRef(line_t *const line, LineTaskFnNoBuf task, tunnel_t *t)
-{
-    lineRef(line);
-    task(t, line);
-    if (! lineIsAlive(line))
-    {
-        lineUnref(line);
-        return false;   // line died during the callback
-    }
-    lineUnref(line);
-    return true;        // the line is still logically alive
-}
-```
-
-Use it whenever you must keep working with the line after a re-entrant call:
+The helpers in `ww/net/line.h` take a temporary reference, invoke the callback,
+check logical life and release the temporary reference. The following example
+assumes local state lasts for this line's logical lifetime.
 
 ```c
 if (! lineCallWithRef(line, tunnelNextUpStreamInit, t))
@@ -673,11 +389,10 @@ if (! lineCallWithRef(line, tunnelNextUpStreamInit, t))
     return;   // line died; do not touch line or ls
 }
 
-// This example assumes local state lasts for the logical life of this line.
 my_lstate_t *ls = lineGetState(line, t);
 ```
 
-For payload forwarding, use the buffered variant:
+In a Payload handler, use the buffered variant if you need to continue.
 
 ```c
 if (! lineCallWithRefWithBuf(line, tunnelNextUpStreamPayload, t, buf))
@@ -686,17 +401,15 @@ if (! lineCallWithRefWithBuf(line, tunnelNextUpStreamPayload, t, buf))
 }
 ```
 
-When a helper returns `false`:
+After a false result, return without touching `line` or its state and
+without calling `LinestateDestroy()` again. The close path has already run.
+Payload dispatch transfers its buffer on either result. Recycle any **other**
+buffer you still own through a pool captured before the call.
 
-- do **not** touch `line`,
-- do **not** touch this tunnel's line state,
-- do **not** call your `LinestateDestroy()` "just to clean up" — the close path
-  that killed the line already did that,
-- if you still own a buffer you did not hand off, recycle it without touching the
-  dead line state.
+#### Callbacks that affect another line {#other-line-reentry}
 
-Re-entrancy can also cross exact-line boundaries. A callback on line A may enter
-a shared neighbouring tunnel that closes a different tracked line B. If a caller
+Reentrancy can also cross exact-line boundaries. A callback on line A may enter
+a shared neighboring tunnel that closes a different tracked line B. If a caller
 keeps B in a pointer array or registry snapshot and will examine it after the
 callback on A, it must retain B with `lineRef()` before the first callback and
 release that reference on every path. Holding a reference only on A, or holding
@@ -706,26 +419,21 @@ preserve B's storage.
 For example, a SOCKS UDP client can create a backend remote line whose `Init`
 closes the control association and provider-owned client line. The caller must
 capture the client's buffer pool and retain the **client** before invoking the
-remote callback; retaining only the remote makes neither the dead client's
+remote callback. Retaining only the remote makes neither the dead client's
 lstate nor `lineReuseBuffer(client, ...)` safe after return. If the client died,
 recycle still-local bytes through the captured pool, unref the retained client,
 and return without reading either line's destroyed state.
 
-:::tip When you do *not* need the wrapper
-If you call a forwarding helper and then immediately `return` with no further work
-on the line, wrapping it in `lineCallWithRef()` buys you nothing — the boolean
-result would not change your behavior. This is common for plain `Init` and
-`Finish` pass-throughs.
-:::
+### Using `lineRef()` and `lineUnref()` directly {#method-b--manual-lineref--lineunref}
 
-### Method B — Manual `lineRef()` / `lineUnref()`
-
-Use manual reference management when you need explicit control across several calls:
+A manual reference can span several calls. Check after **each** callback
+before using the line again. Here
+`t` forwards a received Est on an ordinary downstream path.
 
 ```c
 lineRef(line);
 
-// one or more potentially re-entrant callbacks ...
+tunnelPrevDownStreamEst(t, line);
 
 if (! lineIsAlive(line))
 {
@@ -737,497 +445,58 @@ if (! lineIsAlive(line))
 lineUnref(line);
 ```
 
-Rules: always unref what you ref; never read tunnel state after destroying it;
-if a helper both destroys your line state and propagates `Finish`, the caller must
-return immediately afterward.
-
-## Finish Semantics
-
-`Finish` is **directional** and **destructive**, and it has one property that
-makes it special among all the callbacks:
-
-:::warning Finish forbids reflection on the same line
-If Tunnel A sends `Finish` to Tunnel B for a line, Tunnel B must not call **any**
-callback (including `Finish`) back in that same direction for that `line_t`.
-
-This guarantee is specific to that line and direction. Handling Finish on line A
-may cause work on another still-live line B, even on one event worker. The
-[sibling notification rule](#sibling-notifications-during-finish) governs when
-that work can call outward.
-
-For example, A and B may share a UDP socket. While its close handler notifies A,
-A's owner may cause a send on B before B receives Finish. B being alive, or holding
-a line reference, does not make the shared socket usable. Shared-resource teardown
-must close operation admission for all affected users before its first outward
-callback, and cached send/queue paths must honor that gate. Review callbacks on
-siblings as well as callbacks on the line being finished; see
-[UDP send retirement in Part 7](./part7-shutdown-and-signals.mdx#udp-send-retirement).
-:::
-
-Concretely:
-
-- A tunnel that **receives upstream `Finish`** must not send `tunnelPrevDownStream*`
-  (Init/Payload/Est/Pause/Resume/Finish) back toward the sender for that line.
-- A tunnel that **receives downstream `Finish`** must not send `tunnelNextUpStream*`
-  back toward the sender for that line.
-
-This is called **reflection**, and it is a frequent crash source precisely because
-tunnels destroy their line state before propagating `Finish` — reflecting a
-callback calls into a tunnel whose state for that line is already gone.
-
-Once you send `Finish`, the receiving side owes you the same guarantee. The
-instant you receive `Finish` from a direction, that direction is closed for that
-line. No `Payload`, no `Est`, no `Pause`/`Resume`, no second `Finish`, for **any**
-reason, on **any** later event for that `line_t`.
-
-PipeTunnel may dispatch a worker message that was queued before its exact
-destination side sent `Finish` and detached. On an otherwise live pair it
-consumes that message locally, releasing its payload and references without a
-callback. An orderly Finish follows the admitted payloads on the surviving side.
-If that side is paused, apply the [PipeTunnel drain rules](#pipetunnel-worker-handoff).
-Worker-message refusal, quiescence and worker shutdown reconcile the pair.
-
-Also remember the destruction direction: a downstream `Finish` that reaches the
-adapter which created the line will lead to `lineDestroy()`. So after you
-propagate a downstream `Finish`, assume the line can be gone.
-
-### Synchronous normal-line Finish {#synchronous-normal-line-finish}
-
-One normal `line_t` represents one logical lifetime. A borrower receiving an
-owner-facing Finish must deliver the still-owed notification to the actual
-creator **before that handler returns**. It cannot keep this exact line alive
-for a timer, credit, ACK, response pump, queued task or later event-loop turn.
-The owner receiving or initiating close must return with that exact line dead.
-Physical references may outlive that boundary, but grant no right to continue
-using its tunnel state.
-
-This rule follows ownership and the initialized path, not callback spelling:
-
-| Situation | Required boundary |
-| --- | --- |
-| A borrower receives Finish toward the creator | Settle local state and propagate the owed Finish synchronously; the reached owner destroys the exact line before return. |
-| The owner is the sender, or is behind the sender | Never reflect Finish to force death. The line can remain alive until the owner's originating close frame unwinds and destroys it. |
-| A middle node initiates close | Close initialized, still-open borrowing sides first, then the owner-facing side; do not notify a branch whose Init never ran. |
-| A different leg must keep draining | Establish that independent line/session before Init, detach the closed line, and give the survivor its own queue, identity, deadline and shutdown settlement. |
-| A packet line receives Finish | Apply the exact packet role from Part 4; only the chain destroys persistent packet lines. |
-
-Synchronous completion permits a bounded final handoff to an open receiver.
-Advisory Pause does not create protocol credit or waive hard admission limits.
-If such a handoff cannot complete under the protocol's rules, select independent
-lifetimes at startup. Never substitute a new line into an already initialized
-path at terminal close. Detached OS cleanup needs an independent resource
-object with copied cleanup data, not a live line token.
-
-#### Borrowed stream with synchronous final output
-
-The receiver may reenter while accepting final bytes. Protect the allocation,
-close the sender's direction first, and recheck life and any still-required local
-permission before the remaining handoff. This example shows the successful path:
-
-```mermaid
-sequenceDiagram
-    participant O as Line owner
-    participant M as Borrowing transform
-    participant N as Next peer
-    N->>M: Finish on L
-    M->>M: Close sender direction
-    M->>O: Bounded final payload on L
-    M->>M: Retire local state
-    M->>O: Finish on L
-    O->>O: lineDestroy(L)
-    O-->>M: Return with L dead
-    M-->>N: Return
-```
-
-#### Client with an independent carrier
-
-HttpClient's H2-capable carrier is owned while the application is borrowed;
-its association can end while the independent carrier drains. PreConnectClient
-has the same ownership distinction but closes its spare when the application
-finishes. Keep its association check after every handoff callback.
-
-```mermaid
-sequenceDiagram
-    participant A as Application owner
-    participant C as Client
-    participant T as Transport
-    C->>C: Create and inventory carrier C
-    C->>T: Init on C
-    A->>C: Finish on application A
-    C->>C: Detach A and retain carrier work
-    C-->>A: Return without reflection
-    A->>A: lineDestroy(A)
-    T->>C: Later credit or transport event on C
-    C->>T: Accepted final output and Finish on C
-    C->>C: lineDestroy(C)
-```
-
-This is a lifetime diagram, not a promise that every client drains: each node
-keeps its existing bounded completion or discard policy.
-
-#### Server with an independent service
-
-H2-capable HttpServer selects this topology before its early next Init, including
-`version: "both"` before protocol detection. TCP VmessServer selects it before
-backend Init. HTTP framing/credit or VMess cipher/pump state belongs to wire W;
-the next chain sees only service S. Service Finish returns with S dead even if
-W later completes accepted output. HTTP/1-only and split modes keep their own
-specified roles.
-
-```mermaid
-sequenceDiagram
-    participant W as Wire owner
-    participant S as Server
-    participant B as Service peer
-    W->>S: Init on W
-    S->>S: Create and inventory service S
-    S->>B: Init on S
-    B->>S: Finish on S
-    S->>S: Detach and lineDestroy(S)
-    S-->>B: Return with S dead
-    W->>S: Later input or credit on W
-    S->>W: Accepted final output then Finish on W
-    W->>W: lineDestroy(W)
-```
-
-#### Sibling and worker notifications
-
-A delayed sibling notification is a separate obligation, with a retained exact
-identity and cancellation path. It must not postpone the original owned line's
-death. Cross-worker posting alone does not ensure the source close has returned;
-the receiver must honor the pair's publication and close-ordering protocol.
-
-```mermaid
-sequenceDiagram
-    participant A as Caller on line A
-    participant G as Group owner of A
-    participant B as Owner of sibling B
-    A->>G: Finish on A
-    G->>G: Detach A and publish retiring group
-    G->>G: lineDestroy(A)
-    G-->>A: Return with A dead
-    Note over G,B: After the original close can no longer be reentered
-    G->>B: Still-owed Finish on distinct B
-    B->>B: lineDestroy(B)
-```
-
-A live line does not prove a pending sibling still belongs to the same group.
-Refusal, cancellation, timeout, independent peer Finish and owner-worker Stop
-must settle the saved association and references exactly once.
-
-### Sibling notifications during Finish
-
-When closing one line affects other lines in the same group, the component that
-manages the group must record which members are closing and detach the associations
-it is retiring before its first outward callback. Trace what each sibling's receiver
-can call in turn. If that path can deliver a callback into the original line's
-still-executing close, the component must defer the sibling notification until that
-close has returned. This includes callbacks arriving from the other side of the
-original line. For example, while a tunnel is closing lane A, losing a shared
-transport can also close lane B. If notifying B's owner would make it call back
-into the tunnel on A, that notification must wait for A's close to return.
-Ordinary forwarding between paired lines on independent paths, as in ReverseServer,
-can run synchronously. Sharing a chain or worker alone does not establish a return path.
-
-The [owner's Finish obligation](#the-owner-finish-postcondition) still applies to
-the exact normal line being finished. For deferred work, preserve the order of
-admitted payload and Finish. At delivery, verify that the intended association
-still owes the notification. A peer may already have closed, even on a live line.
-Queue refusal, cancellation and shutdown must settle required cleanup exactly once
-without reintroducing the nested callback. A post to another worker can run before
-the source callback returns. Use [owner-local deferral](#owner-local-deferral) for
-same-worker stack unwinding, or [scheduled line tasks](#scheduled-line-tasks)
-when the worker-message contract is required.
-
-### The Simplest Clean Finish
-
-A middle tunnel with nothing to flush just destroys its own line state and
-forwards. This is `EncryptionClient`'s upstream finish, verbatim:
-
-```c
-void encryptionclientTunnelUpStreamFinish(tunnel_t *t, line_t *l)
-{
-    encryptionclient_lstate_t *ls = lineGetState(l, t);
-    encryptionclientLinestateDestroy(ls);   // destroy local state first
-    tunnelNextUpStreamFinish(t, l);          // then propagate
-}
-```
-
-Order matters: destroy local state **before** propagating the real close. Do not
-read any field of `ls` after `LinestateDestroy(ls)` — assume it is zeroed.
-
-### Closing Both Directions From the Middle
-
-When a middle tunnel itself decides to tear down an ordinary borrowed,
-left-owned connection (a protocol error, a limit hit), it is responsible for
-closing **both** sides when both have been initialized and are still open.
-Under the ownership/topology contract above, the ordering is:
-
-1. Destroy this tunnel's own line state.
-2. Send the **upstream** `Finish` first. The right side borrows this line and
-   must neither destroy it nor reflect callbacks toward the sender.
-3. Send the **downstream** `Finish` second, toward the left-side owner. The
-   owner may receive it and destroy the line during this call.
-4. Return immediately.
-
-```c
-my_lstate_t *ls = lineGetState(l, t);
-myLinestateDestroy(ls);          // 1. local state gone
-
-tunnelNextUpStreamFinish(t, l);  // 2. close forward (line still alive)
-tunnelPrevDownStreamFinish(t, l); // 3. close backward (line may die now)
-return;                          // 4. do not touch l or ls again
-```
-
-The line surviving the first Finish follows from its owner being on the other
-side, together with the no-reflection rule. Non-re-entrancy alone does not prove
-that an arbitrary recipient cannot own and destroy a line. Apply the specific
-ownership contract at reverse/Bridge boundaries and for internal companion
-lines; do not apply this normal-line teardown recipe to a worker packet line.
-
-Adapters are simpler: sitting at one end of the chain, they only ever send
-`Finish` once, toward the opposite direction.
-
-Lines you **own** are different again, and they carry a stronger, checkable
-obligation — the next section.
-
-### The Owner Finish Postcondition
-
-> When a tunnel receives `Finish` for a **normal line it created**, that handler
-> must not return while the line is still logically alive:
->
-> ```c
-> /* on return from the owner's Finish handler for a normal line */
-> assert(! lineIsAlive(line));
-> ```
-
-The postcondition is about **logical** death only. Outstanding `lineRef()`
-references may keep the allocation present until suspended or re-entrant frames
-unwind; the memory does not have to be freed before the handler returns.
-
-Before returning, an owner must:
-
-1. **Detach every producer** that can still target the line — io callbacks,
-   timers, idle-table items, lookup maps, queues, scheduled tasks.
-2. Complete whatever cleanup is legal for the direction that sent `Finish`.
-3. Destroy its own line state exactly once.
-4. Propagate `Finish` only where the topology requires, and only **away from the
-   sender** — the no-reflection rule is unchanged by ownership.
-5. Destroy the exact owned line at this terminal boundary with `lineDestroy(line)`.
-6. Return immediately, touching no destroyed state.
-
-For keyed or timed ownership, detach the map/timer entry and clear the
-consumer's handle before invoking a re-entrant Finish or destroying the line.
-An indexed idle entry must be removed immediately on explicit close; retaining a
-long-deadline tombstone makes memory proportional to historical churn rather
-than live ownership.
-
-A creator such as `MuxClient` does exactly that. The excerpt below is
-`muxclientTunnelDownStreamFinish()` — the `fnFinD` slot, so **next** is the
-sender. The parent's children hang off the prev side, and prev is therefore the
-only direction anything may travel:
-
-```c
-/* fnFinD on the parent line MuxClient created; next finished us. */
-while (child_ls)
-{
-    /* ... */
-    muxclientLinestateDestroy(child_ls);
-    tunnelPrevDownStreamFinish(t, child_l);   // away from the sender
-    /* ... */
-}
-
-muxclientLinestateDestroy(parent_ls);
-lineDestroy(parent_l);                        // only the owner may do this
-```
-
-The general shape, with the copy-to-stack step that keeps the code safe after
-`LinestateDestroy()`. Read the direction off the callback slot the handler is
-installed in — this one is `fnFinU`, so **prev** sent it and `next` is the only
-side that may be told:
-
-```c
-void ownerUpStreamFinish(tunnel_t *t, line_t *l)
-{
-    owner_lstate_t *ls = lineGetState(l, t);
-
-    ownerDetachResources(t, l, ls);                  /* 1 */
-
-    bool propagate_away = ls->next_init_sent;        /* copy before destroying */
-    ownerLinestateDestroy(ls);                       /* 3 */
-
-    if (propagate_away)
-    {
-        tunnelNextUpStreamFinish(t, l);              /* 4 */
-    }
-    lineDestroy(l);                                  /* 5 */
-    return;                                          /* 6 */
-}
-```
-
-After all close entry points have been detached, an outward `Finish` on this
-owned line cannot legitimately destroy it: the receiver is a borrower and must
-not reflect the notification. Call `lineDestroy()` directly at that boundary;
-it already checks for duplicate destruction. Keep liveness checks after ordinary
-callbacks that may close the line, and when iterating retained sibling snapshots
-whose members can close one another. Those cases have a valid alternate close path.
-
-The `fnFinD` mirror is the same function with `tunnelPrevDownStreamFinish()` in
-step 4. An **endpoint** owner such as `TcpListener` or `UdpListener` has no
-`prev`. Its `fnFinD` completes the close locally and skips step 4.
-
-For a propagated close, the owner's obligation begins when it **receives**
-`Finish`. If its handler returns with that normal line alive, the defect is in
-the owner's close path. A caller's extra state check cannot satisfy the
-owner's obligation.
-
-On `TcpListener → TlsServer → MuxClient`, an owner-facing child Finish crosses
-TlsServer synchronously. TlsServer cancels the record-delay timer, hands accepted
-final ciphertext to the still-open receiver in FIFO order without the remaining
-shaping delay, then delivers Finish to TcpListener. The listener destroys the
-child before that Finish returns. Normal TLS records retain their configured
-delay. See [TlsServer finish behavior](../02-noderefs/TlsServer.mdx#finish-behavior).
-
-A response that must await HTTP/2 credit instead belongs to an independent wire
-line: HttpServer destroys its owned service line immediately and continues the
-bounded response on its borrowed wire. VmessServer uses the same service/wire
-lifetime separation for its serialized TCP response pump. Neither drain retains
-the retired service's line state.
-
-**Borrowed lines are the mirror image.** Destroy only your own per-line state,
-propagate the same directional `Finish` away from the sender when the topology
-requires it, and **never** call `lineDestroy()` — the real owner's destroy must
-stay valid. Never reflect `Finish`, payload, `Est`, `Pause`, or `Resume` back
-toward the side that finished you.
-
-An owner that **initiates** a local close must also destroy its exact normal
-line before returning. It sends `Finish` to each initialized, still-open side
-of that line. A middle owner with two such sides uses the upstream-then-downstream
-order above.
-
-**`requestProgramShutdown()` does not satisfy the postcondition.** It schedules
-global teardown on worker 0; the current worker callback returns and unwinds
-through every suspended frame first. An owner whose `Finish` reaches a terminal
-failure must still detach, destroy its state, and mark the line dead — and *then*
-request the shutdown.
-
-**Deferred OS cleanup is not an excuse to stay alive.** If a resource needs
-asynchronous teardown, detach it from the line first and give the deferred
-cleanup object its own copy of whatever it needs. A live line is not a cleanup
-token.
-
-**Packet lines are excluded.** They are never subject to the owned-normal-line
-postcondition and must never be destroyed at runtime. A `Finish` on one is not
-automatically a contract violation: a packet-lifecycle anchor may reject it, a
-transparent middle transform forwards it in the same direction, and an
-intentional terminal absorber may absorb it when there is nothing onward to
-notify or release. The exact handler role and direction decide which category
-applies — see [Part 4](./part4-packet-tunnels.mdx).
-
-### Most Tunnels Need No Directional-Finish State
-
-Directional-close state here records which peer has finished. Local publication
-permission for pending or re-entrant work follows the independent
-[scheduled-task contract](#scheduled-line-tasks): it must close when local state
-retires, even if the line remains alive. It neither represents a half-close nor
-permits callbacks toward a finished side.
-
-A direct consequence of non-re-entrancy: **do not give a tunnel
-`prev_finished` / `next_finished` (or `can_upstream` / `can_downstream`) flags by
-default.** A tunnel that simply forwards `Finish` is guaranteed never to be called
-back on the finished side, so it has nothing to remember. A speculative
-"did this side finish?" boolean is almost always a control-flow problem being
-patched instead of fixed — the same anti-pattern as an `initialized` flag.
-
-Directional-close state is needed when the tunnel can still deliver final bytes
-after one side finishes, including already admitted worker messages on a distinct
-surviving leg or the synchronous settlement of a bounded delayed-fallback batch. Sending those bytes can re-enter the adapter or branch,
-which can emit `Pause` or `Resume`. The state prevents callbacks toward the
-finished side while its peer completes delivery.
-
-Real tunnels carry exactly this state and no more. The names differ; the role is
-identical:
-
-| Tunnel | Directional-close state | Why it needs it |
-| --- | --- | --- |
-| `PipeTunnel` | `prev_finished`, `next_finished` | Consumes late worker messages to a finished side while the surviving side dispatches admitted payloads and ordered Finish |
-| `TlsServer` | `upstream_finished`, `fallback_close_draining` and shared replay close-drain state | Synchronously hands off accepted final TLS records and a bounded fallback batch before owner-facing Finish |
-| `TrojanServer`, `VlessServer`, `VmessServer` | Closing phase and shared replay close-drain state | Settles a delayed fallback batch without reflecting toward the finished previous side |
-| `KcpClient`, `KcpServer` | Detached application association plus shared session close state | Drain accepted KCP output and retain duplicate CLOSE acknowledgment state on independent carrier/session storage |
-| `HttpClient`, `HttpServer`, `HttpProxyClient`, `Socks5Server` | `prev_finished`, `next_finished` | Send final protocol bytes before transport close |
-
-Keep closure state only when an admitted operation needs it. A packet
-transform that generates a reply after a reentrant handoff needs
-[local reply admission](./part4-packet-tunnels.mdx#replies-produced-after-forwarding)
-because the packet line survives `Finish`.
-
-### Final Protocol Bytes Before Closing
-
-Some protocols must emit closing bytes before the transport closes: TLS
-`close_notify`, an HTTP final chunk, HTTP/2 `END_STREAM`, a WebSocket close frame,
-a KCP close frame. Sending those bytes during `Finish` opens a dangerous
-re-entrant window. Same-line terminal handoff is synchronous and bounded. If
-progress needs later protocol credit, an ACK, Resume or another pump turn, the
-bytes must already belong to an independent leg/session. Never bypass protocol
-credit or receiver hard admission to force an otherwise impossible flush.
-
-The hazard, step by step:
-
-```text
-1. Tunnel receives Finish from side A.
-2. It sends final protocol bytes toward side B.
-3. Side B's adapter blocks while writing and emits Pause (or later Resume).
-4. That Pause/Resume travels back through the tunnel...
-5. ...and if the tunnel reflects it toward side A — whose state was already
-   destroyed by the original Finish — it calls into freed/zeroed state. Crash.
-```
-
-The required safe shape:
-
-1. `lineRef(line)` — you are about to send bytes re-entrantly.
-2. **Mark the sender side finished first**, using the tunnel's existing
-   directional state (`prev_finished`, `next_finished`, `can_downstream = false`,
-   `can_upstream = false`, etc.). Your `Pause`/`Resume` handlers must check this
-   and refuse to reflect toward a finished side.
-3. Send the final protocol bytes toward the other side.
-4. If the line died or the receiver's `Finish` retired this tunnel's state during
-   the send, release the temporary reference and return.
-5. Otherwise destroy this tunnel's local state and propagate WaterWall `Finish`
-   to the receiver if its direction is still open.
-6. `lineUnref(line)`.
-7. Return immediately. Do not touch local line state afterward.
-
-Direction examples:
-
-- Handling **upstream** `Finish`, sending final bytes upstream to `next`: any
-  **downstream** `Pause`/`Resume` caused by that send must not be forwarded back
-  to `prev`.
-- Handling **downstream** `Finish`, sending final bytes downstream to `prev`: any
-  **upstream** `Pause`/`Resume` caused by that send must not be forwarded back to
-  `next`.
-
-Do not invent a new `initialized` flag for this. Reuse the tunnel's existing
-directional finish/close state, or — if the tunnel genuinely lacks one and this is
-the final-bytes case — add an explicit directional close flag. As stressed above,
-this is the **only** place such a flag belongs.
-
-## Est, Pause, and Resume
-
-- **`Est`** is a repeatable notification of adapter transport establishment.
-  Continuing middle tunnels must relay it promptly, including repeats; their own
-  protocol readiness must not delay or replace that signal.
-- **`Pause` / `Resume`** are repeatable backpressure signals. Nodes without local
-  holds forward them transparently, including duplicates. Every originator
-  combines its local and received holds. These are not counted notifications or
-  proof that no more payload will arrive. Emit them in the
-  intended direction and never toward a finished side. See
-  [Flow-Control Roles and Admission](#flow-control-roles-and-admission).
-
-### Est Is Transport Readiness
+Pair every reference with an unref on all paths. If a helper destroys your
+state and propagates Finish, return immediately.
+
+## Permanent per-line bypass {#permanent-per-line-tunnel-bypass}
+
+Every new or recycled line starts with all valid tunnel bits enabled in its
+inline `active_tunnels_mask` array. Bit `t->chain_index` enables that tunnel's
+flow callbacks. On the line's owner worker, `tunnelBypassLine(t, line)` permanently
+clears that bit. There is no re-enable operation. `tunnelIsActiveForLine(t, line)` queries it.
+
+Bypass covers all six events in both directions, including `Init` and `Finish`.
+The direct `tunnelUpStream*` / `tunnelDownStream*` helpers include their supplied
+target in the search. The `tunnelNextUpStream*` / `tunnelPrevDownStream*` helpers
+start at the neighbor. Both follow actual `next`/`prev` links until an active
+tunnel is found. Chain-index order does not determine the path. Forwarding
+defaults, context delivery, pipe delivery and packet-anchor publication use
+these helpers. Raw callback-pointer calls do not perform bypass resolution.
+
+A tunnel may bypass itself only when it is fully transparent along those links
+for that exact line. **It must call its `LinestateDestroy` routine before
+`tunnelBypassLine()`.** Destruction must settle retained buffers, timers, queued
+work, references and other cleanup obligations, then zero the entire aligned
+`t->lstate_size` reservation, including padding. Merely zeroing pointers does
+not replace releasing the resources they own. `tunnelBypassLine()` asserts every
+byte of that region is zero in Debug before clearing the bit. It performs no
+cleanup itself. The tunnel will not receive a later `Finish`.
+A node with zero per-line state and no cleanup obligations needs no destroy
+routine. It can bypass directly once its one-time work is complete.
+Line owners, endpoints and any tunnel still needed for branch selection,
+routing, transformation or flow control must remain active.
+Every valid dispatch path must reach an active endpoint. Skipping a tunnel does
+not authorize callbacks into an uninitialized target or change buffer ownership.
+
+Publish bypass before calling outward if a reentrant callback should skip the
+tunnel. Bypass does not cancel an already-running callback, and ordinary line
+reference/aliveness rules still apply. A newly created companion line starts
+with every bit enabled independently of its source line. For persistent worker
+packet lines, clearing a bit affects every packet using that worker's line.
+An immediate certified packet enqueue sink must remain active for inline
+delivery to be eligible. Bypass must not redirect that privileged delivery to
+an uncertified neighbor.
+
+<Anchor id="router-and-sniffrouter-retirement" />[Router and SniffRouter retirement](./protocols/routing.mdx#router-and-sniffrouter-retirement)
+shows why two routers can differ even when their chosen target equals `next`.
+
+## Est, Pause and Resume {#est-pause-and-resume}
+
+### Est is transport readiness {#est-is-transport-readiness}
 
 Adapters originate and consume transport establishment for their connection.
 `Est` may arrive more than once for the same live, initialized line. It reports
-transport readiness; it does not initialize or restart the connection. Every
+transport readiness. It does not initialize or restart the connection. Every
 supported recipient must tolerate repeated notifications. `Est` does not clear
 Pause or release a producer controlled by an adapter, exact-line endpoint or
 SpeedLimit.
@@ -1248,7 +517,7 @@ nodes need notification, a dedicated protocol-completion hook. Do not send a
 second transport `Est` when that protocol work completes.
 
 Middle nodes may still use `Est` for their own logic. Guard work that must happen
-once separately from forwarding: repeated notifications must not resend a
+once separately from forwarding. Repeated notifications must not resend a
 greeting, recreate resources, restart a deadline or repeat an accounting
 transition. Publish that local state before forwarding, because the previous
 node can synchronously submit Payload, Est, Pause, Resume or Finish. Keep accepted
@@ -1256,29 +525,22 @@ payloads ordered and bounded until their protocol can carry them. Preserve the
 required wire order, including control messages before application bodies, even
 when application data arrives from the Est callback. Pause is independent of the
 establishment signal. Adapters, exact-line endpoints, SpeedLimit and bandwidth-enabled UserController retain
-producer control; ordinary middle-node scheduled output need not wait for Resume.
+producer control. Ordinary middle-node scheduled output need not wait for Resume.
 Continuing after any callback still requires the exact line references and
 logical-life checks described above. Never forward into a finished direction or
 on a logically dead line.
 
-On owned normal lines, `TesterClient` sends its first request and
-`SpeedTestClient` sends `HELLO` after the next `Init` returns on a live line and
-flow control permits sending. In `TesterClient` packet mode, the first `Est`
-on the worker packet line starts the request by default. `packet-start-immediately`
-starts it after `Init` and the configured packet startup delay. Guard the sender
-and its delays against duplicate or reentrant `Est` and `Resume` notifications.
-
 Classify each exact line at topology boundaries. A node that owns a carrier,
 multiplexes children, pairs streams or bridges a packet line can terminate one
-line lifecycle and map readiness to another; it must use that role's explicit
+line lifecycle and map readiness to another. It must use that role's explicit
 mapping and notify a live application association once. Do not blindly forward
-an owned helper line into a neighbour that was never initialized for it, broadcast
+an owned helper line into a neighbor that was never initialized for it, broadcast
 one child's Est to unrelated children, or manufacture establishment before the
 relevant transport or local lifecycle endpoint exists. Boundary ownership is not
 permission to delay a continuing line's Est behind protocol negotiation.
 
 `lineIsEstablished()` / `lineMarkEstablished()` describe line establishment,
-not protocol readiness. `lineMarkEstablished()` is idempotent: marking an already
+not protocol readiness. `lineMarkEstablished()` is idempotent. Marking an already
 established live line leaves it established and does not dispatch a callback.
 A downstream endpoint may mark the shared line before forwarding Est, so the
 shared marker does not prove that this transform has performed its own one-time
@@ -1287,7 +549,7 @@ one. This rule does not enable otherwise unsupported upstream Est callbacks on
 ordinary tunnels, change disabled adapter edges, or replace the
 [packet lifecycle rules](./part4-packet-tunnels.mdx).
 
-#### Start valid protocol traffic after Init {#startup-without-est}
+### Start valid protocol traffic after Init {#startup-without-est}
 
 Once the adjacent node's `Init` returns and the exact line is still alive,
 submit the first valid protocol bytes as flow control permits. The transport
@@ -1313,37 +575,33 @@ Require `Est` only when the operation genuinely needs established transport
 and the event can arrive independently of the bytes being held. Trace the
 exact line and branch that will produce the event.
 
-### Flow-Control Roles and Admission
+On owned normal lines, `TesterClient` sends its first request and
+`SpeedTestClient` sends `HELLO` after the next `Init` returns on a live line and
+flow control permits sending. In `TesterClient` packet mode, the first `Est`
+on the worker packet line starts the request by default. `packet-start-immediately`
+starts it after `Init` and the configured packet startup delay. Guard the sender
+and its delays against duplicate or reentrant `Est` and `Resume` notifications.
 
-**Pause/Resume are repeatable and pressure composes locally.** A node that never
-originates producer holds relays both signals transparently, including duplicates.
-A node that originates Pause must combine its own hold with the latest received pressure
-for that same producer, independently for each exact line and direction:
+### Flow-control roles and admission {#flow-control-roles-and-admission}
+
+**Combine local and received pressure for each line and producer direction.**
+A pure forwarder relays every Pause and Resume, including duplicates. A node
+that originates Pause must evaluate both reasons together.
 
 ```text
 producer_paused = local_hold || received_pause
 ```
 
-Record incoming Pause/Resume even while a local hold suppresses outward signals.
-An incoming Resume must not release a local hold; clearing a local hold must not
-release received pressure. Emit Resume only when both reasons are clear, rather
-than forwarding Resume followed by another Pause: Resume can synchronously restart
-the producer. Multiple local reasons combine before this decision. Notifications
-are idempotent, not counted; an originator may coalesce notifications while its
-combined state is unchanged. No node needs a whole-connection inventory, issuer
-list or knowledge of another node's internal state.
+Record received pressure even while a local hold suppresses outward signals.
+Combine multiple local reasons before deciding. An incoming Resume clears
+only received pressure. A local release clears only its own hold. Emit Resume
+only when both are clear. A transient Resume followed by another Pause can
+synchronously restart the producer. Notifications are idempotent. Originators
+may coalesce repeats while the combined state is unchanged.
 
-Combining producer notifications does not add a blanket middle-node output gate.
-A timer becoming due or a protocol backlog becoming ready may produce output
-without waiting for Resume, preserving existing role-specific drains and protocol
-progress. FIFO order, protocol readiness, ownership, hard limits and line lifetime
-still apply.
-
-Classify the role for the **exact line**, rather than the node's position in the
-configured chain. A node may be a middle transform on one line and the head or
-tail of a carrier, child or paired line on another. Those boundaries must keep
-their explicit signal mapping; blindly following next/prev with the wrong line
-is never transparent forwarding.
+A node can transform input in the middle of one line and own the head or
+tail of another. Map pressure to the intended producer on the correct line.
+All roles must preserve FIFO, readiness, ownership, hard limits and lifetime.
 
 | Role | Responsibility |
 | --- | --- |
@@ -1353,6 +611,8 @@ is never transparent forwarding.
 | Association or multiplexing boundary | Map exact lines and combine pressure reasons for the producers it controls. Being in the middle of a configured chain does not remove its endpoint responsibilities. |
 | SpeedLimit and bandwidth-enabled UserController | Gate ordinary output on rate and consumer pressure. During orderly stream Finish, hand already accepted output to the live side synchronously. UserController still applies its quota, and datagram backlog alone does not hold its producer. |
 
+#### Release and admission {#release-and-admission}
+
 An ordinary middle node may originate advisory Pause/Resume toward either live,
 initialized side. After originating Pause, it must arrange its own eventual
 release or close even if no further input arrives. Do not wait for another Payload
@@ -1360,15 +620,14 @@ to clear the local reason. Clearing it sends Resume only if received pressure is
 also clear. Repeated Pause is not a counted hold requiring an equal number of
 Resume calls.
 
-These requests do not carry every issuer's identity. Each originating node
-protects its own hold and remembers only the pressure received on the matching
-path. A Pause toward prev protects that producer from Resume toward prev; the
-opposite direction is independent. Publish each reason and the emitted state
-before outward callbacks, then obey the ordinary reference and logical-life rules.
+Track the local hold and the latest pressure on the matching path. This
+requires no inventory of other nodes or issuers. Publish each reason and the
+emitted state before outward callbacks, then recheck the line and local
+permission before continuing.
 
 Preserving pressure does not guarantee an instantaneous stop. A receiver can
 receive both in-flight data and later scheduled output after requesting Pause.
-Except for the [PipeTunnel worker handoff](#pipetunnel-worker-handoff), each
+Except for the [PipeTunnel worker handoff](./protocols/pipe-tunnel.mdx#pipetunnel-worker-handoff), each
 buffering node must enforce its own limits, with bounded retention and closure
 or its documented datagram-drop policy on refusal. An adapter cannot bound
 data still held inside another node. Limits are node-specific, not a universal
@@ -1376,91 +635,55 @@ data still held inside another node. Limits are node-specific, not a universal
 
 Time deadlines are separate from storage limits. They continue according to the
 node's timeout policy. If a protocol starts its reply deadline at Payload handoff,
-that deadline can include time spent queued behind congestion; timeout closure
+that deadline can include time spent queued behind congestion. Timeout closure
 before actual wire transmission is an accepted consequence. Handoff is not proof
 of transmission. No generic timer or payload gate belongs in `ww` dispatch.
 
-Node-specific descriptions below also document scheduling gates implemented by
-individual nodes. Those gates do not establish a general requirement that an
-ordinary middle node wait for Resume. Endpoint and explicit-limiter flow control remains
-required independently of those local scheduling choices.
-
-The [reverse activation prefix](./reference/protocol-buffers.mdx#reverse-activation-prefix)
-has a narrow startup exception: ReverseServer hands off that single bounded
+The [reverse activation prefix](./protocols/paired-streams.mdx#reverse-activation-prefix)
+has a narrow startup exception. ReverseServer hands off that single bounded
 control buffer through Pause to open the destination. It never attaches retained
-application bytes to the exception; their independent drain still waits for Resume.
+application bytes to the exception. Their independent drain still waits for Resume.
 
-#### PipeTunnel worker handoff
+#### PipeTunnel worker handoff {#pipetunnel-worker-handoff}
 
-For a cross-worker pair, each receiving worker records its consumer's Pause
-before relaying it to the producer. PipeTunnel carries the borrowed transport's
-latest Pause or Resume into the handoff. If a Pause is outstanding, PipeTunnel
-notifies the companion before delivering replayed input. A notification
-triggered by a return write during Init satisfies that initial Pause.
-The new companion's consumer establishes pressure independently during or after Init.
-While submitting a payload, the sending
-worker can observe that pressure and pause its producer immediately. On the
-receiving worker, each later payload for that direction joins a FIFO, including
-payload posted before Pause. The FIFO owns each buffer until delivery or cleanup
-and preserves its ordinary or splice-backed representation.
+Each receiving worker parks paused payloads in its own FIFO. These handoff
+queues have no configured per-pair or aggregate limit. A surviving receiver
+can drain parked data up to the 30-second deadline. Read the
+[PipeTunnel contract](./protocols/pipe-tunnel.mdx#pipetunnel-worker-handoff)
+before changing handoff, replay, cancellation or close.
 
-After a successful `pipeTo()`, use `pipeReplayUpStreamPayload()` for each
-saved upstream buffer in order. The helper takes ownership of that buffer.
-A true result permits the next immediate handoff on the same pair. On false,
-release the remaining buffers locally. The borrowed transport can remain
-alive after its pipe detaches.
-
-On the consumer's Resume, replay the FIFO in order. A new Pause during replay
-stops further handoffs. Relay Resume to the producer once the FIFO is empty and
-the consumer is ready. Messages still in the worker inbox check the same state
-when they run. The opposite direction has an independent FIFO and pause state.
-
-These handoff FIFOs have no configured per-pair or aggregate retention limit.
-A slow receiving worker can accumulate a burst before the producer observes
-Pause. Already-admitted batches can continue to arrive during Pause. If
-BufferQueue cannot represent an insertion, close the affected pair. An orderly
-Finish behind parked payload keeps that payload on the surviving receiver for
-delivery under its own Pause. Finish that side after replay completes, or close
-it at the 30-second drain deadline if replay stalls. If the receiver itself
-finishes or its worker stops, release the remaining buffers on that worker.
-PipeTunnel detaches a finishing side before posting to its peer. Queued work
-for the detached side releases its payload without reflecting Finish. Message
-cancellation marks the pair terminal and releases the message's resources.
-Worker Stop settles attachments still present in the pair inventory after
-normal callbacks have quiesced.
-
-#### Completing an admitted input batch
+#### Completing an admitted input batch {#completing-an-admitted-input-batch}
 
 An input batch consists of one accepted Payload delivery and the bounded parser
 prefix/partial frame needed to interpret it. The node must establish its ownership
 and FIFO position before invoking another node. Completing this batch can emit
-multiple Payload callbacks; these are expected to reach a receiver even after
+multiple Payload callbacks. These are expected to reach a receiver even after
 Pause propagated synchronously through the chain.
 
-Trojan and VLESS UDP decoders complete all complete datagrams in that accepted
+Trojan and VLESS UDP decoders deliver every complete datagram in that accepted
 input after Pause. They do not leave ready datagrams queued solely for Resume or
 stop header parsing solely because Pause arrived during an earlier delivery.
 They retain only an incomplete suffix or input held for a genuine protocol or
-reentrancy barrier. Reentrant input has its own FIFO position and bound; serialize already-admitted
+reentrancy barrier. Reentrant input has its own FIFO position and bound. Serialize already-admitted
 nested batches after older input within the outer synchronous dispatch. They must
 not be relabeled as one ever-growing batch. Work deferred beyond that dispatch
 remains a bounded, ordered backlog. An ordinary middle node may release ready
-work without Resume; endpoint and explicit-limiter drains retain their flow control.
+work without Resume. Endpoint and explicit-limiter drains retain their flow control.
 
-Finish, logical death, protocol rejection and hard-limit refusal are terminal:
-stop immediately and release the untransferred remainder. Batch completion never
+Finish, logical death, protocol rejection and hard-limit refusal are terminal.
+Stop immediately and release the untransferred remainder. Batch completion never
 permits callbacks after Finish or requires a receiver to exceed its hard limit.
-A partial frame still needs later input; its existence must not itself suppress
+A partial frame still needs later input. Its existence must not itself suppress
 the Resume that allows its producer to complete it.
 
-#### Receiver tolerance and FIFO ownership
+#### Receiver tolerance and FIFO ownership {#receiver-tolerance-and-fifo-ownership}
 
 Except for the PipeTunnel FIFO described above, a receiver requesting Pause
 must retain finite admission headroom and tolerate further delivery up to its
 hard limits. Pause does not guarantee that scheduled middle-node output stops.
 Specify the supported batch envelope, transformation expansion, queue high/low
 watermarks, hard limits and overflow policy. Count retained bytes
-and entries or allocation charge; tiny and empty datagrams must consume a finite
+and entries or allocation charge. Tiny and empty datagrams must consume a finite
 budget. One coalesced stream input can decode into many datagrams, so a payload-byte
 limit alone is not a complete resource bound.
 
@@ -1474,188 +697,416 @@ an entire maximum batch must be guaranteed, but that guarantee must be explicit.
 
 Publish ownership, queue accounting and notification state **before** emitting
 Pause, Resume or any callback that can reenter. A callback must not allow newer
-data to overtake an older buffer that is still only in a local variable. Ordinary pop releases budget usage before handing a buffer onward. If the same
-budget still owns active retention, transfer to a reservation without uncharging;
-publish consumption before callbacks and release when that responsibility ends. Use one authoritative FIFO per independent
-ordering obligation; a guarded admission/drain can serialize reentry without
+data to overtake an older buffer held in a local variable. An ordinary pop
+releases budget usage before handoff. If the same budget still owns active
+retention, transfer the charge to a reservation and release it after consumption.
+Publish progress before callbacks. Use one FIFO per independent ordering
+obligation. A guarded admission/drain can serialize reentry without
 adding permanent queues to every middle node.
 
-Every Pause originator releases a producer only after its local and received
-reasons clear; this does not prove every queue in the chain empty. Ordinary middle
-nodes need no consumer-permission queue or Resume prerequisite for due output.
-Local pressure still needs its own independent release path.
+Transport queue admission must be transactional before threshold callbacks.
+Once a queue owns the incoming buffer, callback-driven close releases it through
+that queue. The caller must not recycle it again. If admission fails before
+ownership transfers, the caller recycles it through the captured line pool and
+settles the affected flow. References protect the line allocation.
+Recheck logical life. Preserve this ordering in connecting, paused-write and write-completion paths.
 
 Bgp4Client and Bgp4Server retain a receive stream for incomplete frames and a
 bounded output FIFO for complete encoded batches and reentrant input. Their
 per-direction pump guards preserve FIFO while default Pause/Resume callbacks
-forward every notification transparently; admitted complete output does not wait
+forward every notification transparently. Admitted complete output does not wait
 for Resume. Such protocol and ordering obligations require explicit bounds and
 exact-line role handling. They do not require every ordinary encoder/decoder to
 own a transport queue.
 
-MuxClient and MuxServer are examples of explicit local buffering: parent transport
-Pause forbids parent-bound Payload, including Open, Close, flow controls and
-Ping/Pong. Admitted encoded output uses one bounded per-parent FIFO and charge
-limit. New probes remain due until direct handoff is possible, without joining
-that backlog. Mux nodes pause child producers
-at its aggregate queue-capacity threshold, in addition to individual writer holds.
-Complete queued frames retain valid private bodies under local queue limits. Incoming assembly and attached child queues share
-the existing parent receive limit, with beneficial pressure compaction followed by
-largest-child shedding or parent close. There is no worker-wide pipe quota. Pause
-still gates Payload while allowing bounded retention; see the [Part 3 contract](./reference/protocol-buffers.mdx#queue-capacity-budgets).
-A blocked child writer acquires its own local producer hold immediately after
-admission, including empty Data and complete splice batches. A direct write that
-leaves the transport paused holds its writer before returning; a transient Pause
-then Resume uses the final permission. Controls alone are not attributed writers.
-Idle siblings below aggregate high water remain runnable. At high water the
-separate pause-all latch holds every attached open child.
+For the exact pressure and retention rules, consult
+[Mux](./protocols/mux.mdx), [transport adapters](./protocols/adapters.mdx#transport-pressure),
+[TLS and Reality](./protocols/tls.mdx) and [proxy startup](./protocols/proxy-startup.mdx).
+Check `payload.c`, `helpers.c` and `structure.h` in the relevant adapter before
+applying a threshold or hysteresis rule to another node.
 
-The local hold FIFO borrows attached child state and is independent of that
-latch. Release requires a live parent state, no Finish/quiescence, writable
-transport and charge at/below low water, even when pause-all never activated.
-Recheck after every callback and before each release/pop. New output appends
-behind existing FIFO entries; renewed transport pressure or charge above low
-water stops release. A writer held again joins behind remaining waiters. Snapshot
-references protect every member before any callback, followed by logical-life,
-attachment and state checks. No persistent references or second cursor are used.
+## Finish and close ordering {#finish-semantics}
 
-`MuxCommon/mux_child_flow.h` provides shared child-source reasons and hold-list
-operations. Each node embeds `mux_child_flow_t` in its line state and
-`mux_hold_list_t` in its parent-only state. The entry contains the two borrowed
-hold links, peer pressure, local membership, the last emitted notification and
-the startup guard. The parent list's count measures held children, independently
-of buffer budgets. `muxHoldAdd()` appends once; `muxHoldRemove()` unlinks once and
-clears membership and links. Both are callback-free and allocation-free, preserve
-peer pressure and the notification latch, and require the correct parent list.
-Node-local typed `offsetof` accessors recover the containing state and its existing
-line pointer; entries add neither a line pointer nor a persistent reference.
-Keep the separate all-children list and its order. Remove local membership before
-clearing the parent association, and make repeated removal return before deriving
-a list through a detached child's parent. Decoded-destination `paused` and wire
-`flow_paused_sent` remain node-local states.
+:::warning Never reflect a callback
+If A sends Finish to B on a line, B must never send **any** later callback on
+that line back toward A. Receiving upstream Finish closes the path toward
+`prev`. Receiving downstream Finish closes the path toward `next`. This includes
+Payload, Est, Init, Pause, Resume and a second Finish. The sender may already
+have destroyed its local state.
+:::
 
-Init/Est defers permission callbacks without confusing a recorded reason with an
-emitted Pause. Completion reconciles the current reasons once safe. Peer pressure
-and terminal-close state remain independent; local unlink and terminal paths
-remove held-list membership without emitting Resume. A writable empty parent
-must release ready waiters rather than depend on a future transport event.
-TcpListener also preserves a Pause received during accepted-line Init: it enables
-initial reads only if Init returns alive and the source is still unpaused.
+The guarantee covers that line and direction. A callback on a different live
+line can still reenter the same tunnel. For example, during a UDP socket close,
+notifying one line can trigger a send on another line sharing the socket.
+Close operation admission for all affected users before the first notification.
+Every cached send and queue path must honor that decision. See
+[UDP send retirement](./protocols/adapters.mdx#udp-send-retirement).
 
-`muxChildFlowSync()` computes `peer_flow_paused || parent_write_paused || !child_open`.
-Startup and owner-worker quiescence suppress notification
-without changing its latch. Otherwise a transition publishes the latch before
-retaining the live child across exactly one Pause/Resume dispatch; after that
-callback, the operation only releases the saved reference. Nested notifications
-remain authoritative even if the callback retires child state. Node wrappers
-supply quiescence through `lineGetWID(child_l)` and a constant orientation:
-`kMuxChildrenTowardPrev` uses `tunnelPrevDownStreamPause/Resume` for MuxClient;
-`kMuxChildrenTowardNext` uses `tunnelNextUpStreamPause/Resume` for MuxServer.
-Orientation selects direction only. MuxClient still owns parents and borrows
-children; MuxServer still borrows parents and owns children. Parent references,
-startup reconciliation, output pumps and lifecycle decisions remain in each
-node; a child reference cannot protect its separate parent allocation.
+PipeTunnel may dispatch a worker message that was queued before its exact
+destination side sent `Finish` and detached. On an otherwise live pair it
+consumes that message locally, releasing its payload and references without a
+callback. An orderly Finish follows the admitted payloads on the surviving side.
+If that side is paused, apply the [PipeTunnel drain rules](./protocols/pipe-tunnel.mdx#retention-and-close).
+Worker-message refusal, quiescence and worker shutdown reconcile the pair.
 
-Mux's fixed header cache owns consumed header bytes until the declared body has
-been consumed. Data body bytes reach a writable child incrementally, with no
-general Payload boundary guarantee and no callback for empty Data. MuxServer
-assembles each child's first nonempty Data frame before handing its complete body
-to the child or its paused queue. Carrier read boundaries therefore cannot split
-credentials contained in that frame; later frames and MuxClient's receive path
-retain incremental delivery. Empty Data does not satisfy this first-frame
-condition. Paused children keep decoded chunks in their bounded FIFO; Mux remains
-an endpoint for its separate
-parent and child lines, so this queue still waits for that child's Resume.
-The parser publishes the remaining body length before callbacks and serializes
-reentrant parent input behind existing bytes. A child closing during a partial
-Data frame makes its remaining body discard-only; only after consuming that suffix
-may the next header be parsed. Parent loss cannot retract an already delivered
-prefix, and accepted queued chunks keep their detached-drain policy. No callback
-observes detached stream ownership. Large splice encoding
-publishes the complete frame batch and Open state before any callback. A Pause
-during its first delivery leaves all later frames in the parent FIFO; nested Data
-or child Close follows that remainder. Parent death discards it, while child death
-alone does not release its cost. Ordinary large encoding keeps one aggregate.
+### Synchronous normal-line Finish {#synchronous-normal-line-finish}
 
-A local child Pause submits FlowPause immediately, without a queued-byte
-threshold. MuxClient defers this control until Open has been admitted. After
-submitting the complete first payload, including a large splice batch, it must
-re-check both referenced lines and the child's attachment and pause state before
-submitting any deferred FlowPause. A resume or close during submission must not
-produce a stale control, and an already submitted FlowPause must not be repeated.
-FlowResume still requires a writable child and logical queued payload below its
-configured resume threshold.
+One normal `line_t` represents one logical lifetime. A borrower receiving an
+owner-facing Finish must deliver the still-owed notification to the actual
+creator **before that handler returns**. It cannot keep this exact line alive
+for a timer, credit, ACK, response pump, queued task or later event-loop turn.
+The owner receiving or initiating close must return with that exact line dead.
+Physical references may outlive that boundary, but grant no right to continue
+using its tunnel state.
 
-Submitting a Mux control frame can close its child during queue-pressure
-callbacks while leaving the parent alive. The receive path distinguishes
-those outcomes: it retains the parent across callbacks, stops using the closed
-child, discards any remaining body for it, and continues parsing sibling traffic
-on the surviving parent.
-Remaining incoming child queues still undergo the normal parent memory-limit check.
+| Situation | Required boundary |
+| --- | --- |
+| A borrower receives Finish toward the creator | Settle local state and propagate the owed Finish synchronously. The reached owner destroys the exact line before return. |
+| The owner is the sender, or is behind the sender | Never reflect Finish to force death. The line can remain alive until the owner's originating close frame unwinds and destroys it. |
+| A borrowing middle node initiates close | Close initialized, still-open borrowing sides first, then the owner-facing side. Do not notify a branch whose Init never ran. |
+| A different leg must keep draining | Establish that independent line/session before Init, detach the closed line, and give the survivor its own queue, identity, deadline and shutdown settlement. |
+| A packet line receives Finish | Apply the exact packet role from Part 4. Only the chain destroys persistent packet lines. |
 
-UdpConnector rechecks both line life and read-pause state after its fallback
-receive-time Est callback. If Est pauses the line, the already-read datagram is
-recycled under the same drop policy as other paused receives; it is not delivered
-through Pause. Later datagrams may be delivered after Resume.
+Synchronous completion permits a bounded final handoff to an open receiver.
+Advisory Pause does not create protocol credit or waive hard admission limits.
+If such a handoff cannot complete under the protocol's rules, select independent
+lifetimes at startup. Never substitute a new line into an already initialized
+path at terminal close. Detached OS cleanup needs an independent resource
+object with copied cleanup data, not a live line token.
 
-Transport queue admission must be transactional before threshold callbacks.
-Once a queue owns the incoming buffer, callback-driven close releases it through
-that queue; the caller must not recycle it again. If admission fails before
-ownership transfers, the caller recycles it through the captured line pool and
-settles the affected flow. Exact-line references protect callbacks, not logical
-life. Preserve this ordering in connecting, paused-write and write-completion paths.
+#### Borrowed stream with synchronous final output {#borrowed-stream-with-synchronous-final-output}
 
-TCP adapters attach their FIFO to a shared byte/charge budget and transfer popped
-entries to an active WIO reservation through `TcpAdapterCommon`. A direct partial
-write requests Pause immediately, even below the queued-input threshold. When
-already blocked, admitted input requests Pause when either the logical-byte or
-independent capacity-charge watermark is reached, counting the FIFO and active WIO
-reservation together.
-The capacity watermark allows a small connecting payload in an ordinary read buffer
-without immediately pausing solely for that buffer's capacity. Both paths publish
-the latch before callback dispatch; resumed FIFO draining does not invent another
-Pause. Empty retained buffers still
-consume charge. See the
-[write accounting contract](./reference/protocol-buffers.mdx#tcp-adapter-write-accounting).
+The receiver may reenter while accepting final bytes. Protect the allocation,
+close the sender's direction first, and recheck life and any still-required local
+permission before the remaining handoff. The diagram shows a successful close.
 
-FIFO exhaustion marks writes unblocked without consuming the Resume latch.
-`awqTakeResume()` separately clears that latch before dispatch. TcpConnector
-drains connecting output, forwards Est, then rechecks line life and current write
-pressure before taking Resume: Est can close the line or submit another partial
-write. Socket writes, write-callback installation/detachment, exact-line references,
-idle updates and overflow closure stay in each adapter. TcpListener owns its
-normal line and TcpConnector borrows the line. Both hand accepted writes to WIO
-and retire their line state on Finish. On Linux, healthy established ordinary
-sockets use [detached linger](./reference/line-protocols.mdx#tcp-socket-close-lingering)
-by default. Fallback sockets require a confirmed peer write shutdown.
-Terminal flushing emits no Resume and leaves no budget pointer in WIO.
+<details>
+<summary>Diagram — Trace final Payload and synchronous Finish on a borrowed line</summary>
 
-UdpConnector's embedded DomainResolver owns the initialization backlog. Once
-UdpConnector accepts packets, its per-destination DNS queues share one line
-budget. Empty retained buffers consume charge. Socket writes send or drop
-each complete datagram.
+```mermaid
+sequenceDiagram
+    participant O as Line owner
+    participant M as Borrowing transform
+    participant N as Next peer
+    N->>M: Finish on L
+    M->>M: Close sender direction
+    M->>O: Bounded final payload on L
+    M->>M: Retire local state
+    M->>O: Finish on L
+    O->>O: lineDestroy(L)
+    O-->>M: Return with L dead
+    M-->>N: Return
+```
 
-TLS/Reality pending plaintext queues share their byte and capacity-charge limits with
-active backlog reservations. Consumed plaintext releases bytes before wire-output
-callbacks, while capacity remains charged until buffer release.
-Direct synchronous inputs retain their existing admitted-input behavior. TrojanServer
-attaches its populated FIFO only when selecting CONNECT or fallback output; initial
-and UDP parser fragments retain their separate byte and framing policies.
+</details>
 
-Numeric thresholds and hysteresis are implementation details. Read the target
-adapter's `payload.c`, `helpers.c`, and `structure.h`; do not copy one adapter's
-current tolerance into another node or into this guide as a universal value.
+#### Client with an independent carrier {#client-with-an-independent-carrier}
 
-## Worked Example: Tracing a Payload
+HttpClient owns its H2-capable carrier and borrows the application line.
+The application can detach while the independent carrier drains. PreConnectClient
+has the same ownership distinction but closes its spare when the application
+finishes. Keep its association check after every handoff callback.
 
-Consider the chain:
+<details>
+<summary>Diagram — Trace application close while the client carrier drains</summary>
+
+```mermaid
+sequenceDiagram
+    participant A as Application owner
+    participant C as Client
+    participant T as Transport
+    C->>C: Create and inventory carrier C
+    C->>T: Init on C
+    A->>C: Finish on application A
+    C->>C: Detach A and retain carrier work
+    C-->>A: Return without reflection
+    A->>A: lineDestroy(A)
+    T->>C: Later credit or transport event on C
+    C->>T: Accepted final output and Finish on C
+    C->>C: lineDestroy(C)
+```
+
+</details>
+
+Each client defines which admitted work can drain and when to discard it.
+
+#### Server with an independent service {#server-with-an-independent-service}
+
+H2-capable HttpServer selects this topology before its early next Init, including
+`version: "both"` before protocol detection. TCP VmessServer selects it before
+backend Init. HTTP framing/credit or VMess cipher/pump state belongs to wire W.
+The next chain sees only service S. Service Finish returns with S dead even if
+W later completes accepted output. HTTP/1-only and split modes keep their own
+specified roles.
+
+<details>
+<summary>Diagram — Trace service close and final output on the server wire</summary>
+
+```mermaid
+sequenceDiagram
+    participant W as Wire owner
+    participant S as Server
+    participant B as Service peer
+    W->>S: Init on W
+    S->>S: Create and inventory service S
+    S->>B: Init on S
+    B->>S: Finish on S
+    S->>S: Detach and lineDestroy(S)
+    S-->>B: Return with S dead
+    W->>S: Later input or credit on W
+    S->>W: Accepted final output then Finish on W
+    W->>W: lineDestroy(W)
+```
+
+</details>
+
+#### Sibling and worker notifications {#sibling-and-worker-notifications}
+
+A delayed sibling notification is a separate obligation, with a retained exact
+identity and cancellation path. It must not postpone the original owned line's
+death. Cross-worker posting alone does not ensure the source close has returned.
+The receiver must honor the pair's publication and close-ordering protocol.
+
+<details>
+<summary>Diagram — Trace a group close with a pending sibling notification</summary>
+
+```mermaid
+sequenceDiagram
+    participant A as Caller on line A
+    participant G as Group owner of A
+    participant B as Owner of sibling B
+    A->>G: Finish on A
+    G->>G: Detach A and publish retiring group
+    G->>G: lineDestroy(A)
+    G-->>A: Return with A dead
+    Note over G,B: After the original close can no longer be reentered
+    G->>B: Still-owed Finish on distinct B
+    B->>B: lineDestroy(B)
+```
+
+</details>
+
+A live line does not prove a pending sibling still belongs to the same group.
+Refusal, cancellation, timeout, independent peer Finish and owner-worker Stop
+must settle the saved association and references exactly once.
+
+### Sibling notifications during Finish {#sibling-notifications-during-finish}
+
+When closing one line affects other lines in the same group, the component that
+manages the group must record which members are closing and detach the associations
+it is retiring before its first outward callback. Trace what each sibling's receiver
+can call in turn. If that path can deliver a callback into the original line's
+still-executing close, the component must defer the sibling notification until that
+close has returned. This includes callbacks arriving from the other side of the
+original line. For example, while a tunnel is closing lane A, losing a shared
+transport can also close lane B. If notifying B's owner would make it call back
+into the tunnel on A, that notification must wait for A's close to return.
+Ordinary forwarding between paired lines on independent paths, as in ReverseServer,
+can run synchronously. Sharing a chain or worker alone does not establish a return path.
+
+The [owner's Finish obligation](#the-owner-finish-postcondition) still applies to
+the exact normal line being finished. For deferred work, preserve the order of
+admitted payload and Finish. At delivery, verify that the intended association
+still owes the notification. A peer may already have closed, even on a live line.
+Queue refusal, cancellation and shutdown must settle required cleanup exactly once
+without reintroducing the nested callback. A post to another worker can run before
+the source callback returns. Use [owner-local deferral](./runtime/line-tasks.mdx#owner-local-deferral) for
+same-worker stack unwinding, or [scheduled line tasks](./runtime/line-tasks.mdx#scheduled-line-tasks)
+when the worker-message contract is required.
+
+### Forwarding a simple Finish {#the-simplest-clean-finish}
+
+A borrowing middle tunnel with no final bytes destroys its state before
+forwarding. This example follows `tunnels/EncryptionClient/upstream/fin.c`.
+
+```c
+void encryptionclientTunnelUpStreamFinish(tunnel_t *t, line_t *l)
+{
+    encryptionclient_lstate_t *ls = lineGetState(l, t);
+    encryptionclientLinestateDestroy(ls);   // destroy local state first
+    tunnelNextUpStreamFinish(t, l);          // then propagate
+}
+```
+
+Do not access `ls` after destruction.
+
+### Initiating close from the middle {#closing-both-directions-from-the-middle}
+
+If a borrowing middle node detects a protocol error or hits a hard limit,
+close both initialized, still-open sides. Finish the borrowing side first and
+the owner-facing side last. In an ordinary **left-owned** stream with both
+sides initialized, the order is upstream then downstream.
+
+```c
+my_lstate_t *ls = lineGetState(l, t);
+myLinestateDestroy(ls);          // 1. local state gone
+
+tunnelNextUpStreamFinish(t, l);  // 2. close forward (line still alive)
+tunnelPrevDownStreamFinish(t, l); // 3. close backward (line may die now)
+return;                          // 4. do not touch l or ls again
+```
+
+The first recipient borrows this exact line and cannot destroy it or reflect
+Finish. Dispatch to its owner can destroy it. When the creator is on the
+`next` side, reverse the order. For an example that handles both origins see
+`usercontrollerCloseLine()` in `tunnels/Internals/UserController/common/helpers.c`.
+An adapter with only one initialized peer notifies only that peer. Never apply
+the normal-line recipe to a persistent packet line.
+
+### The owner Finish postcondition {#the-owner-finish-postcondition}
+
+An owner receiving or initiating close must return with that exact normal
+line logically dead. An observation reference can verify this even if other
+references postpone physical reclamation.
+
+1. **Detach every producer** that can still target the line — I/O callbacks,
+   timers, idle-table items, lookup maps, queues, scheduled tasks.
+2. Complete whatever cleanup is legal for the direction that sent `Finish`.
+3. Destroy your own line state exactly once.
+4. Propagate `Finish` only where the topology requires, and only **away from the
+   sender** — the no-reflection rule is unchanged by ownership.
+5. Destroy the exact owned line at this terminal boundary with `lineDestroy(line)`.
+6. Return without touching destroyed state.
+
+For keyed or timed ownership, detach the map/timer entry and clear the
+consumer's handle before invoking a reentrant Finish or destroying the line.
+An indexed idle entry must be removed immediately on explicit close. Retaining a
+long-deadline tombstone makes memory proportional to historical churn rather
+than live ownership.
+
+Copy any needed direction flags to the stack before destroying local state.
+When an owner receives upstream Finish from `prev`, only an initialized,
+still-open `next` can be notified. For downstream Finish, the opposite
+direction applies. An endpoint owner such as TcpListener receiving downstream
+Finish has no previous side and completes the close locally.
+
+Once all close entry points have detached, the borrowing recipient cannot
+legitimately destroy this owned line or reflect the notification. Call
+`lineDestroy()` at the terminal boundary. It checks for duplicate destruction.
+Retain liveness checks after ordinary callbacks and when iterating retained
+sibling snapshots, where another callback can independently close a member.
+
+For a **local owner-initiated** close, notify every initialized, still-open
+side. An owner with both sides open sends upstream then downstream before
+destroying its own line. A borrower must never reflect Finish to force earlier
+destruction while the owner's initiating frame is unwinding.
+
+A shutdown request cannot meet this obligation. Even on a terminal failure,
+detach producers, destroy local state and make the line logically dead before
+requesting process shutdown. Detach asynchronous OS cleanup from the line and
+copy its required data into an independently owned object.
+
+#### MuxClient parent loss {#muxclient-parent-loss}
+
+When `next` finishes the parent, MuxClient must prevent a child callback
+from reentering an unfinished parent close.
+
+1. Remove the parent from selection. Detach **all** children and stage each
+   notification before making a child callback.
+2. Destroy parent state and make the parent logically dead.
+3. Consider immediate delivery only for an eligible single child. Multiple
+   siblings wait for a later owner-loop turn through `wloopDefer()`. A child
+   can finish independently in the meantime.
+
+See [Mux parent loss](./protocols/mux.mdx#parent-loss) and
+[`muxclientHandleParentLoss()`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/MuxClient/common/helpers.c).
+The [`caseDetachedLimitBeforeDeferredResume` fixture](https://github.com/radkesvat/WaterWall/blob/main/tests/unittests/tunnels/mux/mux_parent_output_cases.h)
+checks that neither
+sibling closes inline and that deferred delivery settles both.
+
+### When to track a finished direction {#most-tunnels-need-no-directional-finish-state}
+
+A simple Finish forwarder has no later callback to send to its sender.
+Do not add `prev_finished` or `next_finished` by default. Record a finished
+direction when final bytes, an independent surviving leg or already-admitted
+work can still cause reentry. A triggered Pause or Resume must never reach
+the closed side. Pending tasks also need to track their own permission to
+send after local state retires, even when the line stays alive.
+
+| Tunnel | Directional-close state | Why it needs it |
+| --- | --- | --- |
+| `PipeTunnel` | `prev_finished`, `next_finished` | Consumes late worker messages to a finished side while the surviving side dispatches admitted payloads and ordered Finish |
+| `TlsServer` | `upstream_finished`, `fallback_close_draining` and shared replay close-drain state | Synchronously hands off accepted final TLS records and a bounded fallback batch before owner-facing Finish |
+| `TrojanServer`, `VlessServer`, `VmessServer` | Closing phase and shared replay close-drain state | Settles a delayed fallback batch without reflecting toward the finished previous side |
+| `KcpClient`, `KcpServer` | Detached application association plus shared session close state | Drain accepted KCP output and retain duplicate CLOSE acknowledgment state on independent carrier/session storage |
+| `HttpClient`, `HttpServer`, `HttpProxyClient`, `Socks5Server` | `prev_finished`, `next_finished` | Send final protocol bytes before transport close |
+
+Keep closure state only when an admitted operation needs it. A packet
+transform that generates a reply after a reentrant handoff needs
+[local reply admission](./part4-packet-tunnels.mdx#replies-produced-after-forwarding)
+because the packet line survives `Finish`.
+
+### Final protocol bytes before closing {#final-protocol-bytes-before-closing}
+
+Some protocols send final bytes such as TLS `close_notify`, an HTTP final
+chunk, HTTP/2 `END_STREAM`, a WebSocket close frame or KCP close. The
+same-line handoff must be bounded and synchronous. If progress requires
+future credit, an ACK, Resume or another pump turn, the work must already
+belong to an independent leg or session. Honor protocol credit and receiver
+limits.
+
+For example, on `TcpListener → TlsServer → MuxClient`, TlsServer cancels
+the record-delay timer, hands accepted final ciphertext to the listener in
+FIFO order and delivers Finish. The listener destroys the child before that
+Finish returns. Normal TLS records retain their delay. See
+[TlsServer finish behavior](../02-noderefs/TlsServer.mdx#finish-behavior).
+
+The receiver of those final bytes can immediately issue Pause or Resume.
+For a borrowing transform, prevent reflection throughout that handoff.
+
+1. `lineRef(line)` — you are about to send bytes reentrantly.
+2. **Mark the sender side finished first**, using the tunnel's existing
+   directional state (`prev_finished`, `next_finished`, `can_downstream = false`,
+   `can_upstream = false`, etc.). Your `Pause`/`Resume` handlers must check this
+   and refuse to reflect toward a finished side.
+3. Send the final protocol bytes toward the other side.
+4. If the line died or the receiver's `Finish` retired this tunnel's state during
+   the send, release the temporary reference and return.
+5. Otherwise destroy this tunnel's local state and propagate WaterWall `Finish`
+   to the receiver if its direction is still open.
+6. `lineUnref(line)`.
+7. Return immediately. Do not touch local line state afterward.
+
+| Incoming Finish | Send final bytes toward | Suppress pressure back toward |
+| --- | --- | --- |
+| Upstream | `next` | `prev` |
+| Downstream | `prev` | `next` |
+
+Use the phase or directional state that already records this fact. Add a
+directional flag only where needed for the real close obligation. An
+`initialized` flag cannot represent it.
+
+## Deferred work {#deferred-work}
+
+A future callback can outlive a local association. Publish the obligation
+before submitting, check it again on delivery and give required work a
+cleanup path even if delivery never happens.
+
+| Decision | Required contract |
+| --- | --- |
+| <Anchor id="owner-local-deferral" />Wait for the current callback to return on this worker | [Owner-local deferral](./runtime/line-tasks.mdx#owner-local-deferral) queues only a wakeup. Keep the work in its owning component. |
+| <Anchor id="scheduled-line-tasks" />Run a task on the exact line's worker | [Scheduled line tasks](./runtime/line-tasks.mdx#scheduled-line-tasks) take ownership of any submitted buffer on every result. |
+| <Anchor id="submission-precondition" />Submit from any thread | [Protect the handle](./runtime/line-tasks.mdx#submission-precondition) against logical destruction until the scheduler acquires its reference. |
+| <Anchor id="what-the-result-proves" />Inspect the result | [Submission results](./runtime/line-tasks.mdx#what-the-result-proves) distinguish refusal, queued work and an armed timer. |
+| <Anchor id="exactly-one-terminal-outcome" />Handle cancellation | With a callback supplied, [exactly one of task or cancellation runs](./runtime/line-tasks.mdx#exactly-one-terminal-outcome). Cancellation can run before submission returns, on a foreign thread or with a dead line. |
+
+## Packet and connection bridges {#packetconnection-bridge-ownership}
+
+PacketsToConnection owns the normal lines it creates. ConnectionToPackets
+borrows the incoming normal line. Both use persistent chain-owned packet
+lines. See [bridge ownership and inline delivery](./packets/lwip.mdx#packetconnection-bridge-ownership)
+before changing a bridge, its worker drain or its packet sink.
+
+## Worked example — tracing a Payload {#worked-example-tracing-a-payload}
+
+Follow one stream chain in both directions.
 
 ```text
 TcpListener -> ObfuscatorClient -> TlsClient -> TcpConnector
    (head)         (middle)          (middle)      (tail)
 ```
 
-**Upstream (client to remote):**
+**Upstream from client to remote**
 
 ```text
 client bytes arrive at TcpListener's socket
@@ -1665,7 +1116,7 @@ client bytes arrive at TcpListener's socket
         -> TcpConnector.fnPayloadU: write ciphertext to the remote socket
 ```
 
-**Downstream (remote to client):**
+**Downstream from remote to client**
 
 ```text
 remote bytes arrive at TcpConnector's socket
@@ -1675,375 +1126,53 @@ remote bytes arrive at TcpConnector's socket
         -> TcpListener.fnPayloadD: write plaintext to the accepted client
 ```
 
-Notice that the **same** `TlsClient` instance handles encrypt on `fnPayloadU` and
-decrypt on `fnPayloadD`. The direction, not the tunnel, decides the
-transformation. If `TlsClient`'s upstream payload write blocks at `TcpConnector`,
-backpressure flows back as a `Pause` in the downstream direction — and must not be
-reflected past a side that has already finished.
-
-## Checklist for This Part
-
-Before you call a flow change done:
-
-- Does `Init` initialize this tunnel's line state before any callback can use it?
-- Does a normal-line context selector or rewriter complete and publish its own
-  context/admission decision before propagating `Init` to the selected stage?
-- Are upstream callbacks forwarded only with `tunnelNextUpStream*`, and downstream
-  only with `tunnelPrevDownStream*`?
-- Does every re-entrant call either return immediately or protect the line with
-  `lineCallWithRef()` / manual `lineRef()` + `lineIsAlive()`?
-- On a `false` from `lineCallWithRef()`, do you avoid touching `line`, `ls`, and
-  `LinestateDestroy()`?
-- Does `Finish` destroy local state **before** propagating the real close?
-- When closing from the middle, do you finish the noncreator side before the creator side,
-  then return?
-- If you send final protocol bytes during `Finish`, do you mark the sender side
-  finished before the send and block reflected `Pause`/`Resume`?
-- Does every Pause originator combine local and received pressure independently
-  per line and direction, with neither release overriding the other? Do pure
-  forwarders relay repeated signals? Does due output retain protocol progress and
-  each role's gates? Are local holds cleared without relying on more input, and
-  are FIFO, receiver limits and overflow/close behavior explicit?
-- Does retained data have a parser, protocol, ordering or producer obligation,
-  rather than an unnecessary output queue copied into a transparent transform?
-- Does only the line **owner** ever call `lineDestroy()`?
-- Did you classify each line as **owned normal**, **borrowed normal**, or
-  **packet** before editing its `Finish` path?
-- Does every owner `Finish` path for a normal line return with
-  `! lineIsAlive(line)` — including the error, timeout, and terminal-verdict
-  branches?
-- Are io callbacks, timers, idle items, and map entries detached before the
-  owner's state and line are destroyed?
-- Does a borrowed-line path avoid `lineDestroy()` entirely?
-- Is `requestProgramShutdown()` used *in addition to* closing an owned line, never
-  instead of it?
-- Did you avoid adding an `initialized` flag the source does not require?
-
-### HttpProxyClient single exchange
-
-HttpProxyClient borrows one normal line from its source and creates no child line.
-An optional owned DomainResolver tunnel precedes the client core on that same
-line. Origin DNS completes before core Init, client timers, or next Init begin;
-early input stays in the resolver FIFO. DNS uses the service timeout/retry policy,
-not the client idle deadline. Failed DNS finishes only the initialized source.
-Core Init starts idle accounting, including subsequent proxy DNS/connect waiting.
-CONNECT response timing starts at header handoff; incomplete header timing starts
-at its first byte. Paused time counts after these deadlines start.
-Init snapshots the origin before next Init can replace destination context, then
-hands off its complete request header after next Init returns. An Init/header guard keeps
-reentrant application data behind that header. Est forwards promptly, including
-repeats, independently of HTTP readiness. CONNECT releases application input only
-after a 2xx reply; normal HTTP uploads need not wait for the response.
-
-Source pressure combines the client's startup/FIFO hold with the latest next-side
-Pause; neither release may Resume a source still held by the other. The opposite
-direction remains transparent. Ready headers, upload and response backlogs, and
-due timer work do not wait for Resume; protocol and reentrancy barriers preserve
-order. The startup/FIFO hold has an independent release path. CONNECT remains
-active after acceptance because the configured idle deadline still observes traffic and closes an idle stream;
-permanent bypass would discard that obligation. HTTP mode also retains framing
-and response-completion work.
-
-Fixed/bodyless request completion leaves the response live. A complete framed
-response closes both directions and cancels upload, including a suspended chunk
-suffix; trailing bytes never start another exchange. Downstream Finish completes
-only close-delimited responses or an established CONNECT stream; other incomplete
-responses are truncated. The borrowed line is always destroyed by its source.
-Chunked source Finish can emit one terminal chunk only with no older backlog or
-active frame, a sent request header and normal loop
-admission, before response completion. Its final-byte window suppresses
-reflection and duplicate next Finish. It then destroys local state and
-propagates Finish: it cannot wait for a response after source Finish. There is
-no separate upload-completion callback, and an empty Payload does not finish
-the body. A terminal HTTP chunk would suffice to end a request without TCP
-half-close, but Finish cannot represent that send-only completion. Finite
-uploads that need a later response must use a known Content-Length; chunked
-exchanges require peers that respond while the upload remains open. See the
-[HttpProxyClient completion limitation](../02-noderefs/HttpProxyClient.mdx#chunked-upload-completion-limitation).
-Worker quiescence
-unlinks the timer registry; it is not another borrowed-line inventory.
-
-## Permanent Per-Line Tunnel Bypass
-
-Every new or recycled line starts with all valid tunnel bits enabled in its
-inline `active_tunnels_mask` array. Bit `t->chain_index` enables that tunnel's
-flow callbacks. On the line's owner worker, `tunnelBypassLine(t, line)` permanently
-clears that bit; there is no
-re-enable operation. `tunnelIsActiveForLine(t, line)` queries it.
-
-Bypass covers all six events in both directions, including `Init` and `Finish`.
-The direct `tunnelUpStream*` / `tunnelDownStream*` helpers include their supplied
-target in the search. The `tunnelNextUpStream*` / `tunnelPrevDownStream*` helpers
-start at the neighbour. Both follow actual `next`/`prev` links until an active
-tunnel is found; chain-index order does not determine the path. Forwarding
-defaults, context delivery, pipe delivery and packet-anchor publication use
-these helpers. Raw callback-pointer calls do not perform bypass resolution.
-
-A tunnel may bypass itself only when it is fully transparent along those links
-for that exact line. **It must call its `LinestateDestroy` routine before
-`tunnelBypassLine()`.** Destruction must settle retained buffers, timers, queued
-work, references and other cleanup obligations, then zero the entire aligned
-`t->lstate_size` reservation, including padding. Merely zeroing pointers does
-not replace releasing the resources they own. `tunnelBypassLine()` asserts every
-byte of that region is zero in Debug before clearing the bit; it performs no
-cleanup itself. The tunnel will not receive a later `Finish`.
-A node with zero per-line state and no cleanup obligations needs no destroy
-routine; it can bypass directly once its one-time work is complete.
-Line owners, endpoints, branch selectors and any tunnel
-still needed for routing, transformation or flow control must remain active.
-Every valid dispatch path must reach an active endpoint. Skipping a tunnel does
-not authorize callbacks into an uninitialized target or change buffer ownership.
-
-Publish bypass before calling outward if a reentrant callback should skip the
-tunnel. Bypass does not cancel an already-running callback, and ordinary line
-reference/aliveness rules still apply. A newly created companion line starts
-with every bit enabled independently of its source line. For persistent worker
-packet lines, clearing a bit affects every packet using that worker's line.
-An immediate certified packet enqueue sink must remain active for inline
-delivery to be eligible; bypass must not redirect that privileged delivery to
-an uncertified neighbour.
-
-### Router and SniffRouter retirement
-
-Both routers borrow the source owner's normal line. During Init, Router evaluates
-the leading metadata-only rules in order and can commit the first match without
-waiting for unrelated protocol or attribute rules later in the table. It skips
-a payload-dependent rule when its network condition already excludes the line.
-The first payload-dependent rule whose network condition is still possible
-holds the decision until payload arrives. Explicit domain sniffing also defers
-classification so its destination observation and rewrite occur before branch Init. SniffRouter also defers branch
-Init until classification. Publish the selected route and the startup replay
-guard before calling branch Init. Reentrant upstream
-input must wait until that Init returns and follow the original classified bytes.
-Keep the guard through every replay handoff so newer input cannot overtake the
-retained suffix. Finish clears local state; an outer replay must stop even when
-the borrowed line remains logically alive.
-
-GeoIP conditions, including negative country entries, evaluate as metadata in
-that ordered scan. Apply negation per compiled country entry only after a
-successful evaluation of an actual IPv4/IPv6 address: an ordinary no-country
-result can satisfy a negative entry, while an absent/domain-only or unsupported
-address cannot. MaxMind access errors and malformed country data remain
-evaluation failures; stop classification and close through initialized directions
-rather than selecting a later rule or the default. Numeric matches still skip
-GeoIP lookup for their field, and a required but unopened database remains a
-fatal internal invariant even if the address is absent.
-MaxMind's path-mismatch status covers both absent keys and incompatible container
-types. Before treating a missing ISO path as no country, verify the country
-container, or the record root when that container is absent, is a map.
-
-Nested startup stream input coalesces in the existing ordinary pending buffer,
-with an inclusive 2 MiB logical limit. This limit applies to newly retained
-reentrant input, not to the original admitted classification batch. Both routers
-latch the replay mode for each line during Init, before branch context rewrites.
-Router saves the incoming offer in Init and intersects each rule's network
-condition with that offer. A rule's `line-mark` compares a separate 16-byte value
-without changing the offer or consuming the mark. A rule can therefore require
-both TCP and a particular mark to select a UDP-over-TCP decoder. Buffering and
-sniffing follow the carrier offer. Only the first complete match narrows the choice.
-A rule without a network condition and the default use the original offer.
-Router uses a FIFO whenever UDP is still possible, with a separate byte view
-for sniffing. Replay drains that same FIFO for either transport.
-SniffRouter uses TCP for a flexible offer and latches it before the branch
-receives Init. Exact stream input uses the stream buffer. The datagram
-FIFO, including startup reentry, admits at most 2 MiB of payload, 4 MiB of buffer
-capacity charge, and 1,024 entries; empty datagrams retain their boundaries and
-consume entry and capacity allowance. Refusal destroys local state and finishes
-only initialized directions, with the still-live previous side last.
-Complete initial input retains the classifier's existing size policy. Once
-startup replay settles, opaque forwarding needs no additional queue.
-
-Router destroys its state and bypasses after selecting the actual `next` path,
-including a rule whose callable target equals `next`. SniffRouter bypasses only
-its default-next route. Configured SniffRouter targets retain their distinct
-upstream-Est suppression, even when a target equals `next`. Alternate branches
-remain active in both nodes because generic bypass cannot preserve their routing.
-Before branch Init, retain the latest outstanding upstream Pause; Resume clears
-it. Replay any remaining Pause to the selected branch after Init and before the
-initial FIFO or bypass. A newer Pause/Resume during Init clears the old pending
-notification and relays immediately, including repeats. Keep the startup guard
-across Pause replay and recheck line life and local state afterward. Pause does
-not gate buffered payload replay.
-
-## Packet/connection bridge ownership
-
-PTC owns the normal lines it creates on the delivered packet worker. CTP borrows
-the preceding source's normal line and owns only its PCB/local state. Both use
-chain-owned persistent packet lines, which neither bridge nor engine destroys.
-The runtime owns each worker engine beyond individual line Finish.
-
-lwIP callbacks execute on that engine's event worker. Normal-line callbacks and
-arbitrary packet neighbours remain queued: a neighbour must not recursively inject
-while stack input scratch is active. PTC alone may deliver directly on its owner
-packet line to a reciprocal immediate L3 sink advertising
-`kNodeFlagPacketPayloadEnqueueOnly`. The sink may validate, enqueue without waiting
-for capacity, or drop; it must not enter an engine, pump a loop, invoke another
-tunnel callback, write the native device, or destroy the packet line. TunDevice
-advertises this contract on all supported platforms independently of GSO/checksum
-mode. Its payload callback appends to the submitting event worker's bounded
-output FIFO and schedules one deferred flush on that worker. Native writes and
-buffer recycling happen in that later callback, outside the lwIP entry scope.
-Topology and capability stay fixed, so queued and inline output cannot
-alternate and overtake on a route. Node worker drain detaches CTP's PCB,
-registration and deadline while preserving borrowed state, pending buffers and
-references until its true source sends Finish, regardless of node storage order.
-
-Trusted TUN/PTC transport checksums do not change line ownership, repair-request
-consumption, callback direction, or receive credit. Device assurance stays in
-private FIFO work until publication on the chain-owned packet line; generated
-normal lines remain owned and drained by PTC.
-## Specialized line and protocol cases
-
-Read the relevant [line and protocol ownership contracts](./reference/line-protocols.mdx) when changing these nodes or their callers. The shared lifecycle and flow rules remain in this part.
-
-### Authenticated identity publication {#authenticated-identity-publication}
-
-See [Authenticated identity publication](./reference/line-protocols.mdx#authenticated-identity-publication).
-
-### Paged client table publication {#paged-client-table-publication}
-
-See [Paged client table publication](./reference/line-protocols.mdx#paged-client-table-publication).
-
-### Account configuration and accounting ownership {#account-configuration-and-accounting-ownership}
-
-See [Account configuration and accounting ownership](./reference/line-protocols.mdx#account-configuration-and-accounting-ownership).
-
-### WIO Descriptor Ownership {#wio-descriptor-ownership}
-
-See [WIO Descriptor Ownership](./reference/line-protocols.mdx#wio-descriptor-ownership).
-
-### SocketManager endpoints and selection {#socketmanager-endpoints-and-selection}
-
-See [SocketManager endpoints and selection](./reference/line-protocols.mdx#socketmanager-endpoints-and-selection).
-
-### Reverse activation and pairing {#reverse-activation-and-pairing}
-
-See [Reverse activation and pairing](./reference/line-protocols.mdx#reverse-activation-and-pairing).
-
-### Shutdown-complete owners and adapters {#shutdown-complete-owners-and-adapters}
-
-See [Shutdown-complete owners and adapters](./reference/line-protocols.mdx#shutdown-complete-owners-and-adapters).
-
-### HTTP/1.1 split Finish
-
-See [HTTP/1.1 split Finish](./reference/line-protocols.mdx#http1-split-finish).
-
-### HttpClient HTTP/2 upload completion {#httpclient-http2-upload-completion}
-
-See [HttpClient HTTP/2 upload completion](./reference/line-protocols.mdx#httpclient-http2-upload-completion).
-
-### HttpServer HTTP/2 response completion {#httpserver-http2-response-completion}
-
-See [HttpServer HTTP/2 response completion](./reference/line-protocols.mdx#httpserver-http2-response-completion).
-
-### TLS close and fallback completion {#tls-close-and-fallback-completion}
-
-See [TLS close and fallback completion](./reference/line-protocols.mdx#tls-close-and-fallback-completion).
-
-### TlsServer SNI fallback admission {#tlsserver-sni-fallback-admission}
-
-See [TlsServer SNI fallback admission](./reference/line-protocols.mdx#tlsserver-sni-fallback-admission).
-
-### Delayed Fallback Batches Before Closing {#delayed-fallback-batches-before-closing}
-
-See [Delayed Fallback Batches Before Closing](./reference/line-protocols.mdx#delayed-fallback-batches-before-closing).
-
-### Shared fallback replay {#shared-fallback-replay}
-
-See [Shared fallback replay](./reference/line-protocols.mdx#shared-fallback-replay).
-
-### Adapters Flush On Their Own {#adapters-flush-on-their-own}
-
-See [Adapters Flush On Their Own](./reference/line-protocols.mdx#adapters-flush-on-their-own).
-
-### TCP socket close lingering {#tcp-socket-close-lingering}
-
-See [TCP socket close lingering](./reference/line-protocols.mdx#tcp-socket-close-lingering).
-
-### TCP adapter idle deadlines {#tcp-adapter-idle-deadlines}
-
-See [TCP adapter idle deadlines](./reference/line-protocols.mdx#tcp-adapter-idle-deadlines).
-
-### MuxClient fixed-parent selection {#muxclient-fixed-parent-selection}
-
-See [MuxClient fixed-parent selection](./reference/line-protocols.mdx#muxclient-fixed-parent-selection).
-
-### ConnectionFisher line mapping and retirement {#connectionfisher-line-mapping-and-retirement}
-
-See [ConnectionFisher line mapping and retirement](./reference/line-protocols.mdx#connectionfisher-line-mapping-and-retirement).
-
-### ConnectionStripe ownership, flow and close {#connectionstripe-ownership-flow-and-close}
-
-See [ConnectionStripe ownership, flow and close](./reference/line-protocols.mdx#connectionstripe-ownership-flow-and-close).
-
-### KCP node ownership, sessions and pressure {#kcp-node-ownership-sessions-and-pressure}
-
-See [KCP node ownership, sessions and pressure](./reference/line-protocols.mdx#kcp-node-ownership-sessions-and-pressure).
-
-### GNS line ownership and readiness {#gns-line-ownership-and-readiness}
-
-See [GNS line ownership and readiness](./reference/line-protocols.mdx#gns-line-ownership-and-readiness).
-
-### Raw QUIC transforms {#raw-quic-transforms}
-
-See [Raw QUIC transforms](./reference/line-protocols.mdx#raw-quic-transforms).
-
-### RTMP sessions and carrier handoff {#rtmp-sessions-and-carrier-handoff}
-
-See [RTMP sessions and carrier handoff](./reference/line-protocols.mdx#rtmp-sessions-and-carrier-handoff).
-
-### SpeedLimit independent drains {#speedlimit-independent-drains}
-
-See [SpeedLimit independent drains](./reference/line-protocols.mdx#speedlimit-independent-drains).
-
-### UserController shared user shaping {#usercontroller-shared-user-shaping}
-
-See [UserController shared user shaping](./reference/line-protocols.mdx#usercontroller-shared-user-shaping).
-
-### StreamFragmenter upstream scheduling {#streamfragmenter-upstream-scheduling}
-
-See [StreamFragmenter upstream scheduling](./reference/line-protocols.mdx#streamfragmenter-upstream-scheduling).
-
-### Client destination preparation before DNS {#client-destination-preparation-before-dns}
-
-See [Client destination preparation before DNS](./reference/line-protocols.mdx#client-destination-preparation-before-dns).
-
-### UDP line role names {#udp-line-role-names}
-
-See [UDP line role names](./reference/line-protocols.mdx#udp-line-role-names).
-
-### SOCKS transport readiness and protocol ordering {#socks-transport-readiness-and-protocol-ordering}
-
-See [SOCKS transport readiness and protocol ordering](./reference/line-protocols.mdx#socks-transport-readiness-and-protocol-ordering).
-
-### TrojanClient establishment and association ownership {#trojanclient-establishment-and-association-ownership}
-
-See [TrojanClient establishment and association ownership](./reference/line-protocols.mdx#trojanclient-establishment-and-association-ownership).
-
-### VlessClient establishment and association ownership {#vlessclient-establishment-and-association-ownership}
-
-See [VlessClient establishment and association ownership](./reference/line-protocols.mdx#vlessclient-establishment-and-association-ownership).
-
-### TrojanServer associations and fallback replay {#trojanserver-associations-and-fallback-replay}
-
-See [TrojanServer associations and fallback replay](./reference/line-protocols.mdx#trojanserver-associations-and-fallback-replay).
-
-### VlessServer association and replay ordering {#vlessserver-association-and-replay-ordering}
-
-See [VlessServer association and replay ordering](./reference/line-protocols.mdx#vlessserver-association-and-replay-ordering).
-
-### VmessClient bootstrap and association ownership {#vmessclient-bootstrap-and-association-ownership}
-
-See [VmessClient bootstrap and association ownership](./reference/line-protocols.mdx#vmessclient-bootstrap-and-association-ownership).
-
-### VmessServer authentication and association ownership {#vmessserver-authentication-and-association-ownership}
-
-See [VmessServer authentication and association ownership](./reference/line-protocols.mdx#vmessserver-authentication-and-association-ownership).
-
-### HttpProxyServer fallback association {#httpproxyserver-fallback-association}
-
-See [HttpProxyServer fallback association](./reference/line-protocols.mdx#httpproxyserver-fallback-association).
-
+The same `TlsClient` instance encrypts upstream and decrypts downstream. When
+its upstream write blocks at `TcpConnector`, Pause travels downstream. Never
+relay that pressure toward a side that has already finished.
+
+## Checklist for a flow change {#checklist-for-this-part}
+
+- Identify the creator, owner worker and initialized directions of each exact
+  line. Does each owner return from close with its normal line logically dead?
+- Does Init publish local state and complete each context decision before the
+  next stage sees it? Can required startup bytes reach a payload-dependent
+  next stage before Est?
+- Does dispatch use the correct adjacent or resolved-target helper? Does it
+  honor bypass at delivery?
+- After each reentrant callback, can execution return immediately? Otherwise
+  verify the temporary references and the checks for life and local permission.
+  Check every affected sibling too.
+- Does received Finish prevent reflection? Does a borrower initiating close
+  notify the noncreator side before the creator side? Can final bytes trigger
+  pressure or another close?
+- Does every local pressure hold have an independent release or close path?
+  Test both release orders, repeated notifications and reentry. Preserve
+  ordering, protocol progress and hard limits on every retained queue.
+- Can bypass, timer refusal, cancellation or worker Stop strand a reference,
+  buffer, inventory entry or notification? Cover each reachable failure path.
+
+Follow [Part 6's lifetime validation](./part6-build-test-review.mdx#validating-logical-lifetimes)
+with a real owner. The dispatch source policy checks callback-field access.
+It cannot establish ordering or lifetime safety.
+
+## Protocol and subsystem contracts {#specialized-line-and-protocol-cases}
+
+Follow the links for the nodes and callers you are changing. The
+[line ownership index](./reference/line-protocols.mdx) groups the detailed
+contracts by subsystem.
+
+| Component | Lifecycle decisions |
+| --- | --- |
+| Accounts | [Control startup](./protocols/authentication.mdx#authenticationclient-control-line-startup) · <Anchor id="authenticated-identity-publication" />[Identity](./protocols/authentication.mdx#authenticated-identity-publication) · <Anchor id="paged-client-table-publication" />[Client tables](./protocols/authentication.mdx#paged-client-table-publication) · <Anchor id="account-configuration-and-accounting-ownership" />[Accounting](./protocols/authentication.mdx#account-configuration-and-accounting-ownership) |
+| Adapters | <Anchor id="wio-descriptor-ownership" />[WIO](./protocols/sockets.mdx#wio-descriptor-ownership) · <Anchor id="socketmanager-endpoints-and-selection" />[Endpoints](./protocols/sockets.mdx#socketmanager-endpoints-and-selection) · <Anchor id="shutdown-complete-owners-and-adapters" />[Shutdown](./protocols/adapters.mdx#shutdown-complete-owners-and-adapters) · <Anchor id="adapters-flush-on-their-own" />[Flush](./protocols/adapters.mdx#adapters-flush-on-their-own) · <Anchor id="tcp-socket-close-lingering" />[Linger](./protocols/adapters.mdx#tcp-socket-close-lingering) · <Anchor id="tcp-adapter-idle-deadlines" />[Idle deadlines](./protocols/adapters.mdx#tcp-adapter-idle-deadlines) |
+| HTTP | <Anchor id="http11-split-finish" />[Split Finish](./protocols/http.mdx#http1-split-finish) · <Anchor id="httpclient-http2-upload-completion" />[Client upload](./protocols/http.mdx#httpclient-http2-upload-completion) · <Anchor id="httpserver-http2-response-completion" />[Server response](./protocols/http.mdx#httpserver-http2-response-completion) · <Anchor id="httpproxyclient-single-exchange" />[Proxy client](./protocols/http-proxy.mdx#httpproxyclient-single-exchange) · <Anchor id="httpproxyserver-fallback-association" />[Proxy server](./protocols/http-proxy.mdx#httpproxyserver-fallback-association) |
+| TLS and fallback | <Anchor id="tls-close-and-fallback-completion" />[Close](./protocols/tls.mdx#tls-close-and-fallback-completion) · [Reality reentry](./protocols/tls.mdx#realityclient-nested-terminal-finish) · <Anchor id="tlsserver-sni-fallback-admission" />[SNI](./protocols/tls.mdx#tlsserver-sni-fallback-admission) · <Anchor id="delayed-fallback-batches-before-closing" />[Delayed batches](./protocols/fallback.mdx#delayed-fallback-batches-before-closing) · <Anchor id="shared-fallback-replay" />[Replay](./protocols/fallback.mdx#shared-fallback-replay) |
+| Carriers and pairs | <Anchor id="muxclient-fixed-parent-selection" />[Mux selection](./protocols/mux.mdx#muxclient-fixed-parent-selection) · <Anchor id="reverse-activation-and-pairing" />[Reverse](./protocols/paired-streams.mdx#reverse-activation-and-pairing) · <Anchor id="connectionfisher-line-mapping-and-retirement" />[ConnectionFisher](./protocols/paired-streams.mdx#connectionfisher-line-mapping-and-retirement) · <Anchor id="connectionstripe-ownership-flow-and-close" />[ConnectionStripe](./protocols/connection-stripe.mdx#connectionstripe-ownership-flow-and-close) |
+| Transports | <Anchor id="kcp-node-ownership-sessions-and-pressure" />[KCP](./protocols/kcp.mdx#kcp-node-ownership-sessions-and-pressure) · <Anchor id="gns-line-ownership-and-readiness" />[GNS](./protocols/gns.mdx#gns-line-ownership-and-readiness) · <Anchor id="raw-quic-transforms" />[QUIC](./protocols/quic.mdx#raw-quic-transforms) · <Anchor id="rtmp-sessions-and-carrier-handoff" />[RTMP](./protocols/rtmp.mdx#rtmp-sessions-and-carrier-handoff) |
+| Scheduling | <Anchor id="speedlimit-independent-drains" />[SpeedLimit](./protocols/limits.mdx#speedlimit-independent-drains) · <Anchor id="usercontroller-shared-user-shaping" />[UserController](./protocols/limits.mdx#usercontroller-shared-user-shaping) · <Anchor id="streamfragmenter-upstream-scheduling" />[StreamFragmenter](./protocols/stream-fragmenter.mdx#streamfragmenter-upstream-scheduling) |
+| Routing and UDP | <Anchor id="client-destination-preparation-before-dns" />[Destination](./protocols/dns.mdx#client-destination-preparation-before-dns) · [DNS lines](./protocols/dns.mdx#domainresolver-application-and-dns-lines) · <Anchor id="udp-line-role-names" />[UDP roles](./protocols/proxy-startup.mdx#udp-line-role-names) · <Anchor id="socks-transport-readiness-and-protocol-ordering" />[SOCKS](./protocols/socks.mdx#socks-transport-readiness-and-protocol-ordering) |
+| Proxy clients | <Anchor id="trojanclient-establishment-and-association-ownership" />[Trojan](./protocols/trojan.mdx#trojanclient-establishment-and-association-ownership) · <Anchor id="vlessclient-establishment-and-association-ownership" />[VLESS](./protocols/vless.mdx#vlessclient-establishment-and-association-ownership) · <Anchor id="vmessclient-bootstrap-and-association-ownership" />[VMess](./protocols/vmess.mdx#vmessclient-bootstrap-and-association-ownership) |
+| Proxy servers | <Anchor id="trojanserver-associations-and-fallback-replay" />[Trojan](./protocols/trojan.mdx#trojanserver-associations-and-fallback-replay) · <Anchor id="vlessserver-association-and-replay-ordering" />[VLESS](./protocols/vless.mdx#vlessserver-association-and-replay-ordering) · <Anchor id="vmessserver-authentication-and-association-ownership" />[VMess](./protocols/vmess.mdx#vmessserver-authentication-and-association-ownership) |
 
 ---
 

@@ -1,0 +1,224 @@
+---
+sidebar_position: 13
+title: "ConnectionStripe"
+description: "The application and every member transport have distinct lifetimes. Preserve ordering, receive credit and membership across reentrant callbacks."
+---
+
+# ConnectionStripe
+
+The application and every member transport have distinct lifetimes. Preserve ordering, receive credit and membership across reentrant callbacks.
+
+**Source** [`tunnels/Internals/ConnectionStripeCommon/src/stripe.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/Internals/ConnectionStripeCommon/src/stripe.c)
+
+**Focused tests** [`tests/unittests/tunnels/connection_stripe/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/connection_stripe/)
+
+`ConnectionStripeClient` and `ConnectionStripeServer` keep directional
+callbacks in their node directories. Each callback selects the shared
+application or transport operation explicitly. Their immutable `common/output.c`
+bindings select payload, pressure, Init/Est and Finish dispatch and declare which
+line role the node owns. `Internals/ConnectionStripeCommon` retains framing,
+reordering, credit, the reentrant pump, deadlines, session references and line
+cleanup. Its endpoint-role enum distinguishes protocol rules such as READY and
+pre-READY DATA; it does not select callback direction. Common cleanup clears line
+state before the output Finish callback and destroys owned lines itself. Output
+callbacks only notify neighbors and never take over line destruction.
+
+## ConnectionStripe ownership, flow and close {#connectionstripe-ownership-flow-and-close}
+
+ConnectionStripeClient borrows the application line and owns the configured
+number of normal transport lines. ConnectionStripeServer borrows its incoming
+transport lines and owns exactly one reconstructed normal application line per
+complete group. All members are full duplex. The server chooses one processing
+worker using a keyed hash of the complete random session ID and uses PipeTunnel
+for arrivals on other workers. Submit the saved JOIN through that pipe's
+upstream replay helper. PipeTunnel carries any outstanding transport Pause
+to the new worker before delivering the JOIN.
+Return traffic follows each member's actual transport line.
+Before application Init, copy member zero's source address
+context, observed peer source port and local listener port to the reconstructed
+line. PipeTunnel preserves all three across worker handoff.
+Session state has its own lifetime and can outlive a detached
+application line; a line reference never permits callbacks after logical death.
+
+The client sets each member's source and destination protocols to TCP before
+initializing it through the shared next path. Each member sends one JOIN
+as soon as its own Init returns and it is writable, even if the application
+has sent no data. A paused member waits for Resume under the original setup
+deadline. Other writable members send their JOINs immediately.
+The server initializes its next once
+every distinct member is present. Readiness for framed application DATA is a
+protocol state separate from adapter Est; the mapped transport Est must remain
+prompt and safe under reentrant payload or Finish. Startup therefore also works
+when the destination speaks first. No permanently bypassed line can replace
+these distinct-line mappings.
+The client may receive server DATA on one member before READY arrives on member
+zero. Retain that DATA within the normal receive bounds and defer application
+delivery until READY; independent streams provide no cross-member order.
+
+### Send and receive pressure {#pressure}
+
+The sender keeps per-member output pressure and selects available members for
+bounded DATA records. A paused member does not hold the entire application when
+other members and peer credit remain available. Aggregate byte credit and the
+fixed outstanding-record limit constrain transmission independently. The local
+pending-application FIFO combines its own high/low pressure with those reasons;
+one Resume must not clear another reason's hold. Its high and low watermarks are
+75% and 50% of the configured bound. The FIFO has independent logical-byte and
+canonical queue-charge admission checks.
+
+The session pump records requests made while it is already draining and runs
+another pass before returning idle. In particular, a source Resume may
+synchronously submit Payload or Finish after the current pass has exhausted its
+outgoing work. That work must progress without waiting for another external
+event. Each pass still honors transport pressure, receive credit and closure;
+a nonempty blocked queue alone does not request another pass.
+
+Each receiver owns the ordered delivery backlog and honors application-side
+Pause. Receive credit advances after in-order consumption: delivery while the
+application remains attached, or discard after that application has finished.
+Do not pause all input members merely because the reordering window is occupied:
+the missing earlier DATA and protocol control must still be able to arrive.
+The advertised window and record count already reserve their bounded receive
+capacity. Admission, offset arithmetic and terminal counts must reject malformed
+peer input without silently discarding application bytes.
+
+### Closing a group {#group-close}
+
+Finish ends the exact application line as a whole; it is not a separate TCP
+half-close operation. Detach and zero that line's state before outward callbacks,
+and destroy an owned application line before its Finish handler returns. An
+independent session may drain previously admitted data and exchange CLOSE and
+CLOSE_ACK while its transports remain alive. It must never send another callback
+to the detached application; received reverse DATA is consumed and discarded.
+CLOSE carries the final byte and record counts; acknowledge it only after the
+preceding records have been consumed in order. Setup and close drain have finite,
+non-extending deadlines, serviced by the local idle table's one-second sweep.
+The first local Finish or received CLOSE starts the drain deadline once. When
+the client has accepted bytes before READY and its application finishes, it
+detaches the application and continues setup under both deadlines. READY clears
+only the setup deadline. The session then sends the accepted bytes and CLOSE.
+An unexpected transport Finish,
+protocol violation or refused hard storage bound aborts the group; there is no
+cross-member retransmission or replacement connection.
+
+Group abort detaches all retiring members before calling out. On client transport
+Finish, Stripe destroys the exact owned lane before notifying siblings. On server
+transport Finish, the borrowed lane's owner-initiated close can still be unwinding.
+A middle tunnel may have sent upstream Finish first, and a downstream Finish on
+another lane can make their shared owner call back into that middle tunnel on the first lane.
+The server defers those group notifications to its owner loop. A sibling that
+finishes in the meantime clears its pending notification and settles its own
+Finish immediately. If quiescence prevents the deferred turn, worker Stop drains
+the retained group after the active callback returns.
+
+Keep active groups registered until their terminal cleanup so a late JOIN cannot
+create a second application line. Per-worker `max-sessions` bounds retained
+sessions, and the server's `max-pending-connections` separately bounds lines
+waiting for a complete JOIN. Shutdown closes admission, detaches worker timers
+during quiescence and drains owned normal lines and session inventories while
+their wrappers, chains and pools still exist. Received Finish is never reflected
+toward its sender; borrowed transports are closed through their owners.
+
+## ConnectionStripe framing and receive windows {#connectionstripe-framing-and-receive-windows}
+
+ConnectionStripeClient and ConnectionStripeServer share
+`Internals/ConnectionStripeCommon`. Both accept ordinary, private-pipe splice,
+and mixed reliable-stream input and advertise `kNodeFlagSupportsSplice`. Their
+node metadata reserves 24 bytes of left padding. Splice output follows the final
+expanded chain capability and `misc.splice`; plain TCP and Mux/TCP can qualify.
+TLS and KCP remain whole-chain blockers. Support does not establish a measured
+throughput or CPU benefit. Each direction has an independent byte-offset space
+and DATA record-index space, both beginning at zero. Every frame begins with this fixed
+24-byte header; multibyte integers are big endian:
+
+| Byte range | Meaning |
+| --- | --- |
+| `0` | Type, from the table below. |
+| `1..3` | Reserved, all zero. |
+| `4..7` | Body length, unsigned 32-bit. |
+| `8..15` | Offset or first control value, unsigned 64-bit. |
+| `16..23` | Auxiliary control value or DATA index, unsigned 64-bit. |
+
+| Type | Name | Body and header values |
+| --- | --- | --- |
+| `1` | JOIN | Body is 24 bytes: session ID (16), member index (2), member count (2), and receive-window bytes (4). Offset and auxiliary fields are zero. |
+| `2` | READY | No body. Offset is the server's receive window; auxiliary value is the group count. Sent by the server on member zero. |
+| `3` | DATA | Body has 1–16,384 application bytes. Offset is the first byte's stream position; auxiliary value is the DATA record index. |
+| `4` | WINDOW | No body. Offset is the cumulative consumed-byte count; auxiliary value is the cumulative consumed-record count. |
+| `5` | CLOSE | No body. Offset is the final byte count; auxiliary value is the final DATA record count. |
+| `6` | CLOSE_ACK | No body. Echoes the accepted CLOSE counts. |
+
+The complete JOIN is 48 bytes. Every member sends one with the same fresh random
+128-bit session ID, consistent count and client window, and a unique index in
+`0..count-1`. Client counts are 1–32; the server also enforces its configured
+`max-connections`. Session IDs are grouping metadata, not peer authentication.
+Control framing and DATA remain parseable when headers or bodies are split
+across input buffers or several frames arrive in one buffer.
+All control frames after JOIN travel on member zero; DATA can use any member.
+READY and server DATA can consequently arrive in either order across members.
+The client admits pre-READY DATA into its bounded receive inventory but waits
+for valid READY before delivering it. The server still rejects DATA before its
+group is complete. Never infer cross-member ordering from the server having
+submitted READY first.
+
+### Receive window and ordered delivery {#receive-window}
+
+The local receive window defaults to 1 MiB and permits 16 KiB–16 MiB. The peer
+may send only within the cumulative consumed-byte count plus that window, and
+may have at most 256 unconsumed DATA records outstanding. Check arithmetic before
+adding lengths or advancing counts. Receiver records retain an extracted body
+only when its onward headroom is sufficient and its queue charge is no larger than the exact canonical ordinary
+allocation for that length and padding, using checked sbuf geometry helpers.
+Otherwise consume it into that exact ordinary allocation. This retains suitable
+private pipes without retaining oversized ordinary pool tiers. Records remain
+bounded by both the logical-byte window and 256-record inventory; queue charge
+is local accounting, not kernel pipe capacity or physical memory. Each retained
+splice body owns a private pipe from the finite global inventory; empty slots
+allocate no pipes.
+Record indices and byte offsets must agree when contiguous data is delivered.
+At admission, each gap between known boundaries must contain 1–16,384 bytes
+per missing record. Check the consumed prefix, buffered records and any CLOSE
+boundary. Adjacent boundaries must have identical byte offsets.
+Overlapping, duplicate, inconsistent or out-of-window DATA is a protocol error.
+
+These limits reserve space for earlier missing data even when later records
+arrive first. Withholding new WINDOW credit after application Pause bounds
+reordering without stopping every transport's control or gap-filling traffic.
+Consume and release received storage in order, then advertise cumulative credit.
+CLOSE may overtake DATA on another member; verify and consume its complete
+announced prefix before acknowledging it. Data is delivered while the application
+remains attached and discarded after local Finish. Closure and owned-line teardown follow
+[ownership and close](#connectionstripe-ownership-flow-and-close).
+
+### Unsent application data {#unsent-data}
+
+Unsent application input has a separate FIFO. `max-buffered-bytes` defaults to
+4 MiB, accepts 64 KiB–64 MiB, and caps logical bytes and queue
+charge independently. Each member's frame parser also has its own byte and
+queue-charge bounds set to this value. The setting does not cap the
+receiver's separate reordering storage or the neighboring transports' buffers.
+Source payload admission retains suitable splice input only within the canonical
+charge allowance and existing FIFO budget; ordinary input still uses exact
+canonical storage. Account for retained capacity even when logical input is
+small. Keep a partially consumed transmit source charged until ownership ends.
+Extract each selected DATA body through the range-move helper. On a
+splice-disabled chain, choose ordinary output even when the application
+supplies a pipe-backed body. Prepend the resident 24-byte header within
+advertised padding and dispatch header and body together after committing
+offsets, record credit and lane cursor. Pipe checkout or partial transfer
+refusal immediately selects complete ordinary fallback.
+JOIN and protocol controls remain small ordinary output. JOIN parsing consumes
+only missing intro bytes through range reads, preserving the unread suffix.
+Admit the completing member's suffix to its frame reader before backend Init
+or READY can synchronously supply the next bytes on that member.
+Cross-worker JOIN handoff deliberately copies the saved 48-byte intro plus
+unread suffix into the bounded ordinary replay allocation, never into
+the node's 24-byte prepend budget. The fixed-header reader extracts whole DATA
+bodies, accepts mixed input, and retains its drain guard and independent parser
+bounds. DATA acceptance owns and settles its input on every result before
+abort callbacks can retire session context. Recycle only buffers still owned
+locally and use the exact line's pool. Fresh frames and reconstructed
+payload must retain onward padding. Session setup and close drain default to
+10,000 ms each, with accepted values 1–600,000 ms; deadlines do not extend on
+partial progress. The local idle table services expiration once per second, so
+millisecond settings do not imply exact or subsecond timer precision.

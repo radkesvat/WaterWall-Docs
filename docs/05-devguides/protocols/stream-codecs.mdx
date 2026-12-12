@@ -1,0 +1,142 @@
+---
+sidebar_position: 7
+title: "Stream bridges and datagram framing"
+description: "Compare bridge admission, complete datagram delivery and incremental stream framing when choosing a codec."
+---
+
+# Stream bridges and datagram framing
+
+Compare bridge admission, complete datagram delivery and incremental stream framing when choosing a codec.
+
+**Source** [`tunnels/Internals/Ipv4StreamCodec/`](https://github.com/radkesvat/WaterWall/tree/main/tunnels/Internals/Ipv4StreamCodec/) · [`tunnels/UdpOverTcpServer/`](https://github.com/radkesvat/WaterWall/tree/main/tunnels/UdpOverTcpServer/) · [`tunnels/Internals/ObfuscatorCommon/`](https://github.com/radkesvat/WaterWall/tree/main/tunnels/Internals/ObfuscatorCommon/)
+
+**Focused tests** [`tests/unittests/tunnels/packet_bridges/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/packet_bridges/) · [`tests/unittests/tunnels/udp_over_tcp/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/udp_over_tcp/) · [`tests/unittests/tunnels/obfuscator/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/obfuscator/)
+
+## Stream delivery headroom and datagram framing {#stream-delivery-headroom-and-datagram-framing}
+
+Each ConnectionToPackets and PacketsToConnection TCP flow has a `P + L` pending
+byte admission limit. `P` is the node's configured `max-pending-bytes`. The
+[RAM profile](../../01-getting-started/tutorial-part1.mdx#ram-profile) selects
+`L` for both bridges, at 2 MiB for S1 and S2, 4 MiB for M1, 8 MiB for M2,
+12 MiB for L1 and 16 MiB for L2. This headroom bounds input already delivered
+before Pause takes effect. Both bridges also enforce a separate 1,024-entry
+limit and check admission before queue insertion. ConnectionToPackets charges
+payload waiting for lwIP to accept it. PacketsToConnection charges the original
+payload length until fully acknowledged and keeps production paused while that
+charge exceeds `P`, including when only ACK records remain. UDP uses no pending
+stream queue.
+
+## UDP over TCP {#udp-over-tcp}
+
+UdpOverTcpClient and UdpOverTcpServer carry UDP datagrams over a byte-stream
+carrier. Each datagram-facing Payload callback supplies exactly one datagram.
+The encoder prepends the two-byte length and hands off the whole owned buffer
+in one callback. An empty UDP payload produces exactly the prefix `00 00`.
+On the stream side this complete prefix consumes two bytes and delivers one
+owned, zero-length buffer. Dispatch continues with the following frame while
+the line is alive. A stream callback containing no bytes supplies no frame.
+The encoder drops an outbound datagram over 65,505 bytes intact. Source protocol
+flags never select a TCP payload mode. Mixed listeners route TCP separately.
+
+Both nodes advertise splice support. Their shared fixed-header frame reader caches
+only the two-byte length, and each complete body is extracted into one owned
+buffer with onward padding. Datagram bodies remain eligible for private pipes;
+neither node sets an ordinary-read preference for UDP. UDP socket fallback
+belongs to the sender. Both initialize their framing state in Init and forward
+next Init immediately; the client sets the destination protocol to TCP and the
+server sets it to UDP first. Neither changes the source protocol or selects a
+destination address or port.
+There is no protocol-selection marker. Transport Est, Pause and Resume are
+forwarded promptly, without an encoder queue or pending control output.
+
+Each receive stream drains complete admitted frames before checking its
+4 MiB retained buffer charge, attempting beneficial compaction before refusal.
+The decoder accepts every 16-bit wire length from 0 through 65,535. Its drain
+can stop only on an incomplete header or body, leaving at most 65,536 bytes
+including the two-byte header. Assert this derived bound instead of adding an
+unreachable overflow path. It does not bound allocation charge: a small suffix
+can retain a large backing buffer, so charge checks remain necessary. Parser reentry shares
+2 MiB of retained logical bytes and 4 MiB of charge with the older stream.
+Nested input is byte-checked before Push and charge-settled immediately afterward;
+coalescing or beneficial compaction may release oversized backing storage before
+refusal. The outer drain preserves older-frame-first delivery.
+Complete frames in the synchronous dispatch continue after Pause. A hard
+admission refusal or Finish stops dispatch and closes a
+borrowed normal carrier through its owner. Neither node discards arbitrary
+stream bytes to resume parsing. Their fixed-header stream allocation follows the
+fatal heap-allocation policy.
+
+## IPv4 stream codec and batch admission {#ipv4-stream-codec-and-batch-admission}
+
+PacketsToStream and StreamToPackets share `Internals/Ipv4StreamCodec` for
+structural framing, bounded resynchronization and none/loose/hard validation.
+The codec accepts ordinary buffers and makes no line or tunnel callbacks.
+Validation returns a reason for node-owned logging and restores inspected
+checksum fields. The wire remains concatenated IPv4 packets within the current
+1,500-byte bound; parsing preserves incomplete headers across deliveries.
+
+The node owns the drain, packet publication, heartbeat handling and lifecycle
+checks. A large current delivery is processed before incomplete-input retention
+is settled. Nested callbacks append to a separate FIFO, with 128 KiB logical
+bytes and 2 MiB queue charge shared by queued and active nested
+input. An active nested batch retains its reservation until extraction reaches
+an incomplete suffix. The outer current delivery and one extracted packet are
+synchronous processing storage outside that nested budget. Refusal closes only
+the affected normal carrier using its node's ownership/recreation policy.
+
+After each batch, the remaining logical bytes are below the packet bound.
+Compact retained charge above the larger of 128 KiB and the pool's best-fit
+allocation for that suffix. Empty streams
+release empty entries. Publish consumption before callbacks, serialize nested
+input after older bytes, and stop on logical death or association replacement.
+Reset and destruction settle both pending and active accounting.
+
+## Encryption and Obfuscator record cores {#encryption-and-obfuscator-record-cores}
+
+`Internals/EncryptionCommon` owns synchronous ordinary-buffer record encoding,
+header/length parsing and AEAD decoding. Nodes retain chunking, callback direction,
+line references and failure cleanup. Encoding requires the advertised 17-byte
+prefix padding, generates the 12-byte nonce and authenticates the
+five-byte header. The 16-byte tag brings the total record overhead to 33 bytes.
+
+Normal stream lines drop empty application input, split large input into records,
+and accept split or coalesced records. Datagram lines encode one complete record
+per admitted plaintext datagram, including empty datagrams. The sender drops a
+datagram whole if it exceeds `max-frame-size` (16,356 bytes by default). The
+maximum record size at the default limit is 16,389 bytes. Budget carrier
+capacity and any outer-layer overhead in the configuration. The receiver
+requires an exact record length and authenticates each datagram before handing
+off one plaintext buffer. An invalid header, truncation, extra bytes or
+authentication failure closes the affected normal line. Encryption selects and
+publishes the destination transport once during `Init`, before its neighbor
+can change the context. An offer of both selects TCP. The saved mode governs
+all subsequent payload callbacks.
+
+The same common module also owns an independent IPv4 packet codec. Explicit
+`packet-mode: true` selects XChaCha20-Poly1305, a 24-byte CSPRNG nonce and a
+16-byte tag, with no TLS-like header. The packet prefix is the actual IPv4 header
+and visible TCP/UDP header/options; only its transport payload is encrypted.
+Packet nodes advertise 24 bytes of left padding and the codec manages tag
+capacity. They never feed packet data into the stream reader or split one packet
+across records. Empty transport payload is valid; an empty buffer is not a packet.
+The packet codec operates on a caller-owned worker-local buffer and may replace
+it when growing tag capacity; it consumes no buffer on return. Callers forward
+the returned buffer once on success or recycle it on refusal, including after a
+refusal that follows mutation.
+Packet authentication failure never closes or destroys a chain-owned packet line.
+See [packet encryption](../packets/packet-formats.mdx#encryption-packet-profile)
+for framing, checksums, keys and admission.
+
+### Obfuscator record and backlog limits {#obfuscator}
+
+`Internals/ObfuscatorCommon` owns XOR/skip processing, five-byte record wrapping
+and stripping, record splitting and stream aggregation. It takes an owner-worker
+pool and ordinary buffers/streams and makes no callbacks. Nodes retain packet
+checksum marking, malformed/oversized packet drops, line initialization and
+Finish order. Client encodes upstream and decodes downstream; Server decodes
+upstream and encodes downstream. Complete decoded records are aggregated before
+node dispatch; incomplete input remains in the bounded receive stream.
+
+ObfuscatorClient and ObfuscatorServer retain up to 2 MiB plus one maximum
+wire record (65,540 bytes). The record body is limited to 65,535 bytes.
+These limits apply across RAM profiles, platforms and splice settings.

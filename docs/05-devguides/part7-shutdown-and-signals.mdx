@@ -2,513 +2,244 @@
 sidebar_position: 7
 title: "Developer Guide Part 7: Application Termination"
 sidebar_label: "Part 7: Application Termination"
-description: "The shutdown controller, worker quiescence protocol, lifecycle-v2 component stages, task settlement, signals, devices, and destruction order."
+description: "Choose a termination API, trace worker admission and cancellation, and release line and device resources on the right thread."
 ---
 <!--
 Documentation version: 190
 -->
 
+import Anchor from '@docusaurus/Link'
+
 # Part 7: Application Termination
 
-WaterWall has one orderly process-termination authority. The application
-shutdown controller records requests and exit status; the main thread performs
-the ownership-based shutdown sequence after worker 0 leaves normal event-loop
-dispatch. Workers, loops, tunnels, devices, queues, and protocol code respond to
-explicit local lifecycle operations from their owners. They do not poll the
-process controller.
-
-Fatal termination is separate. `abortProgramNow()` deliberately skips orderly
-cleanup and is reserved for corruption, invariant failure, a failed orderly
-handoff whose state cannot safely continue, or
-[heap allocation failure](./part5-tunnel-anatomy.mdx#heap-allocation-failure).
-The memory manager invokes this fatal path directly on OOM, without normal
-logging, cleanup callbacks or an orderly-shutdown request.
-
-A critical runtime invariant failure must emit `LOGF` and call `abortProgramNow()`;
-returning an ordinary failure or requesting asynchronous shutdown does not make
-unsafe continuation valid. Caller-only preconditions normally use Debug assertions
-instead; see [caller preconditions and failure handling](./part5-tunnel-anatomy.mdx#caller-preconditions-and-failure-handling).
-
-### Logging before immediate termination
-
-For builds containing the [shared file writer](../01-getting-started/tutorial-part1.mdx#log),
-ordinary file logging is asynchronous and bounded. Use the appropriate logger's
-FATAL path (for example, `LOGF(...)`) for a terminal diagnostic before
-`abortProgramNow(code)`, when normal logging remains safe. An ordinary
-`LOGE(...)` followed immediately by hard abort can lose its queued record.
-FATAL is a write-through severity, not a termination request by itself.
-
-The private writer is not an event worker and has no registered WID. The
-caller of a FATAL write temporarily owns the consumer role under its mutex,
-drains a bounded snapshot of pending records, then writes and flushes the
-destination even when ordinary file flushing is disabled. The caller's worker
-identity does not change. Direct built-in callbacks returned by
-`loggerGetHandle()` and the corresponding logger-specific getters, as well as
-`fileLogger()`, honor the supplied FATAL severity for already-formatted bytes.
-Nested handlers inherit an enclosing write-through scope even when forwarding
-at a lower severity; ordinary calls outside that scope remain asynchronous.
-
-These are best-effort diagnostics, not async-signal-safe or lock-free abort
-operations. FATAL, explicit synchronization, synchronous console output and
-orderly logger destruction can wait for a stalled sink. An I/O failure on an
-urgent file write attempts the diagnostic on stderr; neither stderr nor
-`fflush()` guarantees physical durability. Do not route signal handlers,
-allocator-failure paths or unsafe/corrupt logging state through the logger.
-`abortProgramNow()` itself never acquires logging locks or drains the queues.
-
-This contract concerns the four process loggers; direct payload-file modes in
-[LoggerTunnel](../02-noderefs/LoggerTunnel.mdx) and dedicated audit storage are
-separate I/O paths.
-
-## Reading path
-
-- [Controller, worker handoff and lifecycle foundations](#1-process-shutdown-controller)
-- [Callback boundaries and task settlement](#4-normal-callback-boundaries)
-- [Ordered shutdown and line drain](#7-ordered-shutdown-sequence)
-- [Timers, devices and external callback roots](#9-timers-watchers-and-deferred-timer-reclamation)
-- [Choose a termination API](#11-choosing-a-termination-api)
-- [Validation](#12-validation)
-
-## 1. Process shutdown controller
-
-The controller advances monotonically through:
-
-```text
-Running
-  -> Requested
-  -> ClosingAdmissions
-  -> QuiescingWorkers
-  -> QuiescingExternalProducers
-  -> DrainingWorkers
-  -> StoppingComponents
-  -> DestroyingWorkers
-  -> Finalizing
-```
-
-`requestProgramShutdown(code)` is the public orderly-request facade. The first
-request records three independent facts: diagnostic origin, cleanup scope, and
-exit status. Cleanup scope comes from the runtime-commit milestone, never from
-the origin: every request accepted before commit selects `StartupRollback`, and
-every request accepted afterward selects `ProcessShutdown`. A signal during
-startup therefore remains a signal while still receiving rollback cleanup.
-
-The first request is one controller-to-worker transaction. While holding the
-controller mutex, it selects the scope and installs worker 0's level-triggered
-quiesce request and wake. Only then does it publish `Requested`. The loop's
-normal phase and worker-message gate remain open until the owner reaches a
-checkpoint and begins quiescence. If worker 0 cannot accept the local request, the controller
-remains `Running`. Once accepted, a degraded wake does not roll the request back.
-The lock order is controller mutex, worker control mutex, then the loop's
-custom-event mutex. Worker failure paths release their worker lock before
-reporting globally. The controller may wait for a queue and wake critical
-section. An admitted owner-local timer or native I/O operation can still be
-publishing when the request returns.
-
-After all startup stages and required task admissions succeed, but before
-`workers_run_flag` is published, the main startup owner calls the runtime-commit
-operation. Commit and request acceptance serialize on the controller mutex, so a
-request either wins and causes rollback or loses to a committed runtime. Repeated
-requests coalesce. A later first non-zero status may raise a successful status
-until origin, scope, and status are frozen together on entry to `Finalizing`.
-
-`Requested` means the request record exists, worker 0 has accepted its local
-request, and the main execution controller must enter shutdown. Wait for worker
-acknowledgements before advancing to drain or reclaiming resources.
-
-Only SignalManager's OS handoff and the main coordinator inspect the
-process-wide phase. There is no `application_stopping_flag`, leaf
-`isApplicationTerminating()` check, or secondary component-visible shutdown
-state.
-
-## 2. Request handoff and worker 0
-
-On POSIX, the async signal handler stores the first signal in a
-`volatile sig_atomic_t` mailbox and writes a best-effort byte to a nonblocking
-self-pipe. A full pipe already represents a pending wake. The handler takes no
-application lock and performs no cleanup. Worker 0 consumes the mailbox and
-publishes the typed controller request. Mailbox take-and-clear blocks the exact
-graceful signal set, publishes a captured signal before unblocking, and restores
-the caller's exact previous mask. The startup-failure boundary performs mailbox
-take, signal publication, and `StartupFailure` publication while that same set
-remains blocked. A signal already captured when the mask is acquired wins the
-immutable origin; one delivered only after acquisition is ordered after the
-boundary and cannot replace an accepted startup failure. The main startup path
-also consumes the mailbox at stage checkpoints.
-
-On Windows, a process-lifetime atomic entry gate combines handler admission and
-the active entrant count. A handler acquires it before reading manager or
-controller storage. Destruction closes the gate, unregisters the OS handler,
-releases waiters, and waits only for admitted entrants. A late entrant uses the
-manager-free fatal-status fallback. Console close/logoff/shutdown handling may
-wait a bounded time where the OS contract requires it.
-
-The callback does not destroy its event loop, workers, nodes, or global state.
-`wloopRun()` observes the local request at its before/after-poll checkpoints,
-finishes any already-admitted turn, and returns a typed result. `runMainThread()` then calls the coordinator outside the event
-dispatch stack.
-
-A second operator signal may use SignalManager's immediate-exit escape hatch.
-`abortProgramNow()` performs only lock-free status arbitration and immediate
-`_Exit`/`ExitProcess`; it emits no diagnostic that could block on a full stream.
-The fatal-status integer is compile-time required to be always lock-free on the
-C11 path. The Windows fallback uses the corresponding lock-free Interlocked
-primitive. Its operations remain relaxed because the integer publishes no other
-state.
-On POSIX, fatal crash signals restore their default disposition, unblock and
-re-raise the signal, with `_Exit(128 + signum)` only as a fallback. Windows fatal
-handlers terminate with the arbitrated status because POSIX signal/core semantics
-do not apply there.
-
-## 3. Worker lifecycle
-
-Every ordinary event worker follows:
-
-```text
-Initialized
-  -> Running
-  -> QuiesceRequested
-  -> Quiesced
-  -> DrainRequested
-  -> Drained
-  -> TeardownRequested
-  -> Exited
-  -> Joined
-```
-
-The main coordinator publishes requests. `QuiesceRequested` records the request
-and lifecycle context; it does not close normal or worker-message admission.
-The owner begins quiescence by closing those gates before component hooks and
-cancellation. It publishes acknowledgements only after the represented work is
-complete. A worker mutex and
-condition variable carry drain and teardown releases after normal event-loop
-dispatch has ended; lifecycle commands are not smuggled through a normal event
-queue.
-
-Startup prepares each worker's control wake descriptor and watcher after
-publishing the pool shortcuts and before creating managers or spawning workers.
-Construction failure rolls back the prepared loops while their pool shortcuts
-remain valid. A standalone loop can prepare under exclusive startup ownership
-or let its first wake producer or dispatcher prepare under the custom-event
-mutex. On IOCP, a pre-run producer only prepares the socket pair and writes
-the wake byte. The exclusive startup owner or dispatcher registers the wake
-reader and submits the native receive, since producer thread exit can cancel
-its native I/O. If the owner also configures a standalone loop before dispatch,
-it must serialize that configuration with initial wake setup. Once dispatch starts,
-foreign producers can only use the published wake channel. Exclusive single-step
-dispatch supports standalone timer loops with no WIO pool, even when they have a
-buffer pool. The step temporarily runs a stopped standalone loop while admission
-is open, then restores its stopped status. Such timer loops cannot accept wake posts.
-A wake-capable loop still reports wake setup failure, and the owner may retry
-single-step preparation. Closing the wake reader invalidates its writer under
-the queue lock. If dispatch loses the reader, the owner exits through the normal
-backend-failure path so worker cleanup can settle accepted messages. A failed
-wake write reports refusal or degraded progress, with the stop bit still
-observable through bounded polling.
-
-Worker 0 uses the same semantics but executes its quiesce, drain, and teardown
-stages directly on the main thread. lwIP engines belong to ordinary workers;
-there is no extra stack worker or thread. Unused workers need no engine.
-
-All registered workers follow this lifecycle. Their identity remains valid after
-loop/message-queue detachment until they unbind. Admission closes before detachment,
-independently of worker ownership. Teardown must use its saved loop reference where
-required and must not infer a non-worker thread from `loop == NULL`.
-
-WIO stores and closes its own descriptor directly. Loop cleanup settles these
-descriptors and all pending/native roots before destroying the existing WIO
-pools. Splice buffers permanently own independent pipe pairs. Complete buffers
-move between the shared master, bounded worker caches and active owners;
-foreign destruction returns healthy entries directly to the master; they hold no reference to a source WIO or its descriptor. The shared
-pipe inventory is owned through `GSTATE.splice_inventory`, with its implementation
-private to bufio. Its control object is published before imports share global
-state; all chains finalize padding and inventory limits before demand can lazily
-allocate complete buffers. Healthy entries remain allocated until teardown. It
-survives all worker and master buffer pools and closes only
-after all active buffers and worker/device caches have returned during final global teardown. Global-state copies
-borrow this same object; the owner frees it and clears its pointer only after all
-users have settled.
-
-A quiesced worker:
-
-- admits no new normal asynchronous work;
-- is running no normal callback root and will begin no later one;
-- has finished publication and ownership settlement for any admitted synchronous
-  operation, including transfer of outstanding native records to the inventories
-  used for cancellation and retirement;
-- has settled accepted queued and timed worker messages;
-- has detached component timers and watchers for its WID;
-- has returned from normal loop dispatch;
-- still owns the loop, queue, tunnel, line, and pool resources required for
-  drain and teardown.
-
-## 4. Normal callback boundaries
-
-Shutdown separates a cross-thread request from the owner's effective quiescence
-phase. `wloopRequestQuiesce()` publishes the monotonic atomic request and wakes
-the loop; `wloopCloseNormalAdmission()` is an alias with the same request-only
-behavior. Neither call changes the owner's current dispatch phase or waits for
-its callbacks to finish. `wloopQuiesceRequested()` observes the request from any
-thread while the caller independently guarantees the loop's lifetime.
-
-The event loop samples that request at two checkpoints in each iteration:
-
-1. immediately before polling or selecting a wait;
-2. immediately after polling or the selected wait returns, before normal dispatch.
-
-These checkpoints also apply to zero-timeout polls, overdue timers, owner-local
-deferrals, and iterations that do not actually sleep. If a checkpoint observes
-the request, the owner closes normal admission and starts no further normal
-turn. Otherwise the entire admitted turn may complete. A request raised during
-an I/O, timer, idle, custom-event, deferred, completion, or worker-message
-callback does not suppress the remaining eligible callbacks in that captured
-turn. Explicit cancellation, logical line death, component-local gates, and
-backend failure still apply independently.
-
-Captured work must remain bounded. Custom-event and worker-message batches keep
-their existing limits and FIFO order; owner-local deferrals capture a finite
-batch. NIO queued writes drain only their captured entry count, so a write
-callback can append output without extending the current drain indefinitely.
-Worker-message wake-post failure uses an owner-local deferred retry rather than
-an unbounded callback drain. An active RTMP pump similarly yields after its
-per-turn step quota and resumes through an embedded owner-local deferral. Canceling
-or refusing that continuation during quiescence leaves accepted input attached to
-the borrowed session for final synchronous payloads and carrier Finish. Finish
-cancels any remaining continuation before releasing the borrowed owner line. Newly queued
-work remains represented by its inventory and reaches the next checkpoint before
-another normal turn. A level-triggered request plus the wake channel provides
-progress when the loop has no ordinary work, with bounded polling as the
-degraded-wake fallback.
-Callback execution has no fixed wall-clock bound: a callback that fails to
-return prevents the owner from reaching its next checkpoint.
-
-The private `wloopNormalDispatchAllowed()` helper belongs only to those two
-checkpoints. Public scheduling, creation, and component code must not poll the
-request bit as an admission test. `wloopIsQuiescing(loop)` observes the effective
-owner phase, requires a live non-null loop, and is only for the owner or an
-exclusive startup/teardown context. It is not a cross-thread request observer.
-Use it where cleanup must distinguish a real resource-admission refusal or
-prevent a future obligation after owner quiescence; ordinary synchronous
-forwarding does not need to repeat it.
-
-`wloopBeginQuiesce(loop)` makes that owner transition explicitly for startup
-rollback, cleanup, and fixtures that are outside event dispatch. It is
-idempotent and must run outside all callback roots and event processing. Both
-this explicit transition and a closing checkpoint first close the bound worker's
-message admission under its control mutex. After releasing that mutex, they
-close normal raw-event admission under the custom-event mutex. Earlier producer
-transactions have finished their wake publication; later producers see closed
-message admission without attempting a new normal wake. The nonowning loop-to-worker
-binding is installed with message admission and cleared before queue/loop
-detachment. Standalone loops have no bound worker queue.
-
-This transition does not publish a request or drain queues.
-`wloopQuiesceNormalWork()` enters the phase before canceling remaining normal
-work. The worker quiesce stage also ensures those gates are closed before
-component hooks or cancellation can run. A request issued during
-`WLOOP_FLAG_RUN_ONCE` or a single `wloopProcessEvents()` turn remains pending until
-the next checkpoint; returning from that one turn does not add a third request
-sample. An exclusive owner that will not dispatch again enters quiescence
-explicitly before cleanup.
-
-`QUIT_WHEN_NO_ACTIVE_EVENTS` is a `wloopRun()` policy. Explicit event-loop steps
-still service accepted cleanup when only the internal wake reader remains. A
-continuous run reaches its next pre-poll checkpoint before deciding to return for
-lack of active events, and queued custom or control work prevents that idle exit.
-
-A normal callback root identifies the exact loop that admitted the call tree.
-Synchronous nested tunnel callbacks retain that authority; a callback on loop A
-does not borrow loop B's authority. Invocation helpers bind the target loop and
-restore the previous authority on return. Control callbacks run without
-inherited normal authority. Worker identity or cleanup context alone cannot
-regain normal inline authority.
-
-WIO access, writes, close, and associated callbacks belong to the owning event
-worker during normal operation. Foreign producers submit through an adapter's
-worker-message interface; the owner resolves and uses its WIO. Cancellation
-settles detached buffers without accessing a foreign WIO or pool.
-`wioCloseAsync()` requests cleanup on the owner loop and does not confer foreign
-WIO access. Exclusive startup, explicit detach/attach, and teardown retain their
-existing ownership contracts.
-
-The effective phase remains open for all owner operations in an admitted turn.
-A timer insertion, reset, watcher registration, native connect, or write can
-therefore finish and publish its handle or remainder after a concurrent request.
-A subsequent operation in that same turn can also succeed. Core creation and
-scheduling APIs refuse once effective quiescence starts. Rejection must settle
-transferred resources according to the API's ownership contract. `wWrite()`,
-`wSend()`, and `wSendTo()` consume their buffer on every result, including a
-refusal to create the WIO; an unregistered descriptor remains caller-owned.
-Zero-length TCP writes and existing queued-stream branches use the same phase
-gate. An accepted empty ordinary TCP write consumes its buffer and returns zero
-without adding output, initiating close, disturbing older writes, or emitting a
-completion callback. Zero-length UDP datagrams remain valid datagrams. `wClose()`
-remains a cleanup operation after quiescence: it closes a valid unregistered or
-reused descriptor while leaving a descriptor already inside its close callback to
-that outer close. A closing WIO remains discoverable by descriptor throughout its
-close callback and native-descriptor release, including when `wioFree()` initiates
-or reenters the close. IOCP allocation retirement still waits for pending dispatch
-and native operation records to settle. Already-initialized forwarding and close
-obligations follow their line contracts.
-
-Raw `wevent_t` custom posting is private to event-loop and worker plumbing and
-may carry no application-owned payload. The custom-event mutex orders the
-normal post acceptance check, wake, and insertion against effective admission
-closure. A request alone leaves that gate open. Posting stores a local copy
-whose loop metadata is normalized to the destination. A narrower control queue
-accepts required WIO cleanup until worker quiescence closes its admission and
-drains every accepted control event before publishing `Quiesced`. Arbitrary
-ownership-bearing application tasks use an API with an explicit run-or-cancel
-contract. No resource reachable from the admitted final turn is reclaimed until
-that turn returns and the owner completes the required settlement.
-
-## 5. Run-or-cancel ownership
-
-An accepted worker message executes exactly one of its callback or cleanup
-paths. A quiesce request leaves queue admission open; the owner closes it when
-beginning effective quiescence. Queue admission and that closure linearize
-under the worker control mutex, which also protects queue/loop lifetime and queue
-transactions. Pending queued and timed messages are canceled on their owner worker
-before it acknowledges quiescence; queue destruction never silently drops them.
-
-Posting APIs distinguish the two ownership styles used by the runtime:
-
-- cleanup-on-refusal APIs reject and execute the registered cleanup immediately;
-- retain-on-refusal APIs return ownership to the caller when the message was not
-  accepted;
-- after acceptance, the task system owns the arguments until either callback or
-  cleanup settles them.
-
-Delayed submission makes the same distinction during timer setup. A
-retain-on-refusal call rejected by closed timer admission returns its payload
-to the caller without invoking cleanup. An already accepted setup wrapper
-instead settles through cleanup if admission closes before it can arm.
-The worker control mutex still covers checked inline timed-message admission
-through timer installation and inventory publication.
-
-Timed-message and line-task records share one fixed allocation geometry and
-`GSTATE.masterpool_messages`. Checkout and return use the current event worker's
-`message_pool`, sized from `RAM_PROFILE`, with ordinary generic-pool batch refill
-and shrink. Unregistered callers and callers whose local pool has been destroyed
-use the shared master directly. A record carries no allocating-worker pool
-pointer: it may return to a different worker's cache or settle after its source
-worker exits. Message caches survive queued-message, engine and loop cleanup;
-the master survives all workers and external message producers. Their generic
-pool constructor preserves the master's fixed, userdata-independent allocation
-callbacks so direct foreign checkout remains valid. Ordinary queued messages
-still live by value in the target deque.
-
-Each worker's ordinary message deque initially allocates 2,048 slots for L1/L2
-RAM profiles (numeric settings 5/6, including the `server` alias), and 512 slots
-for smaller profiles. One ring slot remains empty, giving 2,047 or 511 usable
-entries. Initialization reserves one fewer entry than the intended slot count
-because STC rounds `capacity + 1` upward. This reserve is independent of the
-256-message drain batch; increasing initial storage does not enlarge callback
-batches. The deque can grow with backlog and retains its capacity during normal
-message delivery. `workerMessagesInit()` has no recoverable allocation result;
-valid initial storage follows the fatal heap-allocation policy.
-
-Timed worker messages use `wtimerAddDeadline()` and normal fail-fast allocation. Owner
-workers acquire timeout records from their existing generic pools backed by
-`GSTATE.masterpool_timers`, sized from `RAM_PROFILE` as described in
-[Part 2](./part2-lines-and-callbacks.mdx#what-the-result-proves). No recoverable
-allocator or pool interface is involved. Explicit pool ownership routes expiry,
-explicit deletion, quiesced/deferred cleanup, pending-event release, and loop
-destruction back to the pool only when no pending callback retains the
-allocation. Loop cleanup finishes before local timer pools are destroyed, and
-the master remains alive until all workers are destroyed. Timer allocation
-failure terminates the process; closed admission still reports `AdmissionClosed`.
-
-Checked submissions return `worker_message_submit_result_e`: accepted,
-rejected with caller ownership retained, or rejected after cleanup ran. Cleanup
-receives a `worker_message_cancel_reason_e` that distinguishes unavailable
-targets, closed admission, enqueue failure, quiescence, and teardown.
-Closed admission, quiescence, and teardown cancellation are normal ownership
-settlement, not new process failures. Foreign submitters classify refusals from
-this cancellation reason, without reading the target loop's owner-only phase.
-The message gate closes before that phase changes, so even a synchronized phase
-snapshot cannot classify the gate-closure interval. Owner-local timer failures
-can still use the stable effective phase to distinguish cleanup from a real
-progress failure.
-
-Same-worker inline execution requires a synchronous nested operation inside an
-already-admitted normal callback root for that exact loop. A concurrent request
-does not interrupt that turn. Shutdown cleanup cannot regain normal inline
-authority merely because its TLS WID matches the target. A captured message
-batch completes without resampling the request between entries; remaining
-queue-owned messages settle through the next turn or owner cancellation.
-
-Cleanup releases ownership. It must not restart application work, call an
-unbounded neighbor graph, or request another shutdown merely because intentional
-quiescence canceled the task.
-
-### Public line-task settlement
-
-The public `lineSchedule*Task*()` family builds on this run-or-cancel machinery.
-Its cleanup maps worker-message reasons to `line_task_cancel_reason_e`, adds
-`LineDead` when dispatch finds a physically retained but logically dead line,
-and releases its scheduling record before invoking re-entrant user code. The
-scheduler keeps the line reference through notification, then settles any
-buffer and finally releases the line.
-
-`RejectedSettled` means synchronous notification and internal cleanup are
-complete. `AcceptedAsync` only transfers ownership to an asynchronous path. In
-particular, foreign delayed submission has two independently progressing lanes
-after setup admission:
-
-```text
-submitter lane -> setup admission commits result -> return/observe AcceptedAsync
-owner lane     -> accepted setup may be canceled -> Quiesced cancellation
-                 cancellation may precede, race with, or follow submitter observation
-```
-
-Caller state and pending latches must therefore be published before submission;
-observing `AcceptedAsync` is not a synchronization point with cancellation.
-
-Pending setup can instead be canceled with `Quiesced`; an armed timer can be
-canceled before expiry; detached queue cleanup reports `Teardown`. These are
-terminal settlement, not permission to rearm, restart a retry loop, or request
-shutdown again. Required progress must remain represented by an authoritative
-owner inventory or Stop path. Passing a null cancellation callback changes only
-notification, never record, buffer, or line-reference cleanup.
-
-## 6. Lifecycle stages and external-node ABI
-
-Every tunnel has a total, context-bearing lifecycle callback table. Process
-shutdown invokes these exact stages for every tunnel. Within a chain,
-NodeManager currently uses the chain's storage order; that order is not a
-topological source-to-tail guarantee.
-
-| Stage | Context | Contract |
+WaterWall has one orderly shutdown coordinator. The application controller
+records the request. The main thread coordinates cleanup after worker 0 leaves
+normal dispatch. Each worker releases the resources it owns while its loop,
+chains, tunnel state and pools are still available.
+
+**A shutdown request can return while callbacks are still running.** Settle
+local ownership before returning and keep resources alive until the relevant
+workers and external producers have acknowledged quiescence. Never use a
+process request in place of closing a line.
+
+## Reading path {#reading-path}
+
+| Task | Start with | Implementation |
 | --- | --- | --- |
-| `onQuiesceRequest` | main thread | Close local source, producer, rearm, and component admission and issue stop wakes. It is bounded and nonblocking. |
-| `onWorkerQuiesce` | owner worker | Detach this WID's component timers, watchers, async handles, and queued handles while loop and tunnel state remain alive. |
-| `onQuiesceWait` | main thread | After all workers are quiesced, join or detach external callback roots and prove local gates empty. Preserve resources required by line drain. |
-| `onWorkerStop` | owner worker | Drain authoritative source inventories and internally owned normal lines. Never invent an inventory for borrowed lines. |
-| `onStop` | main thread | After all workers are drained, close final writers, sockets, PCBs, netifs, and shared state. Touch no worker-affine timer or watcher. |
-| `onDestroy` | main thread | Reclaim the instance after callbacks, messages, lines, external threads, and worker references are gone. |
+| Handle an error or request exit | [Termination APIs](#11-choosing-a-termination-api) and [fatal logging](#logging-before-immediate-termination) | `ww/managers/signal_manager.c` |
+| Change startup or process coordination | [Request acceptance](#1-process-shutdown-controller) and [signal handoff](#2-request-handoff-and-worker-0) | `ww/instance/application_shutdown.c`, `core/main.c` |
+| Post work or stop a worker | [Turn checkpoints](#4-normal-callback-boundaries) and [message settlement](#5-run-or-cancel-ownership) | `ww/event/wloop.c`, `ww/instance/worker_messages.c` |
+| Implement component cleanup | [Lifecycle hooks](#6-lifecycle-stages-and-external-node-abi), [sequence diagram](#7-ordered-shutdown-sequence) and [line drain](#8-lines-during-drain) | `ww/managers/node_manager.c`, `ww/instance/worker.c`, `ww/instance/global_state.c` |
+| Retire callbacks or stop a device | [Timers and watchers](#9-timers-watchers-and-deferred-timer-reclamation) and [external producers](#10-external-devices-and-lwip) | [Timer reference](./runtime/timers.mdx), [device shutdown](./packets/shutdown.mdx) |
+| Verify a change | [Focused validation](#12-validation) | [Part 6](./part6-build-test-review.mdx#choosing-validation-and-regression-coverage) |
 
-All callbacks receive a read-only `ww_lifecycle_context_t`. Supported scopes are
-process shutdown, startup rollback, owner-driven private-child stop, and local
-device restart. The context also specifies graceful or abortive close policy.
-Components choose behavior from this context, not from ambient process state.
+## 1. Process shutdown controller {#1-process-shutdown-controller}
 
-Live removal of a running configuration is not supported by this lifecycle. It
-would require its own per-configuration execution lease and publication/removal
-contract.
+`requestProgramShutdown(code)` requests orderly shutdown. The controller
+records three independent facts.
 
-Private child tunnels are driven through the owned-child lifecycle helpers. A
-child inserted into a normal NodeManager chain is not driven twice by its parent;
-the central traversal already owns it.
+| Fact | When it becomes fixed |
+| --- | --- |
+| Origin | The first accepted request records the diagnostic reason, such as a signal or a startup failure. |
+| Cleanup scope | The first request accepted before runtime commit selects `StartupRollback`. After commit it selects `ProcessShutdown`. A signal during startup still selects rollback. |
+| Exit status | Repeated requests coalesce. The first nonzero status can raise a successful status until the controller enters `Finalizing` and freezes all three facts. |
 
-### External nodes
+After successful startup and required task admissions, the main thread commits
+the runtime before publishing `workers_run_flag`. Commit and request acceptance
+serialize under the controller mutex. If a request wins, the runtime never
+commits.
 
-Lifecycle v2 intentionally changed the external `tunnel_t` layout and callback
-signatures. The external-node ABI covers packet-local sbuf checksum requests and removal
-of the line checksum field/accessors, public line-task
-signatures, removal of generic buffer ownership callbacks, and the by-value
-`socket_filter_option_t` layout without `shared_balance_table`, the three-master
-buffer-pool constructor and the complete-buffer splice inventory APIs, plus capture/raw-device constructor signatures. A dynamic node
-library must export the historical descriptor symbol:
+The first request installs worker 0's level-triggered quiesce request and wake
+under that mutex before publishing `Requested`. If worker 0 cannot accept it,
+the controller stays `Running`. A degraded wake after acceptance leaves the
+request in effect. The request can wait for a queue and wake critical section.
+An admitted timer or native I/O operation can still be publishing when it returns.
+
+Acquire locks in this order.
+
+1. Controller mutex
+2. Worker control mutex
+3. Loop custom-event mutex
+
+Worker failure paths release their worker lock before reporting globally.
+Only SignalManager's OS handoff and the main coordinator inspect the process
+phase. Workers, loops, tunnels and devices follow explicit local lifecycle
+operations. Never introduce a second component-visible stopping flag.
+
+## 2. Request handoff and worker 0 {#2-request-handoff-and-worker-0}
+
+On POSIX, the asynchronous signal handler writes the first signal into a
+`volatile sig_atomic_t` mailbox and attempts to write one byte to a nonblocking
+self-pipe. A full pipe already represents a pending wake. The handler takes
+no application lock and performs no cleanup.
+
+Worker 0 consumes the mailbox and publishes a typed request. Block the exact
+graceful signal set while taking and clearing the mailbox, publish any captured
+signal before unblocking and restore the caller's previous mask. The main
+startup path consumes the mailbox at stage checkpoints, even when loading
+imported tunnels, installing a configuration or starting SocketManager fails.
+
+At the startup-failure boundary, keep that set blocked through mailbox take,
+signal publication and `StartupFailure` publication. A captured signal wins
+the origin. A signal deferred after mask acquisition cannot replace an
+accepted startup failure. Both select rollback. Skip all later startup stages.
+
+On Windows, a process-lifetime atomic gate combines console-handler admission
+and active entry count. Acquire it before reading manager or controller
+storage. Destruction closes the gate, unregisters the handler, releases
+waiters and waits only for admitted entrants. A late entrant uses the
+manager-free fatal-status fallback. Console close, logoff and shutdown can
+wait a bounded time where the OS requires it. The [packed launcher](./runtime/windows-shutdown.mdx#controller-handoff)
+also observes controller lifetime independently.
+
+A callback never destroys the event loop, workers, nodes or global state.
+`wloopRun()` finishes an admitted turn and returns a typed result when the
+owner observes the request. `runMainThread()` calls the coordinator outside
+the dispatch stack. A second operator signal may force immediate exit.
+
+## 3. Worker lifecycle {#3-worker-lifecycle}
+
+A started event worker moves through these phases.
+
+```text
+Initialized → Running → QuiesceRequested → Quiesced
+            → DrainRequested → Drained
+            → TeardownRequested → Exited
+```
+
+The main thread runs worker 0's local stages directly. Other workers reach
+`Joined` after the coordinator joins them. Drain and teardown releases use a
+worker mutex and condition variable after normal dispatch ends. Worker
+identity remains valid through loop and message-queue detachment until
+unbinding. A null `worker->loop` says nothing about thread identity. Keep
+the saved loop reference for teardown.
+
+`QuiesceRequested` records intent and the lifecycle context. Only the worker
+can close its normal and message admission. It does so before running its
+quiesce hooks or canceling remaining work. A worker that encounters backend
+failure can start local quiescence before the main thread reaches the
+component request pass. Keep independent producer gates valid in either order.
+
+A worker publishes **`Quiesced`** only after all of the following hold.
+
+- Normal dispatch has returned. No normal callback root is running or can start.
+- Every admitted synchronous operation has completed its ownership handoff,
+  including recording any native operations that still need cancellation.
+- Queued and timed worker messages have settled. The worker has detached its
+  component timers and watchers.
+- The worker still has its loop, queue, tunnel, line and pool resources for drain.
+
+See [wake setup and backend failure](./runtime/event-dispatch.mdx#wake-setup)
+for startup rollback and standalone loops.
+
+## 4. Normal callback boundaries {#4-normal-callback-boundaries}
+
+The loop samples a stop request **immediately before polling** and **immediately
+after polling, before dispatch**. This includes zero-timeout polls, overdue
+timers, owner-local deferrals and iterations with no sleep. If a checkpoint
+observes the request, the owner closes normal admission and starts no further
+normal turn.
+
+A request from the first callback of an admitted batch still lets the other
+eligible callbacks run. A timer reset, watcher registration, native connect
+or write can succeed later in that turn. Independent component gates, explicit
+cancellation, logical line death and backend failure still apply. Keep batches
+bounded so new work reaches the next checkpoint. A callback that never returns
+prevents that checkpoint.
+
+| Helper | Who can use it and what it establishes |
+| --- | --- |
+| `wloopRequestQuiesce()`, `wloopCloseNormalAdmission()` | A caller retaining a live loop publishes the request and wakes the loop. Neither closes admission directly or waits for callbacks. |
+| `wloopQuiesceRequested()` | Any thread independently guaranteeing loop lifetime can observe the request. Never use this as a test for admitting work. |
+| `wloopIsQuiescing()` | The owner or exclusive startup/teardown code can inspect the effective phase of a live, non-null loop. Use this to classify owner-local refusal or prevent an obligation after drain. |
+| `wloopBeginQuiesce()` | Outside all dispatch and callback roots, the owner can explicitly close admission for rollback, cleanup or a fixture. The transition is idempotent and neither publishes a request nor drains queues. |
+| `wloopQuiesceNormalWork()` | The owner enters quiescence and cancels remaining loop-owned normal work after dispatch returns. |
+
+Normal callback authority belongs to the exact loop that admitted the call
+tree. Synchronous nested tunnel callbacks inherit that authority. Invocation
+helpers bind the target loop and restore the previous context on return.
+Control callbacks run without inherited normal authority. Worker identity
+alone cannot authorize inline execution on a loop.
+
+At a closing checkpoint the worker closes message admission before raw-event
+admission. After that, core creation and scheduling refuse new normal work.
+Honor each API's ownership transfer even on refusal. See [admission order](./runtime/event-dispatch.mdx#admission-order),
+[single-step dispatch](./runtime/event-dispatch.mdx#single-step) and
+[WIO close and buffer ownership](./runtime/event-dispatch.mdx#wio-lifetime).
+
+## 5. Run-or-cancel ownership {#5-run-or-cancel-ownership}
+
+The worker control mutex orders queue admission against closure. Inspect the
+`worker_message_submit_result_e` from checked calls in
+`ww/instance/worker_messages.h` before deciding who must release the arguments.
+
+| Result | Responsible party |
+| --- | --- |
+| `kWorkerMessageSubmitAccepted` | The message system owns the arguments. Exactly one callback or cleanup path settles them. |
+| `kWorkerMessageSubmitRejectedCleanupRan` | The registered cleanup, if supplied, ran synchronously. Do not release its arguments again. |
+| `kWorkerMessageSubmitRejectedCallerRetains` | The caller retains ownership. No cleanup ran. |
+
+The distinction also applies during timed setup. A retain-on-refusal call
+rejected by closed timer admission returns its payload. Once setup has been
+accepted, closure before arming runs cleanup. For checked inline timed
+messages the worker control mutex covers admission through timer installation
+and inventory publication.
+
+Classify foreign refusals by `worker_message_cancel_reason_e`. It distinguishes
+target unavailable, admission closed, enqueue failure, quiescence and teardown.
+The owner-only loop phase cannot identify the interval between closing message
+admission and changing that phase. An owner handling timer refusal can use its
+stable effective phase. Intentional closure, quiescence and teardown do not
+create new process failures.
+
+Only a synchronous nested operation inside an admitted normal root on the
+target loop may run inline. Captured messages complete without resampling
+the request between entries. The owner cancels remaining queued and timed
+messages before acknowledging quiescence. Cleanup releases ownership. Never
+restart application work, traverse an unbounded neighbor graph or request a
+second shutdown solely because quiescence canceled a task.
+
+### Public line-task settlement {#public-line-task-settlement}
+
+The scheduler maps worker cancellation reasons to `line_task_cancel_reason_e`
+and adds `LineDead` when dispatch finds a retained but logically dead line.
+It releases its scheduling record before reentrant user code. The physical
+reference survives notification, then the scheduler settles any buffer and
+finally releases the line.
+
+Publish pending state **before** submission. For a delayed foreign submission,
+the owner may cancel accepted setup before, during or after the submitter
+observes `AcceptedAsync`. Leave required cleanup in the owner's inventory.
+The [line task contract](./runtime/line-tasks.mdx#scheduled-line-tasks)
+covers live handles, result meanings, optional notifications and buffer
+transfer. For allocation and teardown order, see [message storage](./runtime/event-dispatch.mdx#message-storage).
+
+## 6. Lifecycle stages and external-node ABI {#6-lifecycle-stages-and-external-node-abi}
+
+Each tunnel provides every lifecycle callback, using the defaults where
+appropriate. The callbacks receive a read-only `ww_lifecycle_context_t`. It
+selects graceful or abortive close and identifies process shutdown, startup
+rollback, private-child stop or local device restart. Do not infer the scope
+from global state. This lifecycle does not support live configuration removal.
+
+| Hook | Runs on | Responsibility |
+| --- | --- | --- |
+| `onQuiesceRequest` | Main thread | Close local admission for sources, producers and rearming. Signal producers to stop. Keep this bounded and nonblocking. |
+| `onWorkerQuiesce` | Each owner worker | Detach this worker's component timers, watchers, asynchronous handles and queued handles while its loop and tunnel state remain valid. |
+| `onQuiesceWait` | Main thread | After workers quiesce, join or detach external callback roots and verify that no admitted users remain. Preserve resources needed for line drain. |
+| `onWorkerStop` | Each owner worker | Drain authoritative sources and internally owned normal lines. Detach worker-local stack objects, including lwIP protocol control blocks (PCBs) and network interfaces (netifs). |
+| `onStop` | Main thread | After every worker drains, check the worker barriers and release remaining shared resources. Never traverse worker-local stack objects, timers or watchers here. |
+| `onDestroy` | Main thread | Reclaim the instance after callbacks, messages, lines, external threads and worker references have settled. |
+
+NodeManager visits tunnels in chain storage order. Never assume that order
+matches callback direction. The central traversal already drives a child
+inserted into a normal chain. Use the owned-child lifecycle helpers for
+children outside that traversal and never drive a child twice.
+
+### External nodes {#external-nodes}
+
+A dynamic node library must export the matching descriptor before the loader
+can resolve or invoke its getter.
 
 ```c
 uint32_t waterwallNodeLifecycleAbiVersion(void)
@@ -517,1524 +248,237 @@ uint32_t waterwallNodeLifecycleAbiVersion(void)
 }
 ```
 
-The loader validates this symbol before resolving or invoking a node getter.
-The descriptor covers the `wloop_t` layout exposed by `wevent.h`. On Windows
-the library's C11 or Interlocked atomic layout must match the host's.
-Libraries with a missing or otherwise mismatched descriptor are rejected.
-`WW_EXTERNAL_NODE_LIFECYCLE_ABI_VERSION` remains an alias for source
-compatibility, while lifecycle callbacks retain their v2 semantics. WaterWall
-never calls an old callback or line-task prototype through a new function
-boundary and does not normalize an incompatible layout.
+The loader rejects a missing or mismatched descriptor. See [Part 5's external-node ABI](./part5-tunnel-anatomy.mdx#external-node-abi)
+for the required layouts and signatures.
 
-## 7. Ordered shutdown sequence
+## 7. Ordered shutdown sequence {#7-ordered-shutdown-sequence}
 
-On Windows global construction acquires WaterWall's Winsock reference before
-starting c-ares or creating workers. A failed `WSAStartup` returns a nonzero
-startup result through the construction rollback path. Rollback and final
-teardown release an acquired reference after the runtime's socket users stop.
+The coordinator follows this order in `globalstateRunShutdownSequence()`.
+The worker column includes the main thread acting as worker 0. Each return
+arrow from the workers represents a barrier across all participating workers.
 
-The main coordinator performs:
+<details>
+<summary>Diagram — Follow shutdown across the coordinator, owner workers and external producers</summary>
 
-1. call every `onQuiesceRequest` to close independent component/producer gates;
-2. request quiescence for all ordinary workers, quiesce worker 0, then wait for
-   every `Quiesced` acknowledgement. Each owner closes its normal and message
-   admission before component quiesce hooks and cancellation; an admitted final
-   turn finishes before that transition;
-3. call every `onQuiesceWait` to join or detach external producers;
-4. release every worker into drain; SocketManager drains its UDP source-owner
-   table before NodeManager invokes `onWorkerStop` in chain storage order;
-5. wait for every `Drained` acknowledgement, then call every `onStop`;
-6. release ordinary workers into message/engine/loop/pool teardown, wait for `Exited`,
-   and join non-main workers;
-7. finalize shared lwIP pools, ports and quotas and erase the ISN secret after all engines/workers exit;
-8. run late, non-owning exit observers and the explicit application finalizer;
-9. freeze exit status and destroy nodes, SocketManager, pools, shortcuts, worker
-   synchronization, signal infrastructure, and global storage;
-10. exit with the frozen status.
+```mermaid
+sequenceDiagram
+    participant M as Main coordinator
+    participant W as Owner workers
+    participant E as External producers
+    M->>E: onQuiesceRequest closes local admission
+    M->>W: Request quiescence
+    W->>W: Finish admitted turn, close gates, onWorkerQuiesce
+    W->>W: Cancel pending work
+    W-->>M: Quiesced
+    M->>E: onQuiesceWait joins or detaches callbacks
+    E-->>M: No active external callbacks
+    Note over M,W: Loops, chains, tunnel state and pools remain live
+    M->>W: Request drain
+    W->>W: Drain UDP sources, then onWorkerStop
+    W-->>M: Drained
+    M->>M: onStop releases shared component resources
+    M->>W: Request teardown
+    W->>W: Release messages, engine, loop, pools
+    W-->>M: Exited
+    M->>M: Join workers, finalize, onDestroy, exit
+```
 
-Core settings remain application-owned through step 8; the application finalizer
-calls `destroyCoreSettings()` at that existing position. Before a controller
-exists, parse failure releases temporary input and partially constructed settings
-and returns directly. The Linux packed launcher has no shutdown coordinator: failures
-release launcher resources, while successful `execveat` replaces its entire image
-with the ordinary executable. Bootstrap uses inherited signal dispositions; after
-execution the ordinary signal setup, startup rollback, and shutdown sequence apply.
-On Linux there is no resident launcher or loadable WaterWall runtime module.
+</details>
 
-The Windows packed public process owns a private kill-on-close Job and joins it
-before creating the runtime or its helpers. The launcher prepares its visible
-console before Job admission so the system console host stays outside the Job.
-Runtime descendants inherit membership at creation, avoiding a suspended-child
-create-to-assignment gap. Neither breakaway flag is set and no Job handle reaches
-the runtime. An incompatible enclosing Job fails startup. This works without
-nested Jobs on Windows 7 when the public process starts outside an
-enclosing Job. The sole ordinary Job handle is intentionally retained through
-process exit because closing it would terminate the public process itself.
+The controller advances monotonically from `Running` through `Requested`.
+Only the coordinator advances through the remaining process phases.
 
-Independent `--stop-event`, `--ready-event`, and `--controller-process` capabilities
-replace hosted mode. The launcher validates object type/access and uses explicit
-handle inheritance. A process-lifetime observer is armed before configuration
-reading, translates stop/controller death to a private event, and enforces one
-60-second startup budget followed by at most 15 seconds of stop/cleanup. The
-runtime observes the exact controller at startup checkpoints and publishes
-readiness only after commit. Deadline termination skips runtime/CRT cleanup;
-termination initiation does not establish completion.
+| Phase | Boundary |
+| --- | --- |
+| `ClosingAdmissions` | Close global API dispatch admission before any tunnel request hook. Issue all component stop requests without waiting. Request quiescence from the other workers. |
+| `QuiescingWorkers` | Perform worker 0's quiescence directly. Wait for every `Quiesced` acknowledgment. |
+| `QuiescingExternalProducers` | Complete the external wait pass while resources required by callbacks and drain remain live. |
+| `DrainingWorkers` | Each worker drains SocketManager's UDP owner table before NodeManager invokes worker stop hooks. Wait for every `Drained` acknowledgment. |
+| `StoppingComponents` | Stop shared components after all worker drains. |
+| `DestroyingWorkers` | Settle detached messages and release each engine before destroying the saved loop and local pools. Wait for worker exit and join non-main workers. Finalize shared lwIP resources and erase the ISN secret. Run exit observers and the application finalizer. |
+| `Finalizing` | Freeze origin, scope and status. Destroy managers, nodes, master pools, shortcuts, worker synchronization, signal infrastructure and global storage. Exit with the frozen status. |
 
-Resolve dynamically loaded deadline APIs before admitting startup or recovery
-observers. Deadline callbacks must use cached entry points without loading DLLs
-or resolving symbols, so a stalled loader cannot block forced termination.
+Logging remains available during late cleanup. Exit observers can emit
+diagnostics and raise the unfrozen exit status. They own no workers, nodes,
+devices or queues. The application finalizer releases [core settings](./runtime/configuration.mdx#core-configuration-ownership)
+with `destroyCoreSettings()` after the observers. The [splice inventory](./runtime/event-dispatch.mdx#splice-inventory)
+outlives worker and master buffer pools.
 
-`--console:hidden` detaches the console while preserving redirected streams.
-`--console:visible` allocates a console when needed and routes diagnostics there
-while preserving config stdin. Console requests use the same stop path. When a
-window close is pending, Windows releases the console on process exit. The
-observer never blocks on logs or config I/O.
-Ordinary clients without a controller capability remain independent of parent exit.
+The Linux packed launcher releases its own resources on failure. A successful
+`execveat` replaces its entire image, leaving no resident launcher or loadable
+runtime module. Bootstrap inherits signal dispositions. Ordinary signal setup,
+rollback and shutdown apply after execution. For Windows see [Winsock lifetime,
+process containment and recovery](./runtime/windows-shutdown.mdx).
 
-`--session-file:PATH` creates a private, non-reusable record before runtime creation.
-`--recover:PATH` uses its bound Job/process identity, requests stop and verifies
-active-process accounting. A missing Job name is not proof of termination. If the
-Job cannot be opened, recovery requires a final one-member barrier receipt plus
-proof that the exact public process exited. Runtime adapter creation publishes intent before the
-OS call and its actual GUID before returning to callers. Recovery checks only
-those GUIDs; unresolved creation identity remains unverified. The packed
-Windows kill switch uses the same adapter check for automatic unlock and
-protected handoff. The launcher's stop deadline covers both remaining Job
-members and adapter disappearance. Built-in Windows
-TUN IP, route, and DNS operations target the owned adapter. Loop prevention uses
-the physical-interface egress pin on participating sockets and adds no
-physical-interface host routes. Shared WinDivert support still serves raw and
-capture devices.
-Recovery holds a read-only mapping of the journal across settlement and refreshes
-that view afterward; `ReadFile` must not be used to observe mapped effect writes,
-because Windows does not guarantee coherence between those access methods.
-An orderly-return event and launcher receipt distinguish cleanup from an arbitrary
-exit code. Full DWORD runtime status is retained independently of cleanup outcome.
-The public result marks runtime status known only when it was actually obtained
-from a terminated runtime. Failed creation, or cancellation of a never-resumed
-child followed by a confirmed wait, can settle without a runtime receipt. Admission
-intent remains published until the creation owner proves that boundary. Recovery
-reports the first unmet completion condition through `cleanup_detail`, separately
-from the causal end reason and any file residue.
-An abrupt runtime exit can settle without an orderly receipt when recovery
-authenticates the record, independently establishes process inactivity, and
-observes every recorded adapter GUID absent from `GetIfTable2`. Retained driver
-files and possible residue after abrupt exit are reported through `file_residue`;
-they do not veto verified process/interface settlement. Runtime status and
-`termination` still describe the actual exit, including an unknown status when
-the launcher could not finalize it.
-Missing process evidence, unresolved adapter creation identity, failed interface
-queries, or a still-present adapter remain unverified. This includes a disconnected
-adapter and does not itself prove active network effects. A missing launcher
-receipt can therefore still prevent process certification after the Job's name
-has disappeared. Recovery never treats name absence as inactive Job accounting.
-Historical cleanup status is separate from permission to attempt a new session.
-Startup never scans old journals or maintains a persistent `unverified` blacklist.
-A settled result permits retirement of client-owned session inputs even with file
-residue. An unverified result retains those diagnostics and uncertain resources,
-but clients may launch a replacement with a fresh journal and let its current
-ownership and initialization checks decide whether it can become ready.
+## 8. Lines during drain {#8-lines-during-drain}
 
-On Windows, the TunDevice constructor reserves its case-insensitive logical
-`device-name` before egress-pin selection or socket preparation. A SHA-256 digest
-of invariant-uppercase UTF-16 names scopes a machine-wide named-pipe ownership
-handle created with `FILE_FLAG_FIRST_PIPE_INSTANCE` and a protected administrators/
-SYSTEM ACL. The constructor transfers
-it to the device on creation, or releases it on rollback. The device retains it
-until teardown. Built-in DNS helpers inherit only a reduced duplicate through an
-explicit handle list, preserving ownership if the runtime dies first. The last
-handle close releases ownership automatically; no journal or graceful receipt
-is needed. Different logical device names remain independent.
+Trace the creator of each exact line using [Part 2](./part2-lines-and-callbacks.mdx#who-may-destroy-a-line).
+Each worker stop hook drains only its authoritative source or owned-line
+inventory. A borrowed-line registry may still contain entries because its
+owner's hook can run later. Check that registry in `onDestroy` after all
+owners have drained. Every normal-line owner must leave its lines logically
+dead. Only chain destruction releases worker packet lines.
 
-With ownership acquired, startup removes only present network devices carrying
-that exact WaterWall creation tag and Wintun hardware identity, including the
-empty/missing hardware identity of a creation stub. The tag is supplied to Wintun
-as the tunnel type and identifies its device description independently of the
-session record. Untagged/foreign devices are not reclaimed. Phantom registry
-residue does not block initialization. Ownership and removal each retry for up
-to five seconds between OS calls; selected transient creation failures get up to
-three attempts. Blocked OS calls remain covered by the public process deadline.
-Class-installer removal requires a build matching the OS architecture; unsupported
-WOW64 removal reports that requirement. Windows restart-required flags become
-`ERROR_SUCCESS_REBOOT_REQUIRED`, not successful preparation. Current ownership
-conflicts, occupied interface aliases, access failures, and failed device/network
-operations remain normal startup errors.
+### Late synchronous work {#late-synchronous-work}
 
-Applications should use `--restricted-config` when relying on this built-in
-ownership boundary; scripts and external nodes can create untracked effects.
-Client-owned firewall policy remains a separate decision. Recovery does not
-persist its observations as a replacement launcher receipt; clients retain a
-successful result until session retirement. Recovery reports the old session;
-new startup owns reconciliation of its explicitly tagged devices. The full
-argument, result, permission, deadline and recovery contract is in
-[`core/tools/windows_launcher/LIFECYCLE.md`](https://github.com/radkesvat/WaterWall/blob/main/core/tools/windows_launcher/LIFECYCLE.md).
+A final synchronous payload can reach a branch whose Init has yet to run.
+Preserve local admission gates and exact-line lifetime checks. A pending
+request still permits new associations, timers and lines in the admitted
+turn. Once effective quiescence begins, timers, watchers, new WIOs and
+connects refuse future normal work.
 
-Completed Windows process termination closes that process's handles and ends its
-threads and process-local state, including socket egress bindings. Wintun's driver
-handles owner-process exit and handle closure by unregistering packet buffers and
-reporting disconnection, independently of WaterWall's graceful handlers. This
-packet-session boundary must not be equated with adapter removal: modern Windows
-software-device removal is asynchronous, and Windows 7 uses a separate adapter
-and orphan-cleanup path. Inactive device properties, interface configuration,
-driver installations, extracted files, logs, and the recovery record can remain.
-Client-owned firewall policy has its own lifetime. User scripts and external nodes
-fall outside the built-in TUN effect inventory. The interface contract's
-[forced-termination table](https://github.com/radkesvat/WaterWall/blob/main/core/tools/windows_launcher/LIFECYCLE.md#what-remains-after-forced-termination)
-documents the precise boundaries and primary Windows/Wintun sources; these
-mechanisms do not replace native qualification of the shipped driver and OS.
-
-Logging remains available through late cleanup diagnostics. SignalManager's exit
-observer registry is not a general ownership stack: observers may emit final
-diagnostics or adjust the still-unfrozen status, but they do not own workers,
-nodes, devices, or queues.
-
-## 8. Lines during drain
-
-The line rules from [Part 2](./part2-lines-and-callbacks.mdx) do not change.
-Source admission closes before inventories drain, and SocketManager's UDP owner
-table drains before tunnel worker hooks. Chain storage order is not guaranteed
-to follow callback topology, however. An `onWorkerStop` hook must therefore drain
-only its authoritative source or owned-line inventory; it must not require a
-borrowed-line registry to be empty based on an assumed neighbour order. A final
-`onDestroy` diagnostic may require that borrowed registry to be empty after all
-worker hooks and normal-line owners have completed their drains.
-
-The event loop, chain, tunnel state, tail resources needed for `Finish`, and line
-and buffer pools remain alive throughout worker drain. Only a normal line's
-creator calls `lineDestroy()`, and every owner drain leaves its normal lines
-logically dead. Runtime shutdown never destroys a packet line.
-
-Final synchronous payload flushed before `Finish` can reach a protocol server
-whose outgoing branch has not started yet. The admitted final turn may create
-associations, timers, and lines after a request. Ordinary protocol Init and
-payload forwarding do not repeatedly sample the process request. Preserve
-independent component gates and all exact-line lifetime checks.
-
-After effective quiescence, core timer, watcher, new-WIO, and connect admission
-refuse future normal work. Synchronous cleanup can still reach a late Init and
-create transient local state or a socket before that refusal. The caller must
-settle every acquired resource and notify only the directions already
-initialized. TcpConnector closes a newly created descriptor if `wioGet()`
-refuses its WIO; it does not promise that cleanup creates no transient socket.
-Existing associations retain their synchronous forwarding and close obligations.
-
-Effective-phase guards remain at boundaries that otherwise create an obligation
-after its sole owner drain. PacketsToStream prevents a persistent packet line
-from recreating a stream after drain. Close-drain and TCP-linger setup refuse a
-future timer-backed obligation during effective quiescence. These guards do not
-interrupt a final admitted turn or add stop sampling to every transform.
-
-PreConnectServer removes waiting items during worker Stop and settles their
-owner-facing Finish synchronously, as its expiry path does. Each waiting line
-is borrowed; its creator can destroy it inside that callback. The waiter clears
-its handle and local state before notifying the owner.
-
-KcpClient inventories its owned transport/session objects per worker,
-including detached drains and ACK-retention sessions. KcpServer inventories
-borrowed carrier roots and every session's owned service line. Quiescence closes
-new-session admission and detaches session and pending-challenge timer roots.
-Worker Stop immediately aborts handshake, data drain, CLOSE wait and ACK
-retention; shutdown does not wait for graceful deadlines or label abandoned
-sending confirmed. Detach associations and authoritative entries before outward
-Finish so nested callbacks cannot revive normal work. Destroy every exact owned
-client transport and server service line while chains, neighboring tunnel state,
-loops and pools remain alive. The server never destroys its borrowed carrier;
-carrier-owner cleanup and node worker hooks tolerate either drain order. Final
-node destruction requires empty inventories after all owners have drained.
-
-VmessServer inventories its owned TCP service lines and UDP backends per worker
-(the UDP modes include native and packetaddr associations). Worker Stop drains that
-inventory while borrowed carriers may still await their source owner's hook; it
-never assumes a neighbour's drain order. Effective owner-loop quiescence suppresses
-source Resume when closing a paused UDP backend. A pending request alone still
-permits that permission release during the admitted turn.
-
-A final synchronous payload on a surviving borrowed carrier can create a transient
-UDP backend after VmessServer's own Stop hook. The backend remains linked to both
-the carrier and the worker inventory. The carrier owner's mandatory Finish settles
-all current backends before returning; no second VmessServer Stop is required.
-Packetaddr carrier closure publishes Closing before the first backend callback,
-removes each exact destination and ownership link before notification, and restarts
-lookup after callbacks that can retire siblings. Closing prevents nested backend
-creation. Ready replies own independent encoded bytes. After all source owners
-have drained, every owned backend must be dead and the inventory empty.
+A late Init can create a transient socket before that refusal. TcpConnector
+closes the newly created descriptor if `wioGet()` refuses a WIO. Settle every
+acquired resource and notify only initialized directions. Preserve existing
+synchronous handoffs and Finish obligations. Guard work that could outlive
+its only drain opportunity. For example, PacketsToStream prevents a persistent
+packet line from recreating a stream after drain. TCP linger and close-drain
+setup refuse future timer-backed obligations during effective quiescence.
 
 ### Independent legs and local terminal boundaries {#independent-leg-drain}
 
-Shutdown preserves [synchronous same-line Finish](./part2-lines-and-callbacks.mdx#synchronous-normal-line-finish).
-A global shutdown request cannot replace an owner's immediate `lineDestroy()` or
-a borrower's owed owner-facing notification. Cancel publication before callbacks,
-detach associations before retiring their state, and destroy each exact owned
-line before its Finish/Stop path returns. A queued sibling notification concerns
-a different line and retains its own identity, reference and cancellation record.
-
-H2-capable HttpServer inventories every owned service before next Init; its
-borrowed wire owns the HTTP session and response deadline. VmessServer's owned
-inventory covers TCP services as well as UDP backends; response cipher/pump work
-belongs to the wire. Retiring a service removes its exact entry immediately.
-Wire-owner cleanup, service drain and pending sibling delivery tolerate either
-neighbor hook order. Timer refusal, cancellation and repeated Stop cannot lose
-an owed notification, revive a detached role or extend a graceful deadline.
-
-Independent protocol sessions and detached OS cleanup also have authoritative
-inventories and settlement paths. Stop need not wait for their graceful credit,
-ACK or timer deadline: abort retained work according to the node's documented
-failure policy, release buffers/references exactly once and finish while loops,
-neighboring tunnels and pools are available. Final destruction checks that owned
-inventories and detached cleanup are empty after all worker drains complete.
-
-### DomainResolver custom DNS channels
-
-Native IOCP readiness polling and custom DNS processing preserve the earliest
-pending timer deadline across new submissions. The executing one-shot detaches
-from its resolver before processing so subsequent work can arm a new deadline.
-
-Each direct/chain policy provider owns one reusable channel per worker, separate
-from that worker's native DNS service. Channel lifetime spans queries. Core defaults
-enable `ARES_FLAG_EDNS | ARES_FLAG_STAYOPEN`, so idle UDP/TCP connections and their
-owned DNS lines remain available for reuse. Native channels retain idle native
-sockets under the same default. An explicit core `dns.flags` value replaces these
-flags; omitting `stayopen` permits idle connection closure without destroying the
-channel. Errors, downstream Finish, server/connection rotation and shutdown can
-still retire retained connections. Their owner inventory and quiescence obligations
-apply even when no query is pending.
-
-The provider's worker quiesce hook first closes local
-lookup admission and then detaches timer/readiness roots through channel cleanup.
-Cancel/destroy callbacks settle retained query references under the shared
-line-bound shutdown guard and cannot open a new application path. Destroying one
-application request never calls channel-wide `ares_cancel()`.
-
-Custom-channel cleanup closes all virtual sockets and drains their inventoried
-owned normal DNS lines while loops, chains, neighboring nodes and pools are live.
-This includes a TCP connection still awaiting Est and a query whose server has
-not answered; cleanup does not wait for either event.
-Each line is detached from its socket before Finish can reenter. A neighbor's
-earlier Finish leaves the owned line logically dead immediately; later channel
-closure only releases the remaining socket/input storage. Drain tolerates either
-neighbor order. These generated normal lines must never be confused with a
-persistent worker packet line. Worker stop releases the quiesced channel allocation;
-main-thread destruction requires every worker slot empty before releasing private
-children, endpoint configuration and the resolver itself.
-
-A downstream Finish on a DNS transport line schedules c-ares processing on its
-owner loop. It can consume already-buffered DNS input and complete live application
-waiters after the transport Finish returns. The line-bound completion guard still
-settles requests whose application line has died.
-
-The same ownership applies to embedded providers and non-Init submissions. Native
-policies keep the worker's shared DNS channel; private direct/chain channels and
-caches belong to one policy provider and worker. TcpUdpConnector's preparation
-helpers borrow its one provider and must not bind its DNS branch or destroy its
-channel independently. All branches participate once in central chain lifecycle
-traversal. Quiesce provider admission and external callback roots before reclaiming
-consumer state; retain chains, worker loops and pools through owned DNS-line drain.
-Raw request completion still settles its caller-owned reference when the caller's
-line is dead or provider quiescence cancels the request. Request abandonment never
-performs channel-wide cancellation of other users.
-
-### UDP send retirement
-
-Incomplete pipe-backed datagram assembly retires only the affected socket. The
-socket owner runs the complete `udpSendBuffer()` assembly and retirement; the
-helper does not transfer ownership. WIO settles the input buffer before closing
-and marks the socket closed before the synchronous close callback, which may
-destroy associated lines or the WIO. Continuations retain their line and check
-its logical life and local association before using local state. They must not
-access a reclaimed WIO. Before notifying the first owner of a failed socket,
-UdpConnector removes the socket from selection, detaches every affected line's
-bindings, invalidates its DNS requests and releases its queued datagrams. This
-also closes send admission for still-live siblings. The worker notifies the
-remaining owners synchronously. A sibling that independently sends Finish during
-an earlier notification clears its pending notification. Source-initiated Finish
-releases that line's bindings and pending datagrams without reflecting Finish.
-Existing bindings on a healthy Draining socket remain usable, while new bindings
-are refused.
-
-The persistent SocketManager endpoint collection owns every static listening
-WIO and UDP side-data allocation exactly once, including shared sockets, listed
-ports, per-port ranges and redirect sockets. Its separately allocated endpoints
-keep WIO userdata and `udpsock_t.owner_slot = &endpoint->listen_io` stable when the
-pointer collection grows. Close each WIO on its owner loop while loop storage is
-alive. Successful earlier binds remain inventoried when a later setup fails;
-failed binds never publish a sharable endpoint. Initialize endpoint userdata and
-UDP side-data before enabling callbacks.
-
-Static UdpListener side-data survives through shutdown and carries an atomic
-retirement gate plus an immutable diagnostic FD snapshot. Socket-owner close
-clears its WIO and listener slot, then queues each worker's authoritative idle
-inventory drain. Queued ingress checks the gate; retired writes never refresh
-idle deadlines. Drain notifications never run inline inside an expiry callback.
-If a notification is refused/canceled, the existing finite idle deadlines (at
-most the current five-minute peer timeout) or normal worker shutdown drain settle
-the lines; no new retry queue, peer, replacement socket or foreign-pool access is
-introduced. UdpListener's natural expiry removes the peer key before upstream
-Finish.
-Worker drain removes the key before invoking the same cleanup. Endpoint metadata,
-scope strings and UDP side-data must outlive queued ingress, writes, cancellation,
-worker-local idle drains and the owned peer lines. Final manager destruction
-releases them only after worker settlement; the existing shutdown ordering is
-the lifetime proof, without a new endpoint reference count. Dynamic endpoints
-remove their value handles and owned normal lines together on socket close;
-quiescence disables the close callback before detaching userdata and leaves line
-drain to the endpoint owner. Persistent packet lines are never destroyed here.
-
-### Per-worker dynamic endpoint inventory
-
-A dynamic UDP endpoint provider keeps an authoritative registry per owner WID.
-Each entry owns its WIO and, after first ingress, its provider-created normal
-line; consumers retain only a value handle, never a `line_t *`. `onQuiesceRequest`
-closes endpoint admission. `onWorkerQuiesce` detaches read callbacks and WIO
-userdata on the owner loop while all drain resources remain alive.
-
-`onWorkerStop` then closes every remaining registry entry through one idempotent
-path: remove it from the registry before callbacks, detach/close its WIO, clear
-the endpoint-to-line link, destroy local line state, send `Finish` away from the
-source, and make the provider-owned normal line logically dead. A stale or
-duplicate value handle is a no-op. The provider must not depend on a wrapper or
-neighbour visiting first, and its final destroy assertion verifies that every
-worker registry is empty.
-
-A dynamic endpoint has at most one live provider-owned line, so its socket close
-can notify that line synchronously after detaching the endpoint. If the neighbor
-sends Finish first, the provider clears the endpoint's line slot and destroys
-that exact line inline. An active endpoint can then accept a later line from the
-same pinned peer.
-
-Endpoint close may synchronously finish adjacent SOCKS UDP remote lines. The
-provider has already removed the endpoint and closed the only initialized
-direction on its client line. Socks5Server detaches all remotes and retains each
-line allocation before the first outward callback. A remote that independently
-receives Finish is destroyed immediately by Socks5Server and skipped by the
-remaining drain. If Socks5Server initiates the client close, it finishes the
-provider direction before notifying the detached remotes. TCP control close
-removes the UDP association before callbacks and closes the provider endpoint
-after settling the control line's outstanding notifications.
-
-Socks5Server remote registries compare the complete original SOCKS address kind,
-bytes and port. Each owned UDP remote holds an immutable key separately from its
-mutable routing context; the client map borrows that key. Publish the key, parent
-reference and map entry before next Init. Detach the exact key/line entry before
-callbacks or freeing the key, and roll back unpublished setup/insertion
-failures without sending Finish into a next side that never received Init.
-Unused line roles keep valid empty queues/maps and do not reserve their backing
-storage. Only control TCP lines allocate a handshake stream at initialization.
-
-ReverseClient keeps every pair it creates in a per-worker owner registry from
-publication until close, including connecting, unused, and active pairs. Its
-shared idle table is only a starvation timeout index; activation removes an item
-from that index without removing ownership. Expiry, adjacent Finish, re-entrant
-Init failure, and worker drain all use one pair-close path that unregisters
-before neighbor callbacks and makes both created lines dead. Worker drain first
-settles idle items, then closes every pair still present in the owner registry.
-
-MuxClient's per-worker owned-parent list is independent of its selection slots:
-retirement from selection never ends parent ownership, including a zero-child
-parent waiting to hand off final encoded output. Worker stop discards that output
-without waiting for Resume and closes every
-owned parent and finishes attached borrowed children toward their source owners.
-Previously detached borrowed children may await a later source-owner Finish, so
-their accounting in the embedded worker-state slots survives worker stop.
-MuxServer's worker-local child idle table inventories every owned child across
-attached and detached states; draining
-that table closes all children before destroying it. Borrowed server parents keep
-valid state until their owners finish them; their outgoing backlog can still own
-queue capacity until parent cleanup. Both Mux nodes use one flag per worker to
-stop opening owned lines and suspend deferred close delivery. Worker Stop drains
-the remaining close notifications and discards residual queues without creating
-protocol payload or flow-control work. Their payload entry points
-also recycle final bytes flushed by neighbours before Finish: closing normal loop
-admission does not suppress those synchronous calls, and a late Open must not
-recreate MuxServer's already-drained child inventory.
-
-Mux parent teardown also destroys the fixed-header input stream, its active head,
-cached bytes and incoming queue charges while the owner pool is alive. Staging
-batches settle locally on refusal; committed batches belong to parent output and
-are discarded by the existing terminal path. No callback occurs during staging.
-
-On Mux parent loss, release or transfer each child queue's charge and detach
-even empty queues from the parent budget before freeing it or invoking neighbours. Account for
-already-paused children under the worker's detached count and charge limits at
-detachment. Discard a rejected backlog immediately, even when its Finish must
-wait. Writable queues awaiting delivery stay charged to the worker. Publish
-detached ownership before the first Payload callback and release each popped
-buffer's charge before handing it off. If the destination pauses during
-delivery, apply the detached limits to the remainder. The worker's pending
-inventory owns delivery independently of its timer, so closed timer admission
-or timer cancellation leaves settlement
-to the child's own Finish or worker Stop. Output remains parent-owned after its
-producer child dies. Already-detached borrowed queues may outlive a worker-stop
-hook, so their worker budgets stay alive until their source owners finish them. Local
-stream/output destruction checks settlement, and final instance destruction preserves its owned-parent,
-child-admission and detached-inventory checks after owner cleanup. Queue charge
-does not imply that recycled private pipes were physically closed.
-
-IdleTable expiration messages temporarily own delivery, not the owner's index.
-If delivery is canceled while the item is still attached, cleanup clears the
-pending marker and restores the item to the expiration heap with its original
-deadline. Cleanup never substitutes for the worker-affine expiration callback.
-Explicit removal, worker detachment, or table destruction leaves the item
-message-owned so cancellation frees it once instead of restoring it. Capacity
-reserved for attached items permits restoration without allocating in cancellation
-cleanup. Draining one worker's inventory must preserve those heap reservations
-for attached items whose expiration messages belong to other workers, even when
-those items are temporarily absent from the heap. Staging and index growth follow
-the fatal heap-allocation policy; they have no OOM retry or rollback path. Item
-creation rejects duplicate keys or unrepresentable index geometry before
-publication and exposes a handle only after both the map and expiration heap own it.
-
-Worker-local and shared idle tables have different shutdown boundaries. Quiesce
-each `local_idle_table_t` timer on its exact owner worker before line drain. An
-owning component drains the entire local table inline and destroys it while that
-worker's loop, callbacks, lines, and pools remain alive. A registry of borrowed
-lines instead remains available until the line owners remove its entries, then
-the empty table is destroyed on that same worker. Tunnel storage order cannot
-prove that a neighboring owner has already drained. Never transfer a local table
-or item handle to another worker. A local natural-expiration callback may extend
-or remove its own active item, and callbacks may manipulate other active items
-under their usual lifetime rules. A local drain callback is terminal for its
-already-detached item and must not refresh or remove it. A natural-expiration
-callback may quiesce its own table. The active dispatch settles that item and stops
-the sweep without rearming the retired timer. Defer draining or destroying the same
-table until the outer expiration or drain dispatch returns.
-For `idle_table_t`, drain each owner WID's active inventory on that WID before
-final shared-table destruction. An item already owned by a posted expiration
-message is detached by owner drain rather than
-called back or freed there; the message callback or cleanup retains delivery and
-table ownership until it settles exactly once.
-
-An orderly shutdown request is not line destruction. A `Finish` handler for an
-owned normal line must still detach producers, destroy line state, and make the
-line logically dead before returning, even when it also requests process
-shutdown.
-
-### Detached paired-stream output
-
-ConnectionFisherClient, HalfDuplexClient, HalfDuplexServer and ReverseServer
-register detached startup or application drains on the worker that owns the
-surviving association. Their 30-second monotonic deadline begins with the
-first orderly source Finish. Transfer of the bounded HalfDuplex waiting upload
-to its service line preserves that deadline. Each node cancels its timers on
-worker quiescence and settles the surviving association during worker stop.
-The resource inventory contains the live destination and its retained buffers,
-without borrowing the finished sender's line state. A detached unmatched
-HalfDuplex upload holds only its validated rendezvous ID and retained bytes.
-
-HalfDuplexServer also inventories pending transport Finish notifications. A
-transport-origin close can reach its own ingress through the HalfDuplexClient's
-other transport, so the server queues that sibling notification on the pairing
-worker. If queuing fails during normal dispatch, an owner-loop timer provides a
-later turn. An independent peer Finish clears the pending association. Worker
-Stop settles any notification still owed after cancellation or admission closes.
-
-### UserController shaping settlement
-
-During orderly stream Finish, UserController borrows the sender's line until its handler returns.
-It cancels asynchronous output and hands queued, eligible bytes to the live neighbor on that line.
-The handler releases the connection and IP reservation once. A closing line has no later shaping timer or fair turn.
-
-During shutdown, quiescence closes shaping admission and detaches timers, continuations and fair turns
-on their owner workers while the AuthenticationClient tables and locks remain available. Line creators
-then drain their normal lines. The controller discards any remaining buffers and prepared slices,
-settles user and client queue charges, and releases its reservations. Final destruction requires empty
-inventories and budgets.
-
-A canceled line continuation is notification only: it may run synchronously, on a foreign thread, or after logical death.
-It must not access owner-only queues, restart a timer or emit callbacks. Owner-worker inventory settlement releases that
-work. Retained reservations reference their unique old runtime, so a removed/recreated numeric user ID cannot receive
-its releases. Same-ID refresh instead moves bucket credit, refill fractions, timestamps and ticket metadata with runtime.
-Config changes settle the old rate to the change time before applying the new capacity; unchanged refresh adds no burst.
-Existing managed lines keep cached drains during ordinary client outage or credential rejection; new-login admission
-retains its separate AuthenticationClient gate. Required local timer/continuation failure closes only the affected line.
-
-### QUIC session ownership and timers
-
-QuicClient/QuicServer confine each QUICHE engine, carrier parser, paired lines and
-alarm root to their shared owner WID and that worker's loop. Their clocks use fresh monotonic time
-for protocol deadlines/RTT, with wall time reserved for certificate/protocol
-uses. A single owner-loop timer tracks the earliest QUIC alarm, readiness,
-delivery-drain or closing/draining deadline with upward millisecond rounding.
-If the pump uses its work quota or a callback stages more work at the end of
-the pump, it queues one owner-local continuation. The next turn can resume
-immediately while the protocol timer continues to track its absolute deadline.
-A synchronous pump that runs first supersedes the pending continuation.
-Partial input never extends the total handshake/stream-opening deadline.
-
-The per-worker session registry inventories the client's owned carrier lines and
-the server's owned service lines, including sessions whose application already
-detached while delivery remains outstanding. Borrowed application/carrier lines
-remain owned by their original sources. Quiescence closes new admission and
-detaches timers and pump continuations on their owner workers before acknowledgment.
-Session retirement cancels both before releasing the context. Worker drain
-aborts outstanding delivery, detaches the session's links before callbacks,
-finishes still-live endpoints and destroys every owned line while chains and
-pools remain available. It does not wait for network acknowledgment. Drain must
-remain correct regardless of whether the borrowed source or this node's worker
-hook runs first.
-
-Final destruction requires no sessions, timers, owned lines or active driver
-references before shared configuration is released. Reentrant application Finish
-detaches that application immediately while an independently retained carrier
-may continue its bounded delivery. A local application Finish or peer FIN releases
-any application hold on carrier reads after detachment, while the live carrier can
-still dispatch normally. The driver holds a reference to that exact carrier during
-Resume, which may reenter to deliver input, finish the carrier or close admission.
-Reentrant carrier Finish aborts the session. An active driver frame defers C++
-engine deletion until it returns safely. No callback or alarm may survive final
-retirement. A temporary line reference never substitutes for logical line ownership
-or keeps a finished borrowed application alive for ACK processing.
-
-### GNS port admission and shutdown
-
-GNS sessions and their lines are confined to their owner workers. The native
-service thread publishes datagrams through synchronized port state. The port
-also handles incoming connection admission and submits wakes to its explicit
-owner worker. The foreign callback paths use the port and its admission gate.
-They never access an association, line, or worker-local buffer pool.
-
-The worker samples fresh monotonic time when a connected GNS session first
-has outstanding bytes and when checking its ACK deadline. Only ACK progress
-renews an active deadline. The session clears it when outstanding bytes reach
-zero. One owner-loop timer tracks the earliest active deadline and periodic
-native status poll. A due one-shot leaves the owner slot before driving the
-session, returns to the slot on successful reset, and leaves reclamation to
-the dispatcher if reset is refused. A refused reset aborts the session.
-
-Each worker closes its own GNS session admission and disarms its session
-timers in `onWorkerQuiesce`. A worker whose event loop fails can reach this hook
-while the shared port gate is still open. Native callbacks can still publish
-to the port's bounded queue. Each submitted wake owns one port reference and
-releases it whether it runs or cancels. If the worker refuses a wake,
-cancellation touches only synchronized port state.
-
-The coordinator closes the shared port gate without waiting in `onQuiesceRequest`.
-The gate covers queue publication through wake submission. Before worker drain,
-`onQuiesceWait` waits for publishers that entered before the gate closed.
-
-Worker drain aborts remaining sessions and retires the exact owned lines while
-workers, chains and pools are live. Detach retires the accept token and discards
-queued port datagrams. The native send callback is detached before the session
-releases its port reference. A queued wake can settle after detach without
-accessing the retired session. The last runtime release stops the shared
-library before reclaiming its callback registry.
-
-## 9. Timers, watchers, and deferred timer reclamation
-
-Owner-local deferrals (`wloop_deferred_t`) are normal callback roots. An admitted
-turn delivers its captured finite batch without resampling a stop request
-between records. Records added by a callback remain queued for a later turn.
-Effective quiescence at the next checkpoint leaves that unstarted work for
-cancellation or cleanup. Losing a registered wake reader also leaves unstarted
-records queued and reports a backend failure while admission is open.
-Component worker Quiesce can cancel its wakeups. After component Quiesce and
-worker-message cleanup, `wloopQuiesceNormalWork()` unlinks any remaining deferred
-records without calling user code. The underlying inventories remain valid for Drain/Stop,
-which settle outstanding line, session and buffer obligations. This applies
-also to rollback and backend failure. Loop destruction unlinks residual
-records and never runs their callbacks. Keep the record storage valid until
-it is canceled or unlinked, and cancel explicitly before independent
-association destruction.
-
-Timer and idle add, timer reset, and normal watcher registration check the
-stable owner phase before changing state. A concurrent request leaves them
-admissible until the next checkpoint. After effective quiescence, refusal leaves
-the timer or watcher state unchanged. High-level I/O callers still settle their owned
-descriptor or buffer on refusal. Owner quiescence suppresses unstarted callbacks
-and retains the handles its cleanup paths still need.
-
-Use `wtimerAddDeadline(loop, cb, delay_ms)` for a one-shot that must give its
-caller the full positive delay. It measures from a fresh monotonic clock reading
-when armed. A successful `wtimerReset()` on that timer measures from the reset
-call, retaining the minimum delay even inside a long callback. Dispatch may be
-late when the worker is busy. Timed worker messages and the TlsServer handshake
-deadline use this API. For maintenance work, `wtimerAdd()` retains its existing
-coalescing behavior. Intervals of at least one second divisible by 100 ms can
-become due up to 100 ms early.
-
-A due or overdue timer selects a zero-timeout poll whenever the loop has poll
-work, including outstanding IOCP operations. It must not bypass descriptor
-discovery: repeating timers are rescheduled before their callbacks, so finite
-callbacks that outlast their interval can leave a timer overdue on every turn.
-Ready sockets and worker-message wakes still receive a polling opportunity;
-callback priority and the two turn-admission checkpoints govern dispatch. With
-no poll work, a due timer must not introduce a positive sleep.
-
-AuthenticationClient owns its worker-0 normal control line. Positive reconnect
-requests preserve the first monotonic due time; zero-delay retries use force-queued
-work, with a mutex-protected pending latch published before submission and settled
-once by run or cancellation. Cancellation touches only independently protected
-tunnel state and never restarts work. An independent timer tracks the earliest
-outstanding request even when optional ping/pull/push jobs are disabled. Quiescence
-detaches all timer roots; Stop drains the owned line before final state reclamation.
-Nonterminal stats-push refusal adds a monotonic not-before deadline of at least 30 seconds, honoring a larger
-configured reconnect interval. The reconnect timer owns the due retry even with all intervals zero; opening a line,
-first-use work, explicit requests and Resume cannot bypass it. Session success retains refusal state until the
-immutable batch receives its matching ACK. Paused writes and this deadline do not rearm the short progress timer.
-Transport/session clearing preserves its unresolved immutable usage batch and outstanding relative catch-up debt. The
-client replays that batch before the reconnect pull. Authentication and ACK request
-a full refresh. If a non-accounting refresh fails after a usable table was installed,
-new batches may use that unchanged active/baseline pair between backed-off traversal
-attempts; no batch starts during an active traversal. Due pull retries still receive
-execution under continuing traffic. Initial synchronization remains mandatory.
-After the reconnect replay/required-refresh barrier, capture owed relative deltas and unacknowledged observations
-through that refresh, then drain a finite pass in bounded batches with requested post-ACK pulls. Never retain a rebased
-aggregate as an absolute recovery target. Keep captured relative debt until matching ACK even when saturation hides
-it in the rebased visible counters. Traffic after the cut follows configured online pushing/first-use triggers.
-Disconnect retains both the immutable batch and outstanding relative debt. After the next replay/refresh, merge retained
-debt with visible unacknowledged deltas without adding their overlap twice. Missing accounts retain orphan obligations,
-which are excluded from runnable batches and reattach if the same durable ID returns. Ledger-capacity refusal preserves
-all obligations. Orphan evidence retains local first-use origin and elapsed age, so a later return does not restart
-expiry. Continuous account presence migrates its handle-generation floor; removal and reappearance reject older
-handles without letting their cleanup decrement new reservations. A verified server proof that a missing-account batch did not commit may release the immutable attempt
-and reuse its sequence, but consumes no debt or checkpoint. Only matching ACK consumes represented debt;
-final tunnel destruction releases its RAM storage without guaranteeing delivery. A nonzero
-worker-0 progress timer continues recovery with optional jobs disabled, yields between batches and retries recoverable
-snapshot/send refusals. Every accepted nonfinal user page schedules this continuation before requesting the next page,
-so a synchronous adjacent peer cannot import a whole traversal in one response drain. Resume and explicit demand
-respect the published continuation. The last data page may validate immediately because validation imports no new rows. Retained-debt capture budget refusal preserves its work and uses a monotonic retry delay of at
-least one second; unchanged capacity must not create a one-millisecond wakeup loop.
-If required scheduling cannot be established during normal operation, request orderly shutdown.
-Admission refusal after the owner loop has begun quiescence is expected: never escalate a successful shutdown or rearm work.
-Quiescence cancels this
-root without rearming; Stop drains the owned line before the arrays/table/locks are reclaimed.
-Cached new admission survives ordinary outages after initial valid table/clock synchronization, while explicit
-credential rejection is sticky until validated authorization. Existing connections continue cached enforcement and
-accounting. First-use observations, local origins/elapsed age and ACK markers survive session clearing and table
-migration; they are never reset to make reconnect succeed.
-An empty batch attempt still allows an ordinary queued pull to proceed. The
-authenticated server identity's last epoch/sequence/digest checkpoint outlives
-session expiry/replacement; lost continuity stops automatic synchronization rather
-than discarding or relabeling an uncertain batch. Both accounting owners are runtime
-state, with no crash/restart recovery guarantee. An ACK means acceptance in server
-memory, not a disk save. Periodic/final database saving does not persist producer
-checkpoints; client restart may lose unreported usage, and server restart loses
-retry checkpoints and may lose acknowledged usage since its last successful save.
-Shutdown does not guarantee final usage delivery. Preserve continuity refusal for
-an uncertain batch instead of replaying it into a new checkpoint.
-
-Failed complete synchronization has a process-local streak and monotonic not-before deadline. The first ordinary
-connection failure retains the configured retry interval, including force-queued zero. Further failures start at
-`max(reconnect-interval-ms,1000)`, double to `max(base,60000)` and add bounded jitter up to one quarter of the computed
-delay. The effective deadline is the maximum of all retry constraints, including stats refusal. Direct requests,
-opening, first use, Resume and periodic timers recheck it; a dedicated retry wakeup works with optional intervals zero.
-Successful Session/Pong/intermediate page never resets that streak. Only complete validated installation resets it.
-Do not extend deadlines on traffic or poll a short progress timer while blocked/paused. Status exposes fixed categories
-and remaining delay without remote error text.
-
-A paged traversal owns staging and clock ranges independently of a pending page. Each page/final validation retains
-its own absolute request deadline; progress does not extend it. Disconnect/stale cursor/malformed page/limit/timeout
-releases staging while retaining the active cache and immutable accounting owners. Quiescence closes request admission,
-cancels published timers/messages and stops page work. Owner-worker Stop settles the owned normal control line; final
-instance cleanup releases remaining staging only after callback/message roots have settled. Foreign cancellation
-callbacks never access worker-only page state or restart synchronization.
-
-A pending NIO remains allocated through dispatch even when a callback calls
-`wioFree()`. Close releases its owned descriptor and detaches its array slot;
-the pending-list release recycles the WIO through its pool. Loop cleanup also
-releases pending NIO membership, reclaiming detached destroyed WIOs before
-their pools are torn down.
-
-A pending allocation keeps its original descriptor identity and loop until this
-release. Descriptor-number reuse retires a closed pending NIO and allocates a
-fresh WIO; detach/attach rejects pending objects. These rules preserve stale
-event suppression without clearing the flag that protects allocation lifetime.
-
-Component timers and watchers are worker-affine. A component with independent
-admission closes that gate in `onQuiesceRequest`. In `onWorkerQuiesce`, the owner
-worker detaches the component's published timers and watchers where its lifecycle
-requires it.
-
-MuxClient embeds a trailing worker-state array in its checked tunnel allocation.
-Each slot holds its selectable timer/counter parent, owned-parent inventory,
-detached-child accounting, quiescence gate, and a local keepalive table. The first
-eligible parent transport Est tries to create that table on the owner worker.
-Timer refusal leaves the established parent in its inventory without a new ping
-item. An established selectable parent with admitted keepalive has a recurring
-ping item and a separate reply-deadline item only while awaiting Pong. Each expiry
-callback retains its exact parent across reentrant retirement or payload delivery.
-Closing a sibling removes its items before the heap visits it; no saved sibling
-pointer remains to inspect afterward.
-
-The first probe waits one `ping-interval` after transport Est. Waiting does not
-stall the parent or start a reply deadline. New probes wait for unpaused output,
-an idle pump and an empty FIFO. A due unsent probe retries after 1000 ms without
-moving its due timestamp, allocating a frame, or starting a reply deadline;
-missed wakeups coalesce. Probe state and its independent deadline item are
-published before direct forwarding because a matching reply or Finish may arrive
-inline. A matching Pong cancels only the deadline item. Unanswered discovery
-expires without suspicion or retirement, then permits another due probe. Once
-peer support is confirmed, deadline expiry retires occupied parents or closes
-idle parents, including during Pause. A full retirement quota leaves the parent
-selectable and retries the deadline item after 1000 ms, preserving the original
-probe time and suspicion. The table's approximately one-second wakeup precision
-also applies when configured intervals or tolerance are shorter.
-
-Selection retirement removes both items but preserves parent ownership and
-outstanding-token state. A late matching Pong can restore an unretired selectable
-parent; retirement never returns it to selection. Replacement creation remains
-a new-child selection action. Watchdog-retired parents close after their last
-child leaves without waiting for blocked final output. Worker quiescence closes
-admission and stops the table before any owner drain. Worker Stop drains the
-separate owned-parent inventory including retired parents, then destroys the
-empty table on that worker. Final destruction requires empty ownership and
-detached accounting, and no table. MuxServer responds through the bounded parent
-FIFO and obeys Pause, creating no health timer or child for a Ping.
-
-Each KeepAliveClient instance embeds a trailing worker-state array in its tunnel
-allocation, sized once at construction for the fixed event-worker count. Each
-slot contains a local idle table, a borrowed-line count, and its quiescence gate.
-The first transport Est on that worker creates the table while timer admission
-is open. A synchronous cleanup callback can reach Est after effective timer
-admission closes. Record establishment and forward Est in that case, leaving timer cleanup to
-quiescence and line cleanup to the owner drain. Table installation refusal with
-normal admission still open is fatal. The table holds one recurring ping item
-for each line with admitted ping work and a separate deadline item only while
-sensitive mode awaits a pong. Item keys use the addresses of their distinct
-owner handle slots. No deadline-shortening
-API, shared registry mutex, line-list scan, or snapshot allocation is needed.
-Ping callbacks retain their exact line across payload delivery; reentrant Finish
-removes either the current item or a sibling item before the heap visits it.
-Worker quiescence stops expiry and closes table admission, preserving active
-handles for owner drain. The last borrowed line releases the quiesced table on
-its worker; final instance destruction requires zero borrowed lines and no table
-in every slot. There are no per-line timer roots. Both modes schedule the first
-ping one `ping-interval`
-after downstream transport Est, without blocking application traffic. Repeated
-Est does not reset the schedule. Its optional reply watchdog starts only when a
-ping is sent, publishing one outstanding ping and its monotonic deadline before
-the payload callback, and acknowledges only an empty pong on that exact line.
-The deadline item expires independently of the ping schedule. A valid pong removes
-only its deadline item. Timeout destroys local state before
-finishing upstream and then a still-live downstream owner. It never destroys or
-recreates the borrowed line. Either directional Pause leaves timer checks and
-elapsed reply deadlines running; expiry does not require Resume. Due probes may
-send during Pause. An active encoder or an outstanding pong still defers a probe,
-retaining one due timestamp rather than queued frames. A blocked ping item retries
-after one second without extending the outstanding reply deadline. Idle-table checks may deliver a new
-earlier deadline about one second late; subsecond wakeup precision is not required.
-Both KeepAlive nodes send Pong replies directly during parsing, including during
-Pause. The decoder serializes nested input under its existing bounds and holds
-exact-line references across callbacks. Default Pause/Resume callbacks relay
-every notification; Finish stops parsing and discards retained input.
-Finish also clears the pending ping wait, worker quiescence
-detaches the timer, and owners drain lines before final registry destruction.
-
-Elapsed-time deadlines can use `wloopNowMonotonicMS(loop)`, the loop's cached
-high-resolution clock converted to milliseconds. The getter does not refresh
-time: it reflects the latest `wloopUpdateTime()` and can lag during a long
-callback. Read it only on the loop's owning thread. For line-bound work, obtain
-the loop with `getWorkerLoop(lineGetWID(line))`; event callbacks can use their
-supplied loop. `wloopNowMS()` follows wall-clock adjustments and is a different
-clock domain. Keep timestamp writes and deadline comparisons in one domain.
-Tests that invoke callbacks without running the loop must advance its cached
-clock explicitly.
-
-`EnetCommon` passes the owner loop's monotonic milliseconds to the vendored
-ENet driver. Peer timeout and ping settings are limited to 43,200,000 ms
-(12 hours), half ENet's time-comparison window. WaterWall rejects larger JSON
-values; native ENet setters clamp them and preserve zero-as-default. The
-deadline for each outstanding reliable command starts at its first transmission.
-Each protocol service pass checks the oldest of those deadlines, including
-commands awaiting retransmission. Acknowledging another command preserves the
-original deadline. Empty input and carrier datagrams above 4,096 bytes are
-discarded before queue admission, preserving the armed service deadline.
-Active protocol work requests service every 10 ms. Idle peers wait for their
-ping deadline. Scheduling delay still
-applies, and these bounds do not support indefinitely suspended event loops.
-The session's server-connect and close-drain deadlines use separate 64-bit
-arithmetic; the close-drain setting retains its existing range.
-
-`wloopUpdateTime()` compares complete millisecond wall-clock timestamps and
-adjusts the wall-clock offset only when their difference reaches 1,000 ms in
-either direction. Crossing a second boundary alone does not trigger a correction.
-The cached seconds value is derived from the combined milliseconds before
-division, preserving that boundary. Real system-clock changes can still move the
-wall-clock cache backward; the cached monotonic clock is unaffected.
-
-Both idle-table implementations follow this coarse timing contract. Shared-table
-operations read the executing worker's own loop cache, including the receiving
-owner's expiration recheck; they never borrow the table timer owner's cache from
-another thread.
-
-`wloopNowLoopRunTime(loop)` exposes the same cached monotonic timestamp in
-microseconds; despite its name, it is not elapsed time since loop creation.
-TrojanClient, VlessClient and VmessClient use it for their first-payload deadlines to preserve
-microsecond precision. Ping6Client and Ping6Server use the millisecond getter
-for reply-ID idle bookkeeping. The shared generator ignores older worker timestamps.
-Do not substitute cached time for fresh measurements, precise pacing within a
-callback, or authentication expiry checks shared across threads. Code running
-outside event workers, including startup, retains a thread-independent clock
-source and must not read another worker's loop cache. lwIP runs on owner workers
-but retains its fresh monotonic `sys_now()` clock for protocol deadline arithmetic.
-
-Timers that generate protocol output or release delayed work follow their exact
-node's [flow-control role](./part2-lines-and-callbacks.mdx#flow-control-roles-and-admission).
-Ordinary middle nodes may submit due output during advisory Pause without a
-consumer-pause gate. Preserve FIFO, protocol readiness and hard retained-storage
-limits. A protocol reply deadline started on submission may therefore include
-time spent in a receiving adapter's queue. Adapters, exact-line heads/tails and
-SpeedLimit retain their producer-control responsibilities. All roles stop on
-Finish, logical death or quiescence, and owner cleanup cancels remaining timer
-roots.
-
-TrojanClient, VlessClient and VmessClient embed `first_payload_window_t` from
-`Internals/ProxyClientCommon`. Its timer and operations belong to the exact direct
-TCP or owned UDP carrier line's event worker; the helper owns no line and adds no
-line inventory. Hold temporary references across next Init and revalidate the
-exact line, the client state and any UDP association after it returns. If the
-request remains unsent, start and arm the window on that direct TCP or carrier
-line. `firstPayloadWindowStart()` records the absolute deadline using cached
-owner-loop microseconds. Est forwarding and mapping are independent of this window.
-
-`firstPayloadWindowArm()` returns due, armed or arm-failed without invoking the
-owner callback. An elapsed deadline, including zero timeout, latches due without
-allocating a timer. Early expiry rounds the remaining microseconds up to
-milliseconds and resets the same timer against the original deadline. Expiry
-notification distinguishes due from rearm failure; initial arm refusal and later
-reset refusal both cause the node to close its affected association. The helper
-clears its timer slot before either notification and touches neither window nor
-owner afterwards, because the callback may destroy both. On reset refusal it
-neither retains nor deletes the executing one-shot; pending dispatch reclaims it.
-
-Due remains latched until cancellation, including while an owned UDP carrier is
-paused. Cancellation clears due even when no timer remains and is safe for a
-zero-initialized window or from its notification callback. Direct TCP due output
-follows its ordinary-middle advisory-Pause role; an idle owned UDP carrier waits
-for Resume of that exact carrier. Nodes retain dispatch/closing gates and request
-encoding. Before request commitment, discarding local input without closing the
-line does not cancel the idle obligation.
-
-Request commitment and every line teardown cancel the first-payload timer on its
-owner worker. No separate response-wait timer is created for silent backends. Normal
-dispatch admission prevents emissions and new associations after quiescence; generic
-loop timer quiescence preserves deferred timer storage until source-owner drain can
-delete its published handle. Drain borrowed application lines and dependent owned
-carriers while tunnel state, helpers and pools remain alive. Detach associations,
-settle queues and erase VMess session keys before zeroing line state; an owned carrier's
-Finish returns with that exact line logically dead. No client-wide autonomous line
-inventory or authentication pump is required.
-
-StreamFragmenter's one per-line timer can represent initial ClientHello assembly.
-That deadline may run before Est or during advisory Pause; expiry makes original
-bytes ready in its FIFO. Its optional startup Est wait and FIFO order still apply,
-but due output does not wait for Resume. Finish discards the candidate and
-detaches the timer without replay. Once shaping and all retained work settle,
-the timer is gone and the node destroys and zeros its line state before permanent
-bypass.
-
-The process-global resource sampler follows this order on worker 0: stop its
-periodic timer during worker quiescence, then allow the last published snapshot
-to age stale naturally before global-state destruction. Worker-local idle tables
-are likewise quiesced before their callbacks' reachable tunnel or line state is
-drained; owner-worker stop removes remaining items and destroys the empty table.
-
-Generic loop quiescence deactivates any remaining timer and clears its callback
-and userdata. The allocation is kept on a loop-owned deferred list because line
-state may still contain the timer pointer and delete it during the subsequent
-owner-line drain. `wtimerDelete()` recognizes that state and performs the final
-free exactly once. Loop destruction frees only residual deferred timers after
-drain.
-
-Use `wtimerDeleteAndClear(&slot)` on the owner worker to cancel a timer held in
-a nullable slot. The helper clears the slot and timer userdata before deletion.
-When a due one-shot finishes without a successful reset, its callback clears the
-owner slot and lets pending dispatch reclaim the timer.
-
-HttpClient's HTTP/2-capable carriers own a similar per-carrier drain timer and
-remain registered in their owner-worker inventory after the application detaches.
-Effective loop quiescence closes future timer admission and detaches timer roots.
-HttpClient's owner-worker stop closes its local carrier gate and every retained
-carrier without waiting for the graceful upload deadline. Destroy cancels any
-retained timer handle before freeing HTTP state and removes the inventory entry
-before terminal callbacks.
-A real carrier Finish returns with its owned line dead.
-
-HttpServer's HTTP/2 response-drain deadline is one such per-line owner-loop timer.
-The first service-side Finish starts its fixed deadline; response progress never
-rearms it for a new full allowance. Fresh monotonic checks between outgoing
-HTTP/2 frames observe expiry even during a long synchronous final-output callback.
-Ordinary completion, carrier Finish and stream cancellation detach the timer
-before releasing HTTP state. Shutdown
-quiesces timer callbacks and source-owner drain aborts remaining HTTP output
-without waiting for the graceful deadline or preserving a borrowed line's life.
-
-TCP adapters may start [detached socket linger](./reference/line-protocols.mdx#tcp-socket-close-lingering)
-on Finish according to the node setting and fallback policy. The context holds
-the socket, the adapter's owner-worker idle table and its deadline state. Do not
-start it after adapter stop or loop quiescence. The idle-table item
-keeps an accepted socket in the adapter's shutdown inventory. Owner-worker stop
-expires that item and frees the socket without waiting for graceful deadlines;
-the socket close callback removes any remaining item and frees the context before
-the idle table is destroyed.
-
-A due one-shot is marked for reclamation before its callback runs. A successful
-`wtimerReset()` revives it. If self-rearm is refused, the callback clears every
-authoritative owner slot and settles represented work, then returns without
-deleting or retaining the executing timer; pending-event release performs the
-single reclamation. This differs from a callback suppressed by quiescence, whose
-allocation remains available for owner-worker cleanup.
-
-Resetting a pending timer suppresses its old expiration without clearing the
-pending lifetime reference. The dispatcher may still hold the current or next
-timer pointer. Deleting after a successful reset is safe, including from the
-timer's own callback: allocation release waits until dispatch settles that
-reference. If the timer is kept, its replacement schedule remains active and its
-callback can run at the new deadline. Quiescence and raw loop cleanup settle the
-same reference before reclaiming or retaining the timer for owner cleanup.
-
-IOCP quiescence suppresses user callbacks. Kernel operation records remain alive
-until canceled completions retire, and WIO memory is reclaimed after those
-references have drained. A wake receive keeps its byte in the native record so
-startup can prepare the control watcher without borrowing a worker-local buffer.
-
-For TCP producer backpressure, use `wioPauseTcpRead()` and resume with
-`wioRead()`. On IOCP the one outstanding receive can finish while paused.
-The WIO retains its bytes or EOF until Resume and delivers it through the
-owner loop before posting another receive. Destructive `wioReadStop()`,
-socket close and shutdown release that receive during teardown.
-
-## 10. External devices and lwIP
-
-Reader activation belongs in a startup callback after construction, with worker
-bootstrap queued before delivery can be posted. See [Part 4's startup ordering and
-foreign-thread reader rules](./part4-packet-tunnels.mdx#external-readers-and-packet-startup).
-
-TUN, raw, and capture devices split stop into request and wait operations. The
-request phase closes local delivery/rearm admission and signals external readers
-without joining. The wait phase joins or quiesces external callback roots while
-device and tunnel state remain valid. Final stop releases remaining interface,
-writer, route, DNS, and platform resources after worker line drain.
-
-Linux Capture prepares inactive NFQUEUE readers before installing rules. While
-its rules are installed, the coordinator services bounded receive/verdict batches
-with NF_ACCEPT. Multiqueue startup allocates the complete selector ledger,
-creates all private chains, populates child rules before parents, and publishes
-guarded PREROUTING entries only after the whole tree is ready. After every entry
-succeeds, capture activates and queues reader activation behind worker packet
-Init. During later startup commands, while workers remain gated, coordinator service uses NF_DROP and posts detached
-packets through the bounded session FIFO without invoking tunnel callbacks.
-During normal operation, each Netlink descriptor has one worker
-owner. Stop closes reader/session admission; owner quiescence detaches WIOs and
-verdict timers. BringDown waits for admitted callbacks and detached watchers
-before reclaiming native ownership on the coordinator. Every retained receive
-batch moves with that handoff. Unsent verdicts become NF_ACCEPT and their buffers
-must never be published. Already-sent DROP records must not receive another
-verdict; their unpublished buffers are discarded, while already-dispatched
-packets follow ordinary ownership. The coordinator's scalar residual reads and
-the worker's batch reads share the same retained-record settlement path.
-
-Each Capture lane privately owns its unsubmitted ordinary collector and pending
-fragment result, including a zero-output fragment barrier. Their cursors separate
-unconsumed pointers from buffers already transferred to a FIFO message. Closing
-admission does not publish this private remainder. The current exclusive owner,
-or the coordinator after admitted readers and owner watchers have quiesced,
-discards it with detached destruction and resets the cursors, byte/charge totals,
-scalar retry state, and barrier. This retirement precedes inactive NF_ACCEPT
-service. Those private packets already committed DROP and owe no further
-verdict. Accepted messages retain their own buffers, stored charges, and session
-references independently of this lane cleanup.
-
-Only after this handoff may supervised rule cleanup pump the queues. For one
-receive queue, remove the owned NFQUEUE rules directly from raw PREROUTING.
-For multiple queues, reconcile and remove every entry jump before touching the
-private selector graph. Any present or uncertain entry retains the entire graph.
-Delete exact internal rules in ancestor-before-descendant order; any present or
-uncertain rule retains all chains and the unprocessed remainder for bounded
-retry. Once all owned rules are confirmed absent, attempt deletion of each
-confirmed-owned empty chain independently. A busy or uncertain chain retains its
-ledger state without blocking deletion of other confirmed-owned chains; any
-unresolved object still blocks fallback and restart. An inspection that cannot
-establish absence preserves uncertainty. Never flush foreign contents. Settle
-residual packets within the device packet/time bounds and close descriptors even
-when firewall cleanup fails.
-Capture owns no incoming NOTRACK rules. Every unresolved entry, internal rule
-and chain retains its ownership record after descriptors close. An unresolved
-empty chain still blocks single-queue fallback and object restart; a same-named
-empty chain does not prove ownership after uncertain creation. Final destruction
-reports unresolved external state before freeing the local ledger. Closed
-queues make remaining queue-bypass rules accept into later tables. Early accepted input can reach
-conntrack, while remaining rules in the queued table are skipped. A failed verdict or drain is reported and closes the queue rather
-than leaving a bound queue without a reader. Session/generation references make
-late worker notifications inert after stop, restart or device destruction.
-
-`procRunArgvWithDeadline()` supports an optional bounded nonblocking parent-thread
-progress callback. With it, quiet-output poll waits are sliced at 5 ms and child
-reaping/termination grace also service progress. The original absolute command
-deadline remains authoritative. Each Linux Capture reader generation also
-registers a caller-owned progress record on its lifecycle coordinator thread.
-Every supervised command services
-these records, including another device's cleanup and commands without an
-explicit progress callback. POSIX `execCmd()` also services registered progress
-while waiting for user scripts, retaining their existing unlimited duration.
-Capture residual drains service the registry between their own bounded passes. After all owner watchers detach, a device can reclaim
-coordinator ownership for acceptance before its own sequential QuiesceWait hook
-runs. This keeps all still-bound queues serviced during intervening cleanup.
-The generation unregisters before its device is freed; late worker tokens retain
-no command registration. Registration, BringUp, BringDown and destruction share
-the same coordinator thread.
-
-Registered Capture progress skips active worker-owned queues. During startup,
-`workers_run_flag == false` provides the separate exclusive-context proof that
-queued worker activation has not begun. Coordinator service follows capture
-admission: inactive devices accept, while activated devices drop and queue
-packets for later worker delivery. A full session FIFO stops native reads until
-capacity returns. Scalar coordinator receive service attempts to flush ready
-ordinary input immediately and does not aggregate it across progress passes;
-one fragment result can use fitting grouped prefixes. It opens no worker burst
-scope. Otherwise closed/quiesced reader admission and zero attached watchers
-prove the handoff. Progress must never race worker reads, borrow their pools,
-or invoke callbacks through the tunnel chain.
-
-On Linux and BSD, built-in TUN configuration commands use the deadline-aware
-process supervisor (7-second command deadline, 250-ms termination grace, 64-KiB
-stdout cap). Route and Linux DNS cleanup retain an unresolved record when a
-supervised mutation may have taken effect but ownership cannot be proved. Such a
-record makes cleanup fail visibly; it does not authorize deleting potentially
-pre-existing host configuration. The limits apply per command, not to the whole
-shutdown sequence or user-configured scripts. Attached Linux interfaces capture
-systemd-resolved's structured `DNSEx` and `Domains` properties using supervised
-`busctl` commands before mutation. The lifecycle-owned snapshot preserves ordered
-servers/domains, IPv6 addresses, ports and server names. Each attempted field
-mutation retains its own pending restoration, including failed or timed-out
-commands. Cleanup compares the current value with the captured baseline and the
-requested value, restores only a still-matching changed field, and reads back
-uncertain restoration. Unreadable or conflicting state remains visibly pending;
-one failed field does not prevent cleanup of the other. Attached-interface
-cleanup never invokes link-wide `revert` or changes unrelated resolver properties.
-The saved link index is checked before reads and writes. Final device destruction
-releases snapshot storage after the policy owner's bounded cleanup attempts.
-Per-interface configuration must be serialized with other network managers:
-D-Bus read/compare/write does not provide a cross-process atomic transaction.
-
-Every TUN backend calls `deviceReaderSessionEndRequest()` in the request phase
-and defers `deviceReaderSessionEndWait()` to BringDown. Linux closes its reader
-generation and capacity-notification admission, and each owner detaches its WIO
-in `onWorkerQuiesce`. BringDown waits for admitted reads and detached watchers
-before retiring pending records. Refcounted queued tokens can outlive the device;
-a closed generation permits only token settlement, never device access. Required
-runtime resume/stop notification failure must not silently strand a disabled
-reader or an attached watcher.
-
-Windows closes receive/rearm admission, disables its one-shot thread-pool wait,
-waits for admitted worker receives, disables the wait again to settle a concurrent
-rearm, and quiesces native callbacks before ending Wintun. Queued notifications
-retain only the closed reader generation. The session owns its read event; the
-backend must not close that event separately. Its separate stop event also serves
-DNS command cancellation and remains alive through those operations.
-
-Darwin/BSD stop pipes remain nonblocking and close-on-exec. Their reader must
-join before pool ownership reset and fragment retirement. Every backend closes
-worker-output admission in the same request phase and settles admitted writes
-before native resources close. `Down` is published only after required ownership
-is gone.
-
-Linux receive scratch belongs exclusively to each queue's worker. Segment work
-reserves input storage, work context and its output allowance before transferring
-scratch to the destination FIFO. Each non-segment offload work item, including
-assured input, copies the compact IP packet, reserves one slot without an output allowance,
-and leaves scratch with the reader. A reader waiting for capacity retains its
-unsubmitted ordinary packets or pending offload record and returns to the event
-loop. Stop discards this private input after receive roots quiesce. Shared fragment
-storage uses detached allocations under its mutex and retains one device-wide set of limits.
-
-Ordinary batches, checksum work and GSO work share each worker's session FIFO
-in both offload modes. Before each ordinary packet, the drain enters the session
-delivery gate and compares the message's saved generation with the session's
-current generation. The message and token keep storage alive between packets.
-Only a matching generation under the gate permits device or tunnel access.
-Advance the consumed cursor before handing the packet to its callback, release
-its exact stored allocation charge once, and leave the gate after that packet.
-A closed gate or stale generation sends the packet directly to cleanup. EndWait
-waits for the already-admitted callback. A reopened session rejects packets
-from the previous generation.
-
-A loop stop request lets an admitted drain finish its bounded quantum. The drain
-ends its packet-batch scope before scheduling a continuation for any remaining
-FIFO entries. The next loop checkpoint can close admission, and worker-message
-cancellation then settles pending work. Scheduling can also cancel the token
-synchronously and consume its reference. One packet-batch scope covers the
-ordinary packets and completed work entries in each quantum.
-
-A GSO step keeps the delivery gate around its bounded allocation, segmentation,
-checksum completion, and output delivery. Its generation and reservation checks
-apply to that step; its unfinished aggregate remains the FIFO head for a later
-callback. Completed small entries share the callback's remaining packet/byte
-budget. Credits remain charged through each segment's delivery and are released
-once when the work finishes or is discarded. Refusal or cancellation destroys
-owned input and work storage and settles credits without device access, normal
-delivery, or borrowing a buffer pool, including on a foreign thread.
-
-Ordinary unfragmented TCP/UDP checksum work uses the same FIFO work admission,
-generation check and delivery gate. It copies only its compact packet and retains
-the validated checksum plan independently of reader scratch. Completion runs on
-the destination worker before publication; cancelled or stale work only destroys
-its private packet/context and settles its reservation.
-
-BSD and Darwin external readers configure their 8 MiB allocation-charge and
-1,024-packet budget and ordered worker FIFO before opening a generation or
-allocating message records. Full-queue input drops without waiting for its own
-credits; stop joins the reader before retiring its pool.
-
-Reader-session internals retain one lifetime owner: `device_reader_session.c`
-coordinates generation, admission and final reference release;
-`device_reader_budget.c` owns reservations and capacity notification;
-`device_reader_dispatch.c` owns message settlement and ordered FIFO continuations.
-Their shared private message/queue representation adds no independent lifetime.
-The final session reference releases dispatch storage, fragment storage, the
-message allocator, and then the capacity notifier in that order. Budget layout
-configuration still precedes the first message-pool allocation.
-
-A scheduled FIFO token holds a reader-session reference through continuation
-or cancellation. The queue and capacity event therefore survive late cleanup
-after device teardown. An ordinary message owns its unconsumed buffer suffix and
-the stored charge for each pointer; cleanup settles only that suffix, returns
-the message record once, and releases its session reference once. The scheduled
-token owns a separate session reference. Retained old-generation work cannot
-deliver into a reopened generation. A failed join retains everything the reader
-may still access; it never forces cleanup of storage reachable by a live reader.
-
-Device delivery uses local generation/session gates. A producer entering before
-gate closure may finish; a later entrant is refused and releases its retained
-ownership. An old reader generation is quiesced (and external reader threads joined) before
-restart opens a new one.
-TUN and raw devices own bounded per-worker output FIFOs. Their published
-writer generation is detached before admission closes. Native writes hold that
-generation's operation gate; close waits for them without serializing writes
-against one another. After admitted callbacks and pending native operations
-retire, queued buffers are destroyed and the native device/session can close. Late callbacks or cancellation retain only a
-generation reference and cannot write into a reopened device or access reclaimed
-device state. Cancellation never borrows an event worker's pool. Destroy still
-requires external producer contexts to have quiesced.
-
-Raw Linux output retains an active batch and its unsent suffix across worker
-callbacks. Each native callback attempts at most one `sendmmsg()`. `EINTR` yields
-through an ordinary worker message; `EAGAIN` schedules one 1 ms retry that checks
-`poll(POLLOUT, 0)` before sending. Lack of readiness schedules another timed
-callback; terminal readiness failures publish device failure. None of these
-callbacks blocks the event loop. Closing the writer generation makes pending
-retry tokens inert, and the coordinator discards their retained buffers after
-admitted callbacks finish. NOTRACK removal follows this settlement.
-
-The Windows raw backend uses overlapped WinDivert writes with a one-shot native
-completion notification. The notification only posts to the recorded worker;
-that worker reads completion results and recycles finished buffers. Stop first
-closes writer admission and waits for admitted callbacks, then disables and
-quiesces completion notifications and cancels/completes outstanding native
-operations. Only afterward may the helper destroy queued buffers or close the
-WinDivert handle. Cancellation is not evidence that the kernel has released its
-buffer. These native roots require no dedicated application writer thread.
-
-Device fragment storage is session-local. Close admission, wait for admitted
-delivery, quiesce worker producers or join external readers, reset exclusive pool
-ownership where applicable, and retire assembly or staged buffers before reopening. No incomplete assembly crosses generations.
-Pool retirement detaches its pointer before delayed queue cleanup can release the
-last session reference. EndWait waits for admitted delivery roots only; packets
-already handed downstream carry no device receipt and follow ordinary packet
-ownership. See Part 4 for policy, expiry and resource limits.
-
-Every failed join retains the native handle and resources the thread can access.
-Destroying them underneath a potentially live thread is never an orderly fallback.
-
-Worker-engine slot initialization and lazy engine control allocation use the
-WaterWall allocator. Heap exhaustion terminates at that boundary; engine lookup
-still refuses unavailable runtime, foreign ownership or closed admission. Bounded
-lwIP packet/protocol pools retain their ordinary exhaustion results.
-
-After stack work, the engine recomputes its next deadline and advances the owner
-wakeup only when needed. It preserves an existing earlier or already-pending
-wakeup; repeated packet input must not postpone due protocol work indefinitely.
-Due dispatch remains bounded and yields back to the loop.
-
-Worker quiescence closes engine admission and detaches its timer root before
-`wloopQuiesceNormalWork()`. No new engine, flow or netif may appear afterward.
-Node worker drain detaches local stack roots while engine and pools remain live.
-PTC destroys its owned normal lines; CTP preserves borrowed state until the
-source's Finish, even if CTP is visited first. Main node stop only releases shared
-services after all workers acknowledge drain.
-
-If a required bridge control submission is refused, the owner-engine callback
-first detaches its producer and records terminal reconciliation for owner drain.
-It then uses `signalmanagerRequestShutdownPreservingAcceptedStatus(1)`: an already
-accepted shutdown keeps its selected status, while a refusal that initiates
-shutdown selects failure. Unavailable orderly handoff still hard-aborts. This
-request never replaces PCB, registry, buffer or line settlement.
-
-Pretend UDP input validates its transport checksum before publishing a child.
-An accepted PTC child belongs to its exact engine/netif/generation even before
-the first receive callback creates a normal line. Route cleanup drains both
-mapped flows and any remaining exact-route children before removing its netif.
-
-`workerPerformTeardown()` settles detached worker messages, releases the engine,
-then destroys the saved loop and pools. Message detachment already cleared
-`worker->loop`, so engine cleanup uses its saved explicit loop reference. Retained
-pbufs and deferred timer roots must settle before their storage disappears.
-Shared pool/port/quota finalization and ISN-secret erasure occur after all engines
-and workers exit; destroying one engine must not affect another's live state.
-Dynamic slab finalization requires every checked-out pool object and external
-retained-buffer charge to have settled. Drain engine caches before releasing
-slabs, and keep allocator synchronization alive through the final release.
-Custom pool descriptors retain their registration across runtime lifetimes;
-reinitialization may reset counters only after the previous slabs are gone.
-Scoped port claims live inside their PCB allocation and unlink before that
-allocation is returned, including TCP TIME_WAIT retirement.
-
-## 11. Choosing a termination API
-
-Classify the state, not the log level:
+Preserve [synchronous normal-line Finish](./part2-lines-and-callbacks.mdx#synchronous-normal-line-finish).
+Detach associations before callbacks can reenter. An owner destroys the exact
+line before its close returns. A borrower delivers any owed owner-facing
+Finish synchronously. PreConnectServer, for example, clears a waiting item's
+handle and local state before notifying its creator during expiry or worker
+stop. That notification can destroy the borrowed line immediately.
+
+A queued sibling notification requires its own identity, reference and
+cancellation record. A surviving protocol session or detached OS cleanup
+object needs an independent inventory. Worker stop can abort retained work
+under the component's policy without waiting for graceful credit, ACK or timer
+deadlines. Free buffers and references exactly once while neighbors and pools
+are available. Repeated stop, timer refusal and cancellation cannot revive a
+retired association, lose a notification or extend the original deadline.
+
+### Component inventories {#component-inventories}
+
+| Component | Which lifetime to trace |
+| --- | --- |
+| DomainResolver | <Anchor id="domainresolver-custom-dns-channels" />[Custom channels and owned DNS lines](./protocols/dns.mdx#domainresolver-custom-dns-channels) |
+| TCP and UDP adapters | [Detached socket linger](./protocols/adapters.mdx#tcp-socket-close-lingering), <Anchor id="udp-send-retirement" />[UDP retirement](./protocols/adapters.mdx#udp-send-retirement) and <Anchor id="per-worker-dynamic-endpoint-inventory" />[dynamic endpoints](./protocols/adapters.mdx#per-worker-dynamic-endpoint-inventory) |
+| Mux and paired transports | [Parent and child inventories](./protocols/mux.mdx#shutdown), <Anchor id="detached-paired-stream-output" />[surviving output and sibling Finish](./protocols/paired-streams.mdx#detached-paired-stream-output) |
+| HTTP and VMess | [HTTP carrier and wire deadlines](./protocols/http.mdx#http-drain-shutdown), [VMess service and backend drain](./protocols/vmess.mdx#worker-drain) |
+| Reliable transports | [KCP transport and service](./protocols/kcp.mdx#worker-drain), <Anchor id="quic-session-ownership-and-timers" />[QUIC session](./protocols/quic.mdx#quic-session-ownership-and-timers), <Anchor id="gns-port-admission-and-shutdown" />[GNS port](./protocols/gns.mdx#gns-port-admission-and-shutdown) |
+| Accounting and shaping | [Authentication synchronization](./protocols/authentication.mdx#shutdown), <Anchor id="usercontroller-shaping-settlement" />[UserController reservations](./protocols/limits.mdx#usercontroller-shaping-settlement) |
+| APIServer | <Anchor id="registered-api-admission-and-detached-jobs" />[Detached jobs and global admission](./api/gateway.mdx#registered-api-admission-and-detached-jobs) |
+
+## 9. Timers, watchers, and deferred timer reclamation {#9-timers-watchers-and-deferred-timer-reclamation}
+
+Owner-local wakeups can be canceled or unlinked without running user code.
+Keep the work in its component inventory and its record alive through
+cancellation or dispatch. For example, an RTMP pump yields at its per-turn
+quota. Refusing or canceling its continuation leaves accepted input with the
+borrowed session for final synchronous payloads and carrier Finish. Cancel
+any pending continuation before releasing that association.
+
+A due one-shot with a refused reset is already marked for reclamation. Clear
+its owner slot and let dispatch reclaim it. A timer suppressed by quiescence
+can still have a published handle. Its allocation survives for owner cleanup
+during drain. Follow [timer reclamation](./runtime/timers.mdx#timer-reclamation)
+and [idle table shutdown](./runtime/idle-tables.mdx#idle-table-shutdown).
+
+For protocol-specific behavior, see [first-payload windows](./protocols/proxy-startup.mdx#first-payload-window),
+[KeepAlive](./protocols/keepalive.mdx), [ENet](./protocols/enet.mdx#timers)
+and [StreamFragmenter](./protocols/stream-fragmenter.mdx#timers).
+Worker 0 stops its [resource sampler](./runtime/workers.mdx#resource-snapshots)
+during quiescence.
+
+## 10. External devices and lwIP {#10-external-devices-and-lwip}
+
+Close local delivery and rearm admission before waiting for external readers.
+Keep reachable state alive until every admitted callback settles. A failed
+join retains the thread's handle and everything it can access. Queued work
+must verify the generation before accessing a reopened device.
+
+| Work | Reference |
+| --- | --- |
+| Capture handoff and cleanup | [Linux capture](./packets/shutdown.mdx#linux-capture) |
+| TUN reads, offload, DNS and routes | [Reader shutdown](./packets/shutdown.mdx#tun-readers) and [delivery gates](./packets/shutdown.mdx#device-delivery) |
+| TUN and raw output | [Writer generations](./packets/shutdown.mdx#writer-shutdown) |
+| Stack admission and teardown | [Worker-owned lwIP engines](./packets/shutdown.mdx#lwip-shutdown) |
+| WireGuard | <Anchor id="wireguard-worker-ownership-and-retirement" />[Worker ownership and retirement](./packets/wireguard.mdx#wireguard-worker-ownership-and-retirement) |
+
+## 11. Choosing a termination API {#11-choosing-a-termination-api}
 
 | Situation | Action |
 | --- | --- |
-| Expected runtime completion | Commit the result, release local ownership, call `requestProgramShutdown(0)`, and return. |
-| Orderly runtime failure with structurally valid state | Publish component failure, release callback-local ownership, call `requestProgramShutdown(code)`, and unwind normally. |
-| Per-line failure | Close that line through its owner contract; do not make it process-wide without a product requirement. |
-| Invariant violation or unsafe/corrupt state | Log and call `abortProgramNow(code)`. |
-| WaterWall memory-manager heap allocation failure | The memory manager calls `abortProgramNow(1)` directly, without logging or orderly cleanup. |
-| Startup failure | Return/record startup status bottom-up, release local resources and locks, and let the top startup owner select `StartupRollback` once. |
-| Pre-controller command/configuration failure | Release parser-owned state and return an exit code directly. |
+| Expected runtime completion | Commit the result, release local ownership, request shutdown with `requestProgramShutdown(0)`, then return. |
+| Orderly runtime failure | Publish the component failure, release callback-local ownership, call `requestProgramShutdown(code)` and unwind normally. |
+| Per-line failure | Close that line through its owner. Escalate only if the product requires process-wide failure. |
+| Critical invariant failure or unsafe state | When logging is safe, emit `LOGF`. Call `abortProgramNow(code)` immediately. See [caller preconditions](./part5-tunnel-anatomy.mdx#caller-preconditions-and-failure-handling) for Debug assertions. |
+| WaterWall [heap allocation failure](./part5-tunnel-anatomy.mdx#heap-allocation-failure) | The memory manager calls `abortProgramNow(1)` without logging or orderly cleanup. |
+| Startup failure | Return or record the failure, release local resources and locks, then let the top startup owner select rollback once. |
+| Command or configuration failure before controller creation | Release temporary input and parser-owned state, then return an exit code directly. |
 
-Do not call `requestProgramShutdown()` while holding a transient lock or buffer
-that the current callback must release. Publishing the request does not preempt
-the callback. After an accepted request, return through normal control flow and
-do not arm new work.
+Before requesting shutdown, release any transient lock or buffer the callback
+must settle. Check the request result. On acceptance, return normally without
+arming new work. If the required handoff is unavailable and continuation is
+unsafe, abort immediately.
 
-The ambiguous `terminateProgram()` API does not exist. Runtime sites use a typed
-orderly request or the independent lock-free fatal path; startup sites propagate
-status to their owner.
+Major startup stages return `ww_startup_result_t`. A synchronous top-level
+stage may install a thread-local `ww_startup_context_t` as a bounded error
+collector, with nested scopes around fixed-ABI callbacks. Restore it before
+event loops start. Asynchronous callbacks must never use it. Prefer explicit
+error returns where the API already has a suitable result.
 
-Major startup stages return `ww_startup_result_t`. One synchronous top-level
-stage may install a thread-local `ww_startup_context_t` as a bounded dynamic
-error collector, with nested scopes around historical fixed-ABI tunnel
-callbacks. The context is restored deterministically before worker event loops
-run and asynchronous callbacks must not use it. APIs that already have a useful
-result type should still return errors explicitly.
+### Logging before immediate termination {#logging-before-immediate-termination}
 
-After imported-tunnel loading, configuration parse and installation, and
-SocketManager startup, the main thread consumes the signal mailbox regardless
-of whether the stage result already failed. The shared startup-failure boundary
-uses the mask-protected SignalManager arbitration operation described above. A
-signal already in the mailbox therefore retains `Signal` as the immutable origin
-while both causes still select `StartupRollback`; a signal deferred after mask
-acquisition is handled later and cannot retroactively replace `StartupFailure`.
-Later stages are not entered.
+The [shared file writer](../01-getting-started/tutorial-part1.mdx#log)
+queues ordinary records asynchronously. An immediate abort after `LOGE` can
+lose the queued record. When logging is safe, use the appropriate process
+logger's FATAL severity for a terminal diagnostic and call `abortProgramNow()`
+separately. FATAL performs a write-through and returns.
 
-### Registered API admission and detached jobs
+The private writer has no worker ID. Under its mutex the FATAL caller temporarily
+acts as consumer, drains a bounded snapshot and writes and flushes the destination
+even if ordinary flushing is disabled. The caller retains its worker identity.
+Built-in callbacks returned by `loggerGetHandle()` and logger-specific getters,
+and `fileLogger()`, honor FATAL for preformatted bytes. Nested handlers inherit
+the write-through scope even when forwarding at lower severity. Direct
+[LoggerTunnel](../02-noderefs/LoggerTunnel.mdx) payload files and audit storage
+use separate I/O paths.
 
-NodeManager closes global API dispatch admission at the beginning of
-`nodemanagerQuiesceRequest()`, before invoking any target's quiesce hook. Closing
-only APIServer admission in its own hook is insufficient: target storage order
-must not leave a window for new callbacks into a quiescing target.
+FATAL, explicit synchronization, console writes and orderly logger destruction
+can block on a stalled sink. Urgent file write failure falls back to stderr.
+Neither stderr nor `fflush()` guarantees physical durability. **Never invoke
+the logger from a signal handler, the allocator failure path or corrupt
+logging state.**
 
-Each connection worker cancels APIServer timer/continuation roots and marks
-pending jobs abandoned before acknowledging quiescence. Worker-message
-cancellation settles queued jobs; already-running bounded handlers return before
-their worker quiesces. Detached cancellation may run synchronously, on a foreign
-thread, or after its connection is logically dead. It can release independently
-synchronized job ownership and reservations, but cannot inspect owner-only
-session state, emit tunnel callbacks or schedule replacement work. Running
-abandoned jobs stay charged until they actually settle.
+### Immediate exit and crash signals {#immediate-exit}
 
-At final release, detached jobs securely clear their owned request/response copies before freeing them.
-Response buffers returned by handlers are cleared before pool reuse. Request ownership has already
-transferred to the handler; dispatch cannot touch that buffer again unless the handler returns it.
-APIServer clears owned request bodies/tokens, retained frames and output on normal completion and
-owner cleanup, and clears consumed or discarded input before recycling. These boundaries do not
-guarantee erasure of configuration, parser-internal partial trees, neighboring transport or OS copies.
-Credential-bearing AuthenticationServer parsers supply the lexical parser's cleanup callback so fully parsed trees
-rejected for duplicate keys or trailing input are wiped before deletion; callers also wipe trees returned successfully.
-Secure clearing targets the owned secret buffers and inline tokens; ordinary metadata structures need
-only their normal reset/release. These are management-operation boundaries, not blanket wiping of VPN
-traffic. Keep ordinary lookup/index comparisons and constant-time bearer-token verification in their
-respective roles; secret cleanup does not require replacing unrelated comparisons.
-Decoded API tokens are cleared immediately after credential verification, including
-refusal; schema-invalid envelopes clear unused tokens during parsing. Anonymous
-reservations settle on credential verification or owner cleanup. Quiescence
-closes both the total and anonymous memory domains, and destruction requires both
-to be empty.
+`abortProgramNow()` only arbitrates status and calls `_Exit` or `ExitProcess`.
+It acquires no logging locks, emits no diagnostic and skips cleanup. The C11
+build requires an always-lock-free fatal-status integer. Windows fallback uses
+lock-free Interlocked operations. Relaxed ordering suffices because the
+integer publishes no other state. POSIX crash handlers restore the default
+disposition, unblock and re-raise the signal, falling back to
+`_Exit(128 + signum)`. Windows fatal handlers terminate with the arbitrated status.
 
-AuthenticationServer conditional edits, account creation and password replacement
-use this same admission and detached-job
-lifetime. Queued work rejected after global admission closes cannot mutate.
-Already-running bounded handlers settle before target storage is reclaimed, and
-a committed edit or new account remains committed if shutdown abandons its reply. Cancellation,
-connection loss or a late gateway timeout cannot roll back an in-memory commit.
-A returned node-operation failure means that operation did not commit; a lost or
-late delivery after dispatch leaves the caller's outcome unknown. Preserve the
-generic completion rules and require a fresh account read before deciding on
-another patch; never fetch a new edit token and replay a write automatically. For creation, reread the original ID;
-its presence cannot prove which caller created it or that the redacted password
-matches. If absent, an explicit retry keeps the same ID/inputs, and uniqueness
-still prevents replacement or duplicate publication. Never auto-select a new ID
-or treat `id_exists` as proof of an earlier successful request.
+## 12. Validation {#12-validation}
 
-For password replacement, rereading supplies a current token and public account
-state, not evidence of which password was installed. The caller must explicitly
-decide whether to resubmit the retained desired password with that token. A
-successful resubmission establishes it only at that transaction's commit point;
-request IDs remain correlation labels without automatic retry or durable records.
-
-AuthenticationServer normal shutdown forces a final loaded-database save; StartupRollback never does. Periodic clean
-saves may skip only with a successful process-local primary checkpoint, a usable nonempty regular primary and no due
-history slot. Configuration/new-statistics commits mark dirty; exact replay and session enrollment do not. Producer
-creation forces synchronous save with its candidate present, restores prior dirty state on rollback and marks clean
-after the successful revision bump. Primary success clears dirty even when optional history fails; its slot stays due.
-A skipped tick changes neither recovery bytes nor primary-save telemetry. Missing primary forces the existing repair;
-health probe errors fail visibly. No disk thread, persisted accounting checkpoint or stronger crash guarantee is implied.
-
-Startup restricts existing primary/recovery permissions independently of choosing a database candidate. A valid primary
-still requires restricting an existing backup, but not reading or parsing its contents; an absent backup is allowed.
-Restriction failure stops startup without replacing either file. Existing file ownership need not match the process
-user; restriction changes no ownership or process privileges, so root execution retains normal filesystem access.
-Startup parses an isolated database candidate before publication. It accepts one leading UTF-8 BOM only at the database
-boundary and retains the original bytes for archival; strict UTF-8, unique decoded keys and complete-input validation
-remain mandatory. Rejection diagnostics report categories, source offsets and account index/durable ID without
-source strings or credentials. Missing or structurally malformed primary data may
-use only a fully validated recovery backup. Native/I/O/construction failures and otherwise valid accounts exceeding
-the synchronization export allowance stop startup with both database paths/contents preserved. Before restoring a
-malformed (including empty) primary, preserve its exact already-read bytes in an exclusively created private sibling
-corruption archive; successful flush/close precede atomic restoration. Archive failure prevents restoration; failed
-restoration retains the archive and backup. Archives have operator lifetime and never enter recovery or history pruning.
-History pruning retains the exact current successful snapshot plus the lexically latest eligible other period names;
-clock reversal does not remove the snapshot just written. Successful snapshot writes advance their period slot even
-when pruning fails; pruning retries with the next snapshot. Optional history-write failure backs off for one minute
-without postponing dirty primary saves. Ordinary save health checks still refuse an empty previous primary without rotating its backup.
-
-Producer paging snapshots are retained by sessions under exclusive server state ownership. Quiescence and session
-destruction release all references before the server store is reclaimed; final destruction requires zero snapshot
-charges. Idle expiry and terminal page validation release references during ordinary operation. Snapshot storage is
-credential-bearing and is securely cleared before free.
-
-An enabled AuthenticationServer audit writer outlives all API and producer
-submitters. Global API quiescence and owner-line drain finish those submitters
-before node destruction closes audit admission, signals its writer and joins it.
-The writer drains accepted records and closes its checked file before queue,
-condition, mutex and node storage are freed, including startup rollback. It
-never borrows a worker pool or posts callbacks into an event loop. A failed join
-is a fatal invariant, not permission to free reachable storage. File-output
-failure remains component degradation; it must not request account rollback or
-claim that an already committed write failed. Shutdown drain is not crash
-recovery, and accepted records cannot be recovered after an earlier writer fault.
-
-Rejected administrative operations share one node-wide five-second monotonic sample gate and may enter only below
-16 of the 256 FIFO slots; committed admission uses all free slots. Intentional omissions saturate separate cumulative
-and pending suppression counters without changing health. An admitted rejection carries the pending node-wide count.
-After submitters quiesce, the writer may append one fixed server-sourced rejection summary after accepted records,
-using the same sequence rules and fixed storage. It adds no timer or callback root. Actual writer failure is checked
-before sampling and still records loss/unhealthy state; failure to write a final summary loses one record, not the
-number of intentionally suppressed attempts it represents. Queue locks cover bounded metadata only, never rendering
-or file I/O, and audit failure never undoes an account commit.
-
-APIServer owns no accepted normal line. During Stop the true source owners drain
-their lines and invoke its borrowed-line cleanup; it must never call
-`lineDestroy()` or invent a second line inventory for owner cleanup. Instance
-registry, session lookup, job and budget storage outlive every reachable callback.
-Final destruction requires no live sessions, jobs or reservations. Startup
-rollback removes descriptors before freeing instances even when no worker began.
-A session whose required timer/continuation cannot be installed is settled and
-closed locally; an API client's resource refusal does not require process shutdown.
-
-## 12. Validation
-
-Focused validation should cover the behavior changed:
+Follow [Part 6's selection rules](./part6-build-test-review.mdx#choosing-validation-and-regression-coverage).
+For example, after a change to the stop checkpoints and pending timers, run
+the affected fixtures in a configured unit tree.
 
 ```bash
-ctest --preset linux-unit-release --output-on-failure \
-  -R 'line_task_scheduling|worker_context_helpers|shutdown|signal|worker.*quies|wloop_(stop|wakeup|timer)|external_node_abi|quiescence_gate|reader_session|lwip'
-
-# Focused race coverage on supported Linux toolchains
-ctest --preset linux-tsan-unit --output-on-failure
+cmake --preset linux-unit-tests
+ctest --preset linux-unit-release --output-on-failure --no-tests=error \
+  -R '^waterwall\.(wloop_stop_request|wloop_timer_fairness|timer_pool)_unit$'
 ```
 
-Important fixtures prove:
+| Changed boundary | Evidence to select |
+| --- | --- |
+| Controller and signals | `shutdown_manager`, `shutdown_signal` and signal-registration fixtures. Check coalescing, degraded and saturated wakes, first origin, final status and coordination after the worker-0 callback returns. |
+| Turn admission and time | `wloop_stop_request`, `wloop_wakeup_*`, `wloop_timer_fairness` and `timer_pool`. Check zero-timeout turns, work admitted during a request, bounded replenishing drains, poll fairness, cancellation, timer reuse across profiles and deferred reclamation. |
+| Message and line settlement | `worker_context_helpers` and `line_task_scheduling`. Check direct and foreign submission, dead lines, refusal, cancellation, buffer ownership and exactly one terminal result. |
+| Worker barriers | Exercise multiworker quiescence, drain, teardown and join. Verify every component request precedes the wait pass and UDP source drain precedes tunnel worker hooks. Check that leaves never poll process phase. |
+| Real chain | `waterwall.shutdown_production_sequence` exercises UDP sources, Mux carriers and children, queued work and process exit. Test external-producer waits separately. ReverseClient units check connecting and active pairs, nested Init close and inventory cleanup before timeout-table destruction. Use the reverse TCP bridge for integration coverage. |
+| External roots and ABI | Cover device entry racing gate closure, join racing resource release, the short-lived pre-run IOCP producer and native console lifetime. Check descriptor acceptance and rejection before invoking an incompatible getter. |
 
-- `timer_pool` proves warm reuse across every memory profile, shared-master
-  reuse, fatal allocation failure, and pending/deferred timer reclamation;
-- `wloop_timer_fairness` uses native Linux epoll/eventfd to check socket, custom
-  event and accepted worker-message progress during repeating timer overruns,
-  exact due/overdue wait selection, future waits, priority, backend errors and
-  quiescence;
-- `line_task_scheduling` proves direct/foreign, buffered, line-dead, admission
-  closure, quiescence, teardown, and re-entrant settlement;
-- `worker_context_helpers` proves the underlying worker-message result/reason
-  mapping and callback-or-cleanup ownership contract;
-
-- durable degraded-wake acceptance, saturated POSIX wake handling, request
-  coalescing, first-reason selection, and final status arbitration;
-- the worker-0 callback returns before coordination;
-- shutdown can publish while an admitted timer, watcher or write is paused
-  before publication, and actual workers acknowledge quiescence only after
-  admitted operations return and owner cleanup runs;
-- a short-lived IOCP producer can publish a pre-run wake without creating a
-  WIO or owning a native receive;
-- two-worker quiesce, drain, teardown, and join ordering;
-- completion of the captured final callback batch after a mid-turn request,
-  followed by cancellation at the next checkpoint, including zero-timeout turns;
-- bounded replenishing write and message drains that return to that checkpoint;
-- exact callback-or-cleanup settlement for queued and timed messages;
-- component request passes complete before any wait pass;
-- SocketManager source-owner drain precedes tunnel worker hooks;
-- the real `shutdown_production_sequence` composition is a multi-worker smoke
-  test for UDP source ownership, mux carrier/child ownership, queued work, and
-  coordinator process exit; it is not an external-producer wait or complete
-  phase-ledger proof;
-- focused ReverseClient units drain connecting and active pairs, cover re-entrant
-  Init close and adjacent Finish before drain, and require an empty owner registry
-  before destroying the timeout index; the reverse TCP bridge remains the smoke
-  test;
-- device/session enter-versus-close and join-versus-reclamation races;
-- external-node ABI acceptance and pre-getter rejection of missing or
-  otherwise mismatched descriptors;
-- no production leaf reads a process-wide shutdown phase.
-
-The `linux-tsan-unit` preset builds the focused concurrency units plus the real
-production-sequence and reverse-teardown fixtures. Windows CI owns native
-execution of the console lifetime and IOCP admission tests. Local completion
-should still use the smallest focused set that covers the changed ownership
-boundary. The full production and unit lanes remain a release checkpoint.
-
-The trusted TUN/PTC checksum mode is selected before receive activation and
-normal worker dispatch. Keep it immutable through shutdown and local device
-restart: queued partial packets and PCBs retain that contract until settlement.
-Existing session generations, delivery gates, detached-output cleanup and owner
-drain provide lifetime protection. Never clear a neighbor's mode during destroy.
-
-PTC's certified inline packet output holds the existing output gate through the
-TUN payload callback; it does not bypass stopping checks. All other packet output
-retains one detached sbuf through run-or-cancel worker delivery. Cleanup destroys
-that sbuf without dereferencing the tunnel or borrowing a worker pool. Both paths
-leave normal-line drain, Finish propagation and engine teardown unchanged.
-
-Each TUN worker flush checks its writer generation before entering native I/O.
-The Linux batch callback also checks device stop state before emitting each
-record, and releases every dequeued buffer before returning. The lifecycle owner
-closes admission and waits from outside those callbacks; a callback must never
-close or wait on its own writer gate. A fatal native result marks the device
-failed, then requests shutdown only after the writer gate is released. The shared
-atomic GSO-refusal latch disables later aggregation for the device generation
-without changing published checksum capabilities; BringUp resets it.
-
-
-## WireGuard worker ownership and retirement
-
-WireGuardClient owns and drains one worker-0 normal carrier and its bounded
-initial packet FIFO. WireGuardServer borrows ingress lines from UdpListener;
-shutdown detaches each handle and requests Finish through the adapter owner.
-Opening an ingress charges an unauthenticated slot. Its first authenticated
-binding returns the slot. A live ingress losing its last binding must obtain
-a new slot or close on its line owner. When a new ingress needs a slot, the server
-can reclaim one from a previously authenticated endpoint with no remaining
-bindings. The old endpoint keeps its slot until its owner accepts the close
-request. After a refusal, subsequent arrivals get a turn with other reclaimable
-endpoints. Detach returns any outstanding slot exactly once, including during
-shutdown.
-Ingress detach and binding retirement destroy the corresponding server-side
-buffer held for rekey. A carrier on another worker can close while that buffer
-is held, so cleanup must preserve buffer-pool ownership. Worker 0 releases any
-remaining held packets during quiescence.
-Both close dispatch admission before deleting timers. Queued task/cancel tokens
-settle while the tunnel state and chains remain allocated. Inserted PTC and
-UserController helpers receive stop from the central chain traversal exactly once.
-
-Connection-mode range retirement closes binding admission before all-worker PTC
-drains. Cancellation is notification only and leaves the range reserved. Only
-successful completion plus fresh account validation permits reuse. See
-[packet ownership and epochs](./part4-packet-tunnels.mdx#wireguard-authenticated-packet-to-connection-ownership).
+For affected races, configure `cmake --preset linux-tsan-unit` and select the
+relevant tests with `ctest --preset linux-tsan-unit --output-on-failure --no-tests=error`.
+That preset includes the production sequence and reverse teardown. Windows CI
+provides native console and IOCP execution. Routine full production and unit
+lanes remain release checks.

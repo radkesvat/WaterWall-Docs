@@ -1,0 +1,476 @@
+---
+sidebar_position: 3
+title: "Packed executables and payload tools"
+description: "Build and verify XZ Embedded, the native payload encoder and Linux and Windows launchers."
+---
+
+# Packed executables and payload tools
+
+The ordinary application and the packed launcher use separate decoder targets.
+Choose the relevant [decoder policy](#payload-crc), [Linux launcher](#optional-linux-packed-executable)
+or [Windows bootstrap](#windows-packed-executable-bootstrap). For runtime
+linking and upload rules see [Platform builds](../reference/platform-builds.mdx).
+
+## Vendored XZ Embedded {#vendored-xz-embedded}
+
+`waterwall_cpu_options` carries the selected architecture flags separately from
+the runtime's non-PIC/non-PIE policy. `ww` exports this interface to its consumers.
+The root build attaches it privately to the decoder engines and both wrappers.
+The AVX/AVX2/AVX512 switches, baseline selection and old-CPU presets
+therefore also control decoder compilation. Launcher startup code and its CPU
+guard do not inherit these flags. Standalone host-tool and launcher-fixture builds
+retain their own compiler defaults. This permits compiler optimization for the
+selected CPU. It adds no SIMD implementation or runtime CPU dispatch to XZ and
+does not change the payload format or encoder settings.
+
+`ww/vendor/xz-embedded/README.waterwall.md` records the pinned upstream revision
+and source mapping. The root build always builds `xz_embedded` as a static
+library and links the ordinary application through `WaterWall::XZDecoder` to
+`XZEmbedded::XZEmbedded` on every platform, without fetching XZ sources or requiring system liblzma. Other targets
+link `XZEmbedded::XZEmbedded` directly to obtain `<xz.h>`. `ww` does not re-export
+this dependency. Unused code remains subject to normal static linker elimination.
+The compiled decoder uses the XZ container layout with Waterwall-specific
+identifiers, LZMA2 + x86 BCJ, CRC32 integrity checks, and only `XZ_SINGLE` decoding.
+CRC64, SHA-256, other BCJ filters, multi-call
+allocation modes, and concatenated-stream support are disabled. Initialize the
+CRC32 table once before concurrent use, as documented in the vendored header.
+XZ Embedded provides decompression only.
+
+## Build-time XZ payload tools {#build-time-xz-payload-tools}
+
+`core/tools/xz_encoder/README.md` documents the independent native encoder project.
+From `core/tools/xz_encoder`, configure with `cmake --preset host`, build with
+`cmake --build --preset host-release -j8`, and test with
+`ctest --preset host-release --no-tests=error`. Repeat with `host-debug` for asserted builds.
+The encoder uses pinned upstream liblzma through CPM only in this host build.
+Never configure it with the production cross-compilation toolchain. Its code and
+libraries are not dependencies of the shipped executable.
+
+Packing itself requires CMake and native C tools, with no Python dependency.
+`core/build_host_encoder.cmake` serializes the native configure/build with
+`file(LOCK)` and disables tests for the automatic host build. The manual `host`
+preset enables the Python regression tests. `core/generate_packed_payload.cmake`
+owns staging, stripping, tool invocation and atomic publication under a per-output
+lock. The CRT-only `waterwall_payload_tool` validates ELF/PE images and emits
+compressed bytes and metadata as C source. `waterwall_xz_encoder` owns compression.
+Python remains in test runners, including the Windows launcher fixture. Production
+builds with tests disabled do not require Python for these packing steps.
+
+### Payload format {#payload-format}
+
+The fixed encoder format is one CRC32 stream with the XZ layout and Waterwall
+identifiers, using x86 BCJ at offset zero, then LZMA2 (8 MiB dictionary,
+lc/lp/pb 3/0/2, normal mode, BT4, nice length 64,
+search depth 64). The separate `WaterWall::XZDecoder` target exposes
+`<ww_xz_decoder.h>` and uses XZ Embedded single-call decoding into a bounded
+caller-owned buffer. Call `wwXzDecoderInit()` once before concurrent use. Success
+requires complete input consumption and the trusted expected output length.
+Output must be discarded on failure. The wrapper accepts only CRC32 checks.
+The shared `ww/vendor/xz-embedded/include/ww_xz_format.h` defines a six-byte
+`MUFASA` header magic, a two-byte `gg` footer magic (no terminating NULs), and
+`FF` as the private CRC32 selector. The encoder replaces those identifiers in
+liblzma output. Both copies of the stream flags become `00 FF`. The selector
+is at offset 7 and three bytes before the stream end. Their stored CRCs remain
+calculated over the original `00 01` flags. The decoder requires the private
+CRC32 marker and normalizes only its own copied header/footer buffers before
+CRC validation. Caller input stays unchanged. Compression algorithms, sizes, filters,
+indexes and checksum values stay intact. Both native launchers use this format.
+Ordinary XZ tools cannot decode it until the magic and both selectors are
+restored. The internal `.xz` suffix does not denote a standard XZ file.
+
+### Payload CRC policy {#payload-crc}
+
+| Decoder | Decompressed block data |
+| --- | --- |
+| Ordinary application (`WaterWall::XZDecoder`) | Always checks CRC32. |
+| Packed Linux or Windows launcher | Skips the block data CRC32 by default (`WW_PACKED_PAYLOAD_CRC32=OFF`). Configure with `-DWW_PACKED_PAYLOAD_CRC32=ON` to verify it. |
+
+Both policies require the stream header and footer, block header and index CRCs,
+format validation, bounds, exact output length and full input consumption.
+The encoder writes the same checksums and the launcher consumes all four check
+bytes either way. Payload damage may go undetected when the launcher skips
+the data check. The option affects only the launcher decoder.
+
+With checking disabled, `ww_launcher_xz_embedded` compiles the same vendored
+sources with the private `WW_XZ_SKIP_BLOCK_CRC32` define. `XZEmbedded::Launcher`
+selects this engine for `ww_launcher_xz_decoder`. Checked launchers reuse
+`xz_embedded`. `WaterWall::XZDecoder` and `XZEmbedded::XZEmbedded` always retain
+payload checking. The optional launcher engine receives the same CPU flags as
+the ordinary engine without inheriting runtime non-PIC/non-PIE flags.
+The independent host test project exercises both decoder wrappers. Run its
+`host` preset with the option `OFF` and `ON`, building and testing Debug and
+Release. Altered payload checks pass only for a launcher with checking off, while
+metadata checks, malformed LZMA2, truncated checks and output bounds remain
+enforced. The output fixture remains byte-identical with either policy.
+
+This boundary has no Linux loading or startup dependencies. Tests round-trip a
+compiled module and exercise malformed inputs and capacity/length failures.
+Encoder and payload-source output are created exclusively. Existing output and an input/output path
+collision must leave existing bytes intact. Windows uses `_open` with `_O_EXCL`
+and binary mode before `_fdopen`, because the legacy MSVCRT used by MINGW32/MINGW64
+does not implement `fopen`'s C11 `x` mode. Other hosts retain `fopen(..., "wbx")`.
+
+## Host build and publication {#host-build}
+
+Both launchers share [startup options and input diagnostics](../runtime/configuration.mdx#startup-options).
+The launcher passes the selected options to the application.
+
+A serialized independent native build checks both payload tools' dependencies in
+`build/xz-encoder-host-<compiler/generator identity>` without inheriting target
+compiler environment flags. `WW_HOST_C_COMPILER` selects a native host compiler.
+`WW_HOST_ENCODER_GENERATOR` selects its generator. Windows host builds retain
+the MSVC environment and use the host `.exe` suffix. The independent manual
+encoder presets continue using `build/xz-encoder-host`.
+On a Windows Visual Studio build, the native encoder generator selects its own
+MSVC compiler without searching for GCC or Clang. Explicitly setting
+`CMAKE_SYSTEM_NAME` in a native Windows preset still makes CMake report
+`CMAKE_CROSSCOMPILING`. That flag alone does not determine host executability.
+Generation finalizes a private executable copy, checks its target identity, compresses
+it, and atomically publishes one source containing bytes and exact size/target
+metadata under `packed/<configuration>`. The executable, native tools, CMake scripts, and
+strip tool are declared dependencies. Failure stops the build without changing the
+input executable or publishing partial output. The launcher links
+`ww_launcher_xz_decoder`, basic JSON and plain-C input support, without `ww`,
+full settings, C++ runtime, networking, or crypto dependencies.
+
+## Optional Linux packed executable {#optional-linux-packed-executable}
+
+`WW_PACK_RUNTIME` defaults to `OFF`. Native Linux x86-64 builds may use a separate
+production tree with identical enabled features and Release LTO.
+
+```bash
+cmake --preset linux-packed
+cmake --build --preset linux-packed -j8
+ctest --preset linux-packed --output-on-failure --no-tests=error
+```
+
+Linux x64 artifact jobs in GitHub CI enable `WW_PACK_RUNTIME` on the configure
+command for GCC, Clang, old-CPU, and AVX512 builds. Presets keep their development
+defaults. Artifact names stay the same, and each x64 upload contains only the final
+`Release/Waterwall`, excluding the private application. The GCC x64
+integration lanes exercise that packed executable. Native units, sanitizer jobs,
+and other platform and architecture jobs select their own build modes.
+
+The public `Waterwall` target builds the final executable in both ordinary and
+packed configurations, including explicit `--target Waterwall` builds. Packed
+builds use the private `WaterwallApplication` target for the ordinary application.
+The final artifact is `build/linux-packed/Release/Waterwall`. Deploy it with user
+configuration, system libraries, and any intentionally supplied external
+node libraries. The private `waterwall_application` comparison executable is a
+normal executable built with the ordinary dependency graph and optimization,
+allocator, CPU, and linking policies. Packing adds no global PIC or shared-runtime
+requirements. Linux packing remains native x86-64 only. Windows packing accepts x86/x64
+targets, including MinGW cross-compilation. Windows ARM and other packed targets
+fail configuration. Ordinary builds do not invoke the host encoder or payload generator.
+
+### Launcher loading and input handoff {#linux-input}
+
+The final launcher is also stripped during linking in every configuration,
+including Debug. Static symbols and debug information are omitted while symbols
+needed for dynamic linking remain. The ordinary application and private comparison
+executable retain their normal configuration's debugging information.
+
+The Linux backend requires Linux 3.19 or newer with `memfd_create`, sealing,
+`execveat`, and permission to execute anonymous files. `/proc/self/exe` must be
+readable to capture the effective outer executable location, including PATH and
+symlink invocation. The backend restores directly into a shared writable mapping,
+unmaps it, seals the executable, and calls `execveat` with `AT_EMPTY_PATH`. The
+kernel/interpreter handles ordinary ELF execution. New executable-memfd flags are
+retried only on unsupported-flag errors, never on policy denial. All failures are
+nonzero. There is no disk extraction, cache, shell, or supervisor fallback. The
+conservative CPU guard runs before both launcher and application startup.
+
+The startup handoff reserves four arguments,
+`--ww-internal-fd=`, `--ww-internal-len=`, `--ww-internal-src=`, and
+`--ww-internal-exe=`. The outer launcher rejects these from users. The ordinary
+application accepts a complete, nonduplicate set as untrusted configuration input,
+strips it before normal CLI validation, reads the declared regular-file snapshot
+from offset zero, and closes the descriptor on success or failure. Only the input
+descriptor deliberately survives exec. Launcher descriptors are above the standard
+streams even when those streams were closed. Input remains byte-for-byte intact,
+including bytes after a NUL. CLI arguments, environment, CWD, PID, and standard
+streams retain their normal meanings. The captured executable path supplies the
+executable-relative external-library search. It does not change the
+kernel's `/proc/self/exe` identity. Restricted mode still prohibits external nodes
+and user scripts. Set-ID/file-capability deployment is not a supported packing
+contract. This backend adds no credential transfer or privilege workaround.
+
+### Linux launcher tests {#linux-launcher-tests}
+
+Native no-LTO unit trees own full-settings cleanup coverage and launcher failure
+fixtures. The snapshot unit also crosses a real exec and checks exact large-input
+receipt, offset, PID, restricted selection, and descriptor closure. Production
+tests select the final launcher explicitly and exercise real restoration,
+constructors, TLS, workers, networking, and shutdown. Fixture tests alone cannot
+establish full runtime equivalence. Unavailable platform, namespace, or privileged
+checks must be reported as unverified.
+
+The public-target regression check operates on generated artifacts in an idle,
+configured packed tree. Run it separately from other builds/tests of that tree.
+
+```bash
+python3 tests/packed_build_target_test.py --build-dir build/linux-packed --config Release
+python3 tests/packed_build_target_test.py --build-dir build/linux-packed --config Debug
+```
+
+It uses `readelf` (override with `--readelf PATH`) to verify the final launcher has
+no static symbol table or debug sections, recreates a missing final executable,
+checks regeneration after an application update, and verifies that an unchanged
+build leaves the payload stable.
+
+## Windows packed executable bootstrap {#windows-packed-executable-bootstrap}
+
+Windows x86/x64 builds can opt in with `-DWW_PACK_RUNTIME=ON`. GitHub CI enables
+packing for MSVC x86/x64 and every MSYS artifact job (MINGW32, MINGW64, UCRT64 and
+CLANG64), while development presets retain their defaults. Existing artifact names
+contain only the final `Release/Waterwall.exe`. The private application and debug
+files are excluded. Public target `Waterwall` builds the launcher and its ordinary
+`WaterwallApplication` payload. Windows ARM64 artifacts remain ordinary because
+Windows ARM packing is unsupported.
+
+The launcher is a C executable using CRT allocation, shared startup/basic JSON,
+XZ Embedded, and Windows system APIs. It does not link WaterWall runtime libraries.
+The ordinary application inherits `CJSON_HIDE_SYMBOLS` from `ww`. The launcher
+and standalone Windows fixtures currently use cJSON's default Windows exports.
+
+Both application and launcher request static compiler-library linkage on MinGW
+and MSYS2 Clang. The Windows CRT remains a DLL dependency. MINGW32/MINGW64 import
+`msvcrt.dll`, while UCRT64/CLANG64 use UCRT DLL imports, including API-set names.
+MSVC uses its static CRT setting. Windows system API DLLs remain dependencies.
+`CMAKE_MSVC_RUNTIME_LIBRARY` does not select a static CRT for MinGW-targeting Clang.
+
+The vendored mimalloc automatic process-start hook is guarded with its own
+`mi_atomic_do_once`, in addition to the allocator's core initialization guard.
+Windows TLS callbacks and the compiler constructor can both invoke that hook.
+Output setup and the remaining loader work must execute only once. The ordinary
+and packed startup comparison keeps stdout/stderr byte-exact, including for
+`--version`. Local allocator patches are recorded in
+`ww/vendor/mimalloc/radkesvat.notes.txt`.
+
+### PE headers and debug records {#pe-headers}
+
+The inner application keeps the ordinary fixed-base options. The launcher explicitly
+retains ASLR, base relocations, and DEP. Both executables retain the
+`requireAdministrator` manifest. GNU-compatible stripping applies only to staged
+payload copies and the final launcher. MSVC preserves the application's separate
+PDB policy. Launcher links disable incremental linking and debug generation.
+The PE debug directory may still contain VC_FEATURE, POGO, ILTCG, REPRO, or
+extended DLL-characteristics metadata with `/DEBUG:NONE`. Its presence alone
+does not indicate retained debug symbols. The packed-target check reads the
+individual record types, allowing this metadata while rejecting CodeView/PDB,
+COFF and other debug records, debug sections, and COFF symbol tables. Extended
+DLL-characteristics records can carry CET policy and must not be removed merely
+to empty the directory. See the [PE debug types](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#debug-type).
+No PE loader sections are removed manually. Payload generation identifies PE32
+and PE32+, rejects DLLs, wrong machines, invalid entry points and section ranges,
+and validates again after finalization. Both platforms use the same private
+[compression stream format](#payload-format).
+
+### Windows input snapshot and child process {#windows-input}
+
+After basic validation, the Windows launcher copies the exact input into an
+unnamed pagefile mapping, drops writable access, and inherits only a read-only
+snapshot handle and duplicated intended standard handles. The startup boundary
+uses `--ww-internal-map=` in place of Linux's descriptor argument, validates a
+bounded transport header and committed read-only pages across the complete view,
+copies the snapshot into owned CRT memory, and closes the handle. A successful
+mapping alone does not establish that reserved pages can be read. All internal
+arguments are removed before normal CLI parsing.
+Restricted validation remains mandatory. Ordinary Windows stdin retains its CRT
+text semantics. Restricted stdin retains binary semantics, with no second text
+conversion at receipt.
+
+The executable is decoded into non-executable storage and written into a new
+private temporary directory. Its protected ACL admits the current user and
+SYSTEM and carries the token's integrity label. Extraction requires a local
+ACL-capable volume. Network/FAT-style temporary roots have no weaker fallback.
+Reparse-point roots are refused, the resolved root and every canonical ancestor
+are pinned against replacement, and the owned directory and executable stay
+protected while in use. Directory pins request traverse access and deny write
+and delete sharing. Attribute-only opens do not enforce these
+[sharing restrictions](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/8c0e3f4f-0729-49f4-a14d-7f7add593819).
+Only completely decoded and identified PE bytes are started. New filesystem and
+process operations use wide APIs. Conversion to the active-code-page
+startup boundary rejects unrepresentable paths.
+
+`CreateProcessW` loads the child normally with the original CWD, environment and
+standard streams. Correct CRT quoting preserves argument boundaries. Captured
+outer executable location supplies the runtime's resource/node path
+override. DLL files directly beside the launcher are copied into the private
+extraction directory with its restrictive ACL and held read-only until child
+exit. This preserves executable-directory precedence for implicit imports and
+bare-name DLL loads while keeping the native CWD/system/PATH search policy and
+inherited DLL-directory settings intact. No `SetDllDirectoryW`, PATH expansion,
+recursive deployment copy, or stream proxy is added. CWD-only companions remain
+in CWD and use the ordinary loader fallback. DLL copies are startup snapshots.
+Their Windows module paths point into the extraction directory. Resources needed
+by a companion through its own module-relative paths are not copied. Such
+deployments must use an ordinary build unless those resources are located
+explicitly. See Microsoft's
+[DLL search order](https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-search-order).
+
+### Lifecycle and recovery {#windows-recovery}
+
+The child has its own PID and temporary Windows image path. The public process
+joins its private kill-on-close Job before any child creation, so membership is
+inherited without a suspended-child admission gap. Incompatible enclosing Jobs
+fail startup. No client-owned Job is required. The public process waits for the
+runtime and cleans up its own extraction paths. Failed deletion records inactive
+file residue, and full DWORD runtime status remains intact.
+
+Read [controller handoff and console behavior](../runtime/windows-shutdown.mdx#controller-handoff)
+and [session recovery](../runtime/windows-shutdown.mdx#session-recovery). An exit code alone
+must not be treated as proof of core-session completion. Native Windows tests
+must qualify Job inheritance, console/desktop behavior, token permissions, and
+adapter/DNS/route settlement for each supported OS and exact packed artifact.
+A Windows Firewall rule for the outer path does not identify the temporary child.
+Packing neither installs client firewall policy nor bypasses UAC.
+
+### Windows kill switch {#windows-kill-switch}
+
+Enable kill-switch arming for a native qualification build with
+`-DWW_PACK_RUNTIME=ON -DWW_ENABLE_WINDOWS_KILL_SWITCH=ON`. Arming defaults off
+pending native qualification. The standalone status and elevated unlock commands
+are available in packed Windows builds so a machine lock can be queried or
+released locally. A validated `windows-kill-switch: true` core snapshot admits
+protected startup. Omission and `false` skip kill-switch operations. Protected
+startup and unlock coordinate through an exclusive machine file lease. The
+launcher and child retain that lease, and a separate protected record identifies
+the owner across elevated logins and x86/x64 launchers. During a replacement the
+successor reserves the handoff, allows the old run its 15-second graceful stop,
+and verifies that its Job is empty and its recorded adapters are gone before
+reconciling WFP. The baseline remains installed throughout the handoff.
+
+The launcher grants the pinned runtime image temporary IPv4 access on the
+selected physical default route before resuming the child. Boot-time and
+persistent forwarding rules block IPv4 transit to physical interfaces. The
+runtime selects the TUN across the loaded node files and registers its live
+adapter using a private interface-control handle. On normal close and handled
+failure with confirmed settlement, the launcher removes the baseline after
+retiring temporary grants, waiting for its helpers to exit, and checking the
+adapter inventory used by recovery. An unconfirmed adapter identity or a
+still-present interface at the deadline keeps the baseline installed and
+produces a failure exit. A sudden launcher exit can leave the baseline in
+place for reconciliation by the next protected run or local elevated unlock.
+
+Status checks sublayer permissions and installed filters, including temporary
+grants. Cleanup removes known WaterWall rules and preserves foreign filters. A
+foreign filter still referencing WaterWall's sublayer leaves an `incomplete`
+result and a failure exit. [Core configuration](../../01-getting-started/tutorial-part1.mdx#windows-kill-switch) · [Windows lifecycle and qualification](https://github.com/radkesvat/WaterWall/blob/main/core/tools/windows_launcher/LIFECYCLE.md#windows-kill-switch)
+
+## Windows launcher tests {#windows-launcher-tests}
+
+The independent `core/tools/windows_launcher` project compiles the actual launcher
+and startup sources with a small PE fixture and companion DLL. Run these commands
+from that directory.
+
+```bash
+cmake --preset mingw-x64
+cmake --build --preset mingw-release -j8
+ctest --preset mingw-release --output-on-failure --no-tests=error
+cmake --build --preset mingw-debug -j8
+ctest --preset mingw-debug --output-on-failure --no-tests=error
+```
+
+For a build-only PE32 cross-check, use `mingw-x86`, `mingw-x86-release`, and
+`mingw-x86-debug` with an i686 MinGW compiler. It does not assume Wine32 is installed.
+On Windows, use `native`, `native-release`, and `native-debug` from a compiler
+environment. The fixture covers exact snapshots, large input, text/binary modes,
+source deletion after capture, original location, companion imports from an
+unrelated CWD, TLS initialization, child status, malformed handoffs, handle
+closure, and concurrent cleanup. The Python fixture normalizes paths to Windows backslashes
+at its process boundary, including in MSYS2 environments whose Python defaults
+to forward slashes. The original-executable handoff check remains exact.
+
+### Console close {#console-close}
+
+By default, the native packed fixture requires Windows 10 version 1809, Windows
+Server 2019, or later. It closes a test-owned pseudoconsole after the fixture
+runtime confirms that it has detached. Windows delivers `CTRL_CLOSE_EVENT` to
+the launcher, and the fixture checks for orderly exit, kill-switch cleanup, and
+the recovery receipt. [Windows pseudoconsole close](https://learn.microsoft.com/en-us/windows/console/closepseudoconsole)
+
+To exercise visible-window close and the Windows close deadline, use an
+interactive Windows desktop with a classic console. Configure with
+`cmake --preset native -DWW_FIXTURE_INTERACTIVE_CONSOLE_CLOSE=ON`, then build and
+run `waterwall.windows_packed_fixture` with the native presets.
+
+### Application and release qualification {#windows-qualification}
+
+Native platform unit trees register
+`waterwall.windows_packed_startup_unit`, `waterwall.windows_launcher_arguments_unit`
+and `waterwall.windows_kill_switch_rules_unit` outside the Linux-only test subtree.
+Native packed application builds register `waterwall.windows_packed_application`,
+which compares startup/settings behavior, requires a size reduction against the
+finalized payload, and runs the four-worker in-process TLS workload on
+both ordinary and packed executables. Registration uses the Windows host and
+runnable target architecture, so the native x86/x64 presets register it even
+when their explicit system settings make `CMAKE_CROSSCOMPILING` true.
+The Windows x86/x64 artifact jobs run the MSVC bootstrap fixture and
+public-target checks in Debug and Release before upload, using the matching
+compiler environment. ARM64 skips these packing checks. The MSYS artifact jobs
+run the same bootstrap checks with their own toolchains. Packed artifact builds
+explicitly enable tests and run `waterwall.windows_packed_application` against
+the same Release launcher that will be uploaded. The comparison checks startup,
+worker/TLS behavior and size reduction using the private ordinary application
+from that build. A second full application build is unnecessary. Test failure
+prevents upload, and a missing artifact is an error.
+Qualify deployment and kill-switch enforcement on native Windows. Run the
+kill-switch checks on a disposable host or VM with external packet capture,
+including reboot, TUN removal, and replacement from a second elevated login.
+Check forwarded IPv4 traffic, ICMPv4 errors, and closed-port TCP resets on a
+routed physical interface before arming, during the protected run and handoff,
+and after final close. Verify that ordinary connectivity returns without manual
+unlock. The launcher and packed application fixtures exercise startup with a
+simulated filtering backend or arming disabled.
+
+### Public target and cross-builds {#windows-cross-builds}
+
+`windows-cross-mingw-x64` is a full application cross-check preset. It requires
+the target MinGW compiler/SDK and native dependency build tools. Successful
+fixture builds do not prove that every full application dependency cross-builds.
+Use the same public-target regression on an idle Windows packed tree.
+
+```bash
+python tests/packed_build_target_test.py --build-dir build/windows-launcher-native --config Release --windows
+```
+
+On Linux/Wine append `--runner wine`. The check verifies PE identity, launcher
+ASLR/DEP/relocations and omitted debug data, application non-ASLR flags, recreation,
+regeneration, and stable unchanged output. Header checks and Wine cannot establish
+native UAC, console control, ACL/locking, antivirus, firewall or service-wrapper
+behavior, nor full runtime workers/TCP/TLS equivalence. Native application tests
+gate artifact publication. Manual testing remains necessary for deployment-specific
+behavior.
+
+### Failure diagnostics {#windows-diagnostics}
+
+All four MSYS2 jobs separate diagnostics from release artifacts. Diagnostics
+include available application binaries, configure/build/bootstrap output, CMake
+and CTest logs, recent application crash events, Defender detection and action
+events, and engine status. Event-log access failures are recorded rather than treated as proof that
+Defender took no action. Collection does not change antivirus settings or test
+outcomes. MSVC jobs use a separate artifact policy.
+
+For packed-application failures, MSYS jobs also retain the temporary fixture
+(including generated settings, test certificates and complete application logs),
+the failing command, exit status or timeout, and full stdout/stderr. The test uses
+`WW_WINDOWS_TEST_DIAGNOSTICS` to select the destination. MSYS jobs install GDB before
+validation and set `WW_WINDOWS_TEST_DEBUGGER=gdb`. The ordinary application's TLS
+workload runs under GDB from its first launch within a 60-second budget.
+The ordinary and packed workload checks also run directly in fresh fixture directories,
+so debugger timing cannot replace either normal validation gate. Startup/settings
+output comparisons remain direct.
+
+The debugger records abort/assert callers, all thread backtraces, registers and
+loaded modules in the workload directory's `gdb.log`. Signal stops are recorded
+and passed to the application, so a handled signal can still complete normally.
+It uses `--return-child-result` so a nonzero child exit fails the test. An unexpected
+stop without termination also fails. The
+unqualified `_amsg_exit` breakpoint is excluded because it can resolve to a harmless
+KernelBase file-opening stub. An already captured first execution is not replayed.
+Other failures receive one GDB replay on a separate fixture copy, bounded to
+90 seconds, with logs under `packed-application-debugger` in the recorded CWD.
+Timeout cleanup includes debugger descendants on native Windows. Replay cannot
+make the original test pass. Windows GDB does not automatically trace a packed
+launcher's child, and native Windows qualification remains necessary.

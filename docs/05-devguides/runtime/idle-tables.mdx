@@ -1,0 +1,105 @@
+---
+sidebar_position: 5
+title: "Idle tables"
+description: "Choose an owner, refresh monotonic deadlines, and settle borrowed item handles during expiry, cancellation and shutdown."
+---
+
+# Idle tables
+
+Idle tables index live items and schedule coarse expiration, including
+keepalive and inactivity checks. Before creating a custom timer and list,
+decide which workers need to look up, refresh or remove an item.
+
+## Choosing an idle table {#choosing-an-idle-table}
+
+| Ownership | Type | Source |
+| --- | --- | --- |
+| One event worker creates, looks up, refreshes, expires, removes, drains and destroys items | `local_idle_table_t` | `ww/base/local_widle_table.h` |
+| A shared index spans workers and expiry must be posted to each item's recorded owner | `idle_table_t` | `ww/base/widle_table.h` |
+
+Never pass a local table or one of its borrowed handles to another worker.
+The shared table synchronizes its indexes, but a returned handle still belongs
+to the item's owner. Shared refresh is lock-free. The timer scan restores heap
+ordering.
+
+Use `localIdleTableTryCreate(loop)` for lazy creation. It returns `NULL` if
+the owner loop has closed timer admission. Create the table before publishing
+work that needs its deadlines. When the caller guarantees open timer admission,
+use `localIdleTableCreate(loop)`.
+
+An installed table does not grant admission to a new connection, child or
+maintenance item. Keep the table in the worker inventory even if shutdown
+closes admission before that operation completes. Activity on established items,
+removal and cleanup must find the installed table without recreating it.
+
+## Item lifetime {#item-lifetime}
+
+- Publication puts the item in both the lookup index and expiration heap.
+  Reject duplicate keys and unrepresentable index geometry before publication.
+  Shared keys are unique across the table, including across WIDs. Staging
+  and growth follow the [fatal allocation policy](../part5-tunnel-anatomy.mdx#heap-allocation-failure).
+- Clear the consumer's authoritative handle slot before removing an item.
+  Successful removal invalidates all raw handles before returning. Never
+  inspect, refresh or remove that item again.
+- Local removal normally frees the item immediately. An active expiry frame
+  can retain the allocation until return. A shared item can remain heap- or
+  message-owned until delivery or cancellation settles.
+
+## Deadline clock {#deadline-clock}
+
+Use the executing worker's cached monotonic milliseconds. Local operations
+use `wloopNowMonotonicMS(loop)` on the owner loop. Shared creation, refresh,
+timer scans and posted-expiration rechecks use
+`wloopNowMonotonicMS(getCurrentWorkerLoop())`. Never read a different worker's
+cache, even when it owns the shared table's timer.
+
+The caches share a clock domain but reflect the last loop update. A long
+callback can leave a cache stale. Never compare an idle deadline with wall
+time. Widen seconds **before** scaling to microseconds on targets with 32-bit
+`time_t`. A 64-bit return type cannot repair prior arithmetic overflow.
+See [timer clock domains](./timers.mdx#clock-domains).
+
+Refresh can only extend an item's deadline. Deadline arithmetic saturates
+at `UINT64_MAX`. For independent schedules use separate items with distinct
+keys. For example, removing a reply deadline on Pong must leave the recurring
+ping schedule unchanged.
+
+## Expiry and cancellation {#expiry-and-cancellation}
+
+An item remains active during natural expiration. The callback may extend
+or remove it and may operate on other active items under their usual lifetime
+rules. Clear the stored handle before a terminal callback returns or destroys
+its consumer. A local expiry callback can quiesce its own table. The current
+item settles and the sweep stops without rearming. Defer draining or destroying
+that table until the outer expiration or drain dispatch returns.
+
+A shared expiration message temporarily owns delivery and pins the table.
+Cancellation runs no expiration callback.
+
+| State at cancellation | Cleanup |
+| --- | --- |
+| Still attached | Clear the pending marker and restore the item to the expiration heap with its original deadline. |
+| Detached by removal, worker drain or table destruction | Free the message-owned item once. |
+
+Keep heap capacity reserved for attached items while their delivery is pending,
+so cancellation can restore them without allocating. Draining one worker must
+preserve the reservations for every other worker's pending items.
+
+## Shutdown {#idle-table-shutdown}
+
+Quiesce the local timer with `localidletableQuiesce()` on the owning worker
+before draining lines. Keep its loop, callbacks, lines and pools alive.
+
+- An owner drains the local table inline with `localidletableDrainItems()`
+  before `localidletableDestroy()`. A drain callback receives an already
+  detached item and must never refresh or remove it.
+- A registry of borrowed lines stays available until the actual line owners
+  remove their entries. Destroy the empty table on its worker. Chain storage
+  order cannot establish which neighbor drained first.
+- For a shared table run `idletableDrainWorkerItems()` on each owner WID
+  before final destruction. Owner drain detaches a message-owned item and
+  leaves the callback or cleanup to settle it exactly once.
+
+Use [Part 7](../part7-shutdown-and-signals.mdx) for the phase order.
+`waterwall.local_idle_table_indexed_unit` exercises local expiry and drain.
+`waterwall.widle_table_cancellation_unit` covers shared cancellation and removal.

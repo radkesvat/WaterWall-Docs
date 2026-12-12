@@ -1,0 +1,224 @@
+---
+sidebar_position: 1
+title: "Worker identity and shared state"
+description: "Choose an owner context, hand work to a worker, and publish atomic state and resource snapshots."
+---
+
+# Worker identity and shared state
+
+Before using a loop, pool or worker-local object, establish which worker
+owns it and whether the resource is still available. Before scheduling work,
+identify who keeps its arguments alive and who cleans up on refusal.
+
+## Worker identity and WID {#worker-thread-identity--wid}
+
+A worker ID (WID) indexes a registered worker slot. `getWorkersCount()` counts
+these slots. Every registered worker owns an event loop during normal operation.
+[lwIP engines](../packets/lwip.mdx) run on those same workers. There is no
+extra stack slot beyond the maximum of 254 event workers.
+
+An unregistered thread sees `kInvalidWID` (`UINT8_MAX`) from `getWID()`.
+Native callbacks, Darwin/BSD TUN readers, Windows capture threads, helper and
+test threads start unregistered. Only an explicit `workerBindCurrentThread()`
+establishes identity. Use `getTID()` for OS thread diagnostics.
+
+- `workerWIDIsRegistered(wid)` checks whether the slot exists.
+- `currentThreadIsWorker()` checks registration of the calling thread.
+- `currentThreadOwnsWorker(wid)` checks that the caller owns that exact slot.
+
+Worker identity survives loop and message-queue detachment until unbinding.
+Check loop and pool lifetime, message admission and callback authority
+separately. A null `loop` during teardown does not identify a different
+worker role. See `ww/instance/worker.c` and `ww/instance/global_state.h`.
+
+## Choosing a worker-context helper {#choosing-a-worker-context-helper}
+
+Never use raw `getWID()` for an affinity check, array index or resource lookup.
+An unregistered thread can accidentally match another invalid ID. Choose the
+narrowest helper for the context supplied by the caller.
+
+| Context | Use |
+| --- | --- |
+| Line callback | `lineIsOnCurrentWorker(line)` for affinity, `lineGetWID(line)` for the owner. On that worker use `lineGetBufferPool(line)` or `lineReuseBuffer(line, buf)`. |
+| Worker-message callback | The supplied worker's `worker->wid`, `worker->buffer_pool` and `worker->loop`. Avoid a second thread-local lookup. |
+| Timer, event or I/O callback | Obtain `getLoopWorkerWID(weventGetLoop(ev))` once and reuse the result. |
+| Internal event callback with no line or worker | `getCurrentWorker()`, `getCurrentWorkerWID()`, `getCurrentWorkerBufferPool()`, `getCurrentWorkerLoop()` |
+| Lifecycle callback given a WID | `currentThreadOwnsWorker(wid)` |
+| Work assigned to worker 0 by design | Explicit WID `0` and `currentThreadOwnsWorker(0)` |
+| Public or otherwise fallible entry point | `tryGetCurrentWorker()` or `currentThreadIsWorker()`, then return an error, return `NULL` or queue work if unregistered |
+| lwIP raw callback | Validate the selected engine and its owner WID before stack entry. |
+| Auxiliary device thread | Device-owned pools and channels only. Post to an explicit event worker. |
+| Diagnostic logging only | Print `workerWIDForLog(getWID())` with `%d` (`-1` for unregistered) alongside `getTID()`. |
+
+The checked `getCurrentWorker*()` family aborts on an unregistered caller.
+Only use it where registration is guaranteed. A normal callback root admits
+a call tree on one specific loop. It grants no access to another loop's
+resources. See [callback boundaries](../part7-shutdown-and-signals.mdx#4-normal-callback-boundaries).
+
+## Handing work to a worker {#worker-handoff}
+
+| Need | Mechanism |
+| --- | --- |
+| Let the current owner callback unwind | Use an embedded, zero-initialized `wloop_deferred_t` with [`wloopDefer()`](./line-tasks.mdx#owner-local-deferral). Keep the underlying obligation in the component inventory. |
+| Run on the owner of a specific normal line | Use a [scheduled line task](./line-tasks.mdx#scheduled-line-tasks) with an independently synchronized live handle. |
+| Cross workers or order work in the message queue | Use a force-queued worker message with explicit cleanup and check the submission result. |
+| Wait for elapsed time | Choose a [timer](./timers.mdx#deadline-timers) according to its clock and precision. |
+
+An owner-local deferral queues a cancellable wakeup without allocating,
+acquiring a worker-message lock or writing a wake descriptor. It cannot
+order work against external messages or cross threads. Raw loop custom
+events are reserved for non-owning loop operations.
+
+### Line-bound work {#line-handoff}
+
+The four `lineSchedule*Task*()` functions allow submission from any thread.
+The caller needs a reference **and** a gate or registry operation that prevents
+`lineDestroy()` until the scheduler acquires its own reference. Never queue a raw
+line pointer as a substitute for this contract. The tunnel must independently
+outlive execution or cancellation. A reference alone protects the allocation.
+
+The following fragment runs inside that protected submission window, with
+pending ownership published before the call. The caller owns `buf` on entry
+and supplies a non-null `on_cancel`.
+
+```c
+const line_task_submit_result_e result =
+    lineScheduleTaskWithBuf(line, run, tunnel, buf, on_cancel);
+return result == kLineTaskSubmitAcceptedAsync;
+```
+
+The boolean reports admission only. Every result transfers `buf`. On refusal
+the scheduler has already called `on_cancel` and settled the buffer. After
+acceptance, either `run` owns the buffer on the line's worker or the scheduler
+settles it after cancellation. A cancellation callback can run before the
+submitter returns and must never recycle the transferred buffer. Positive
+delays submitted from elsewhere first queue timer setup, so asynchronous
+acceptance alone cannot prove that a timer is armed.
+
+### Detached messages {#detached-messages}
+
+For a detached buffer with no line dependency, a device reader can submit
+a message to an explicit worker. This example assumes `deliver` receives
+the worker followed by the buffer and `cleanup` destroys the buffer with
+`sbufDestroy()`. Neither callback needs a device or line pointer.
+
+```c
+const worker_message_submit_result_e result =
+    sendWorkerMessageForceQueueWithCleanup(target_wid, deliver, cleanup,
+                                          buf, NULL, NULL);
+return result == kWorkerMessageSubmitAccepted;
+```
+
+Here `false` means the cleanup has already run. The retain-on-refusal
+variant returns the buffer to the caller on refusal. Choose the API before
+defining the caller's error path. See `ww/instance/worker_messages.h` and
+[run-or-cancel ownership](../part7-shutdown-and-signals.mdx#5-run-or-cancel-ownership).
+
+After handoff, the receiving event worker can recycle an exclusively owned
+ordinary buffer using `reuseBuffer(buf)` and its own live pool. A cleanup
+callback without a guaranteed live worker pool uses `sbufDestroy(buf)`.
+Never borrow the allocating worker's pool from another thread.
+
+## I/O ownership {#io-ownership}
+
+Nodes include `wwapi.h` and use opaque loop, timer, idle and I/O handles.
+`weventGetLoop()` returns the owner loop. `weventSetUserData()` and
+`weventGetUserdata()` use the same context slot as `wioSetContext()` and
+`wioGetContext()` on WIOs. Stream callbacks receive buffers. Assemble exact
+lengths with the [buffer readers](../part3-buffers-and-padding.mdx#choosing-a-container-or-reader).
+
+During normal operation only the owning worker may access, write through or
+close a `wio_t` and run its callbacks. An independent write is an owner-thread
+call outside an admitted normal callback. Serializing foreign calls or entering
+admission on the target loop never transfers ownership. Exclusive startup,
+explicit detach/attach and teardown each have separate lifecycle rules.
+
+Cross-worker producers send the buffer, destination and supported adapter
+handle through the adapter's message interface. The owner resolves the WIO,
+sends and retires it. Cancellation can destroy a detached buffer but cannot
+access the WIO or owner pool. `wioClose()` does not dispatch a foreign caller.
+`wioCloseAsync()` requests deferred close on the owner loop without granting
+foreign access.
+
+Ordinary `<node>TunnelApi()` entry points run on an event worker and consume
+the request through `tunnelapiRecycleMessage()` or `tunnelapiUnsupportedMessage()`
+in `ww/objects/node.h`. Both helpers destroy the buffer and report
+`kApiResultError` for non-worker callers. Public [node operations](../api/node-operations.mdx)
+require separate registration.
+
+## Shared atomic state {#shared-atomic-state}
+
+Access published atomic state through `ww/libc/watomic.h`. Bare reads,
+assignments and `++` bypass Interlocked on the Windows fallback. A declaration
+initializer or `atomic_init` is sufficient before publication. Fixed-layout
+interprocess mappings such as Windows launcher recovery records use their native
+synchronization contract.
+
+| Value | Storage and operations |
+| --- | --- |
+| 32-bit unsigned | `atomic_u32_t`, U32 operations |
+| 64-bit unsigned | `atomic_ullong`, U64 operations |
+| Shared object pointer | `atomic_ptr_t`, Ptr operations |
+| Native size | `atomicCompareExchangeWeakSizeExplicit` takes a `size_t` expected value on every backend. |
+| Generic integer | Use the backend's native value types. On Windows fallback even `atomic_uint` returns a signed pointer-width value. |
+
+Add, Sub, Inc and Dec return the previous value. Compare/exchange updates
+the expected value on failure. Choose memory order according to the data
+being published or acquired. A counter selecting the last worker to read other
+workers' results must synchronize those results through a shared lock or a
+release/acquire protocol.
+
+For example, the loop uses relaxed access to observe a monotonic stop request
+at its before/after-poll checkpoints. The worker control mutex protects
+lifecycle context and message lifetime. The owner closes worker-message
+admission under that mutex before closing raw custom-event admission under
+the custom-event mutex. This lets earlier messages finish publishing their
+wakes. A request alone wakes the loop without closing either gate. The
+admitted turn and its cleanup finish before acknowledgment.
+
+## Process resource snapshots {#resource-snapshots}
+
+Host and cgroup providers in `ww/base/wsysinfo.c` run only during synchronous
+global initialization and on worker 0's background sampler. Hot paths read the
+coherently published snapshot through bounded atomic operations. They never
+open system files, refresh stale state, allocate, wait or take the sampler mutex.
+Worker 0 stops its periodic timer during quiescence. The last published sample
+can age until global teardown.
+
+On Linux, report the maximum used percentage and minimum remaining allowance
+across the visible finite cgroup hierarchy. `effective_total_bytes` is the
+minimum of host physical RAM and every applicable finite cgroup ceiling,
+independently of usage. The diagnostic `cgroup_limit_bytes` can identify a
+different ancestor under higher pressure. Never use it as the effective total.
+
+Hidden or ambiguous constraints stay unavailable for conservative fallback.
+Require canonical filesystem paths for cgroup roots only. Other namespace roots
+can use forms such as `net:[inode]` or `mnt:[inode]`. A complete cgroup v1/v2
+walk with no finite limits permits host-only RAM when the mount metadata and
+kernfs root inode establish visibility of the real hierarchy root. An apparent
+`/` mount or membership path alone is insufficient. Every sample rechecks the
+cached boundary identity and reads ancestor accounting so new limits apply
+without waiting for topology rediscovery.
+
+## Typed containers {#typed-containers}
+
+`ww/CMakeLists.txt` exports STC headers to nodes. Use `stc/hmap.h`, `stc/hset.h`,
+`stc/deque.h` and `stc/pqueue.h` with the appropriate `i_type`, `i_key` and
+`i_val` definitions. Confine mutable containers to their owner worker or
+synchronize access.
+
+The build copies pinned headers to `patched-deps/stc`. Saturated compact hash
+metadata requires lookup, displacement and erase to reconstruct the exact probe
+distance. Never edit the dependency cache or let distance truncation mark an
+occupied bucket empty. User credential, name, identifier and active-IP indexes
+share one immutable secret process seed from the [runtime CSPRNG](./random.mdx).
+Direct object fixtures must initialize secure random, fast random and crypto
+in the same order as startup.
+
+## Verification {#verification}
+
+`tests/worker_identity_source_policy_test.py` rejects raw WID affinity checks,
+nested `getWorkerXxx(getWID())` lookups and tunnel-API recycle boilerplate.
+Select `waterwall.worker_identity_unit` and `waterwall.worker_context_helpers_unit`
+for worker identity and messaging, `waterwall.system_load_semantics_unit` for
+resource snapshots and `waterwall.users_index_unit` for user index behavior.

@@ -1,0 +1,163 @@
+---
+sidebar_position: 3
+title: "Event dispatch and worker messages"
+description: "Wake setup, dispatch checkpoints, admission order, WIO cleanup and the storage backing queued and timed messages."
+---
+
+# Event dispatch and worker messages
+
+Use [Part 7](../part7-shutdown-and-signals.mdx#4-normal-callback-boundaries)
+to decide whether the current call can still admit work. This reference covers
+the synchronization, wake and allocation rules that implement that boundary.
+The main entry points are `ww/event/wloop.c`, `ww/instance/worker.c` and
+`ww/instance/worker_messages.c`.
+
+## Wake setup and failure {#wake-setup}
+
+Worker startup publishes the pool shortcuts, prepares each worker's control
+wake descriptor and watcher, then creates managers and spawns workers.
+Construction failure rolls back prepared loops while their shortcuts are valid.
+
+A standalone loop can prepare under exclusive startup ownership or let its
+first wake producer or dispatcher prepare under the custom-event mutex.
+Serialize any other pre-dispatch configuration with that initial setup.
+Once dispatch starts, foreign producers can use only the published channel.
+
+On IOCP a producer running before dispatch may prepare the socket pair and
+write the wake byte. The exclusive startup owner or dispatcher registers the
+reader and submits its native receive. A short-lived producer must never own
+that receive because thread exit can cancel its native I/O. The wake byte
+lives in the native operation record so startup needs no worker-local buffer.
+
+Closing the reader invalidates the writer under the queue lock. Losing the
+reader during dispatch reports backend failure and leaves unstarted work for
+owner cleanup. A failed wake write reports refusal or degraded progress.
+Bounded polling still observes a published stop request. A failed worker-message
+wake post during a drain uses a bounded owner-local deferred retry.
+
+## Checkpoints and single-step dispatch {#single-step}
+
+Only the pre-poll and post-poll checkpoints in `ww/event/wloop.c` call the
+private `wloopNormalDispatchAllowed()` helper. A request during a single
+`wloopProcessEvents()` turn or `WLOOP_FLAG_RUN_ONCE` remains pending until
+the next checkpoint. Returning from a turn does not sample the request again.
+If the exclusive owner will never dispatch again, call `wloopBeginQuiesce()`
+outside callback roots before cleanup.
+
+- A step can run a stopped standalone loop with open admission. It restores the
+  stopped status on return. A timer-only loop without a WIO pool can step even
+  with a buffer pool, but cannot accept wake posts. On a wake-capable loop,
+  preparation failure is reported and the exclusive owner may retry setup.
+- `WLOOP_FLAG_QUIT_WHEN_NO_ACTIVE_EVENTS` applies to `wloopRun()`. A continuous
+  run reaches its next pre-poll checkpoint before deciding to exit for lack of
+  active events. Queued custom or control work prevents that exit. An explicit
+  step still services accepted cleanup if only the internal wake reader remains.
+- Bound each captured batch. In particular, drain only the captured count of
+  NIO queued writes so a callback appending output cannot extend the current
+  drain indefinitely. Preserve FIFO within custom-event and worker-message
+  batches. Keep later submissions in their inventories until the next turn.
+
+## Admission closure and control events {#admission-order}
+
+A closing checkpoint and an explicit `wloopBeginQuiesce()` use the same order.
+
+1. Close the bound worker's message admission under its control mutex.
+   That mutex protects queue and loop lifetime as well as each message
+   transaction, including wake publication.
+2. Release the control mutex, then close normal raw-event admission under
+   the custom-event mutex. Earlier message transactions have finished posting
+   their wakes. Later ones see closed admission before attempting to wake.
+
+The non-owning loop-to-worker binding is installed with message admission and
+cleared before queue and loop detachment. Standalone loops have no bound worker
+queue. Closing admission alone does not publish a stop request or drain queues.
+
+Raw `wevent_t` posts are private to the loop and worker implementation.
+They cannot carry application-owned payloads. The custom-event mutex orders
+acceptance, wake and insertion against closure. The queue stores a copy with
+loop metadata normalized to the destination. A separate control queue accepts
+required WIO cleanup until `wloopQuiesceNormalWork()` closes it. Run every
+admitted control event before publishing `Quiesced`, without inheriting normal
+callback authority. Use [run-or-cancel submission](../part7-shutdown-and-signals.mdx#5-run-or-cancel-ownership)
+for application-owned work.
+
+## WIO lifetime and close {#wio-lifetime}
+
+During normal operation, the event worker owns its WIO, descriptor, writes,
+callbacks and close. A foreign producer submits through the adapter's worker
+message interface. The owner resolves the handle. `wioCloseAsync()` requests
+owner-loop cleanup without conferring WIO access on the submitter. Cancellation
+may settle detached buffers without borrowing a foreign pool or touching the
+foreign WIO. Exclusive startup, explicit detach/attach and teardown retain
+their own ownership boundaries.
+
+| Operation | Ownership on return |
+| --- | --- |
+| `wWrite()`, `wSend()`, `wSendTo()` | Consume the buffer on every result, including WIO creation refusal. The caller retains an unregistered descriptor. |
+| Accepted empty ordinary TCP write | Consume the buffer and return zero. Preserve older writes. Do not start output, issue close or emit a completion callback. Queued writes and empty writes use the same phase gate as other writes. |
+| Empty UDP write | Send a valid zero-length datagram. |
+| `wClose()` after quiescence | Close a valid unregistered or reused descriptor. Leave a descriptor already inside its close callback to the outer close. |
+
+Keep a closing WIO discoverable by descriptor throughout its close callback
+and native descriptor release, including a close initiated or reentered by
+`wioFree()`. A pending NIO allocation keeps its original descriptor identity and
+loop until dispatch releases it. Close releases the descriptor and detaches the
+array slot. Descriptor reuse retires a closed pending NIO and creates a fresh
+WIO. Detach/attach must reject pending objects. Preserve the pending lifetime
+reference even when suppressing stale events. Dispatch or loop cleanup recycles
+detached pending WIOs before pool destruction.
+
+### Outstanding IOCP operations {#iocp-operations}
+
+Quiescence suppresses user callbacks. Retain kernel operation records through
+canceled completions and reclaim the WIO after pending dispatch and native
+references have settled.
+
+For TCP backpressure, call `wioPauseTcpRead()` and resume with `wioRead()`.
+The outstanding receive can finish while paused. Keep its bytes or EOF on
+the WIO and deliver them through the owner loop on Resume before posting a
+second receive. Destructive `wioReadStop()`, close and shutdown release this
+receive during teardown.
+
+## Message storage and lifetime {#message-storage}
+
+Ordinary messages live by value in the target worker's deque. One ring slot
+stays empty. STC rounds `capacity + 1` up, so initialization reserves one fewer
+entry than the intended slot count.
+
+| RAM profile | Initial slots | Usable entries |
+| --- | ---: | ---: |
+| L1/L2 (5/6, including `server`) | 2,048 | 2,047 |
+| Smaller profiles | 512 | 511 |
+
+The drain batch stays at 256 messages regardless of initial storage. The deque
+can grow with backlog and retains its capacity during normal delivery.
+`workerMessagesInit()` uses the [fatal heap policy](../part5-tunnel-anatomy.mdx#heap-allocation-failure).
+
+Timed messages and line tasks use fixed-size records from
+`GSTATE.masterpool_messages`. The current worker's `message_pool` uses
+`RAM_PROFILE` and generic-pool batch refill and shrink. Unregistered callers
+and callers whose local pool is gone use the shared master directly. Preserve
+its fixed, userdata-independent allocation callbacks in the generic-pool
+constructor.
+
+A record stores no pointer to its allocating worker's pool. It may return to a
+different worker's cache or settle after the source worker exits. Message
+caches outlive queued-message, engine and loop cleanup. The master outlives all
+workers and external message producers. Timed messages separately use
+[deadline timers](./timers.mdx#deadline-timers).
+
+## Splice inventory during teardown {#splice-inventory}
+
+Each splice buffer owns a private pipe pair independently of the source WIO
+and its descriptor. Complete entries move among the shared master, bounded
+worker caches and active owners. Foreign destruction returns healthy entries
+directly to the master.
+
+`GSTATE.splice_inventory` holds the bufio-owned control object. Publish it
+before imports share global state. Finalize padding and inventory limits across
+all chains before allocating complete entries on demand. Healthy entries stay
+allocated until teardown. Global-state copies borrow the same control object.
+Keep the inventory alive through all worker and master buffer pools. Its owner
+frees it and clears the pointer only after active buffers and worker/device
+caches have returned. See [splice buffer recycling](../reference/splice-buffers.mdx#recycling-discard-and-physical-destruction).

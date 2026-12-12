@@ -1,0 +1,318 @@
+---
+sidebar_position: 12
+title: "Device and lwIP shutdown"
+description: "Reader and writer gates, queued packet lifetimes, platform cleanup and worker-owned lwIP teardown."
+---
+
+# Device and lwIP shutdown
+
+Apply [the shutdown stages](../part7-shutdown-and-signals.mdx#6-lifecycle-stages-and-external-node-abi)
+to each device generation. Queue packet bootstrap before activating the reader
+as described in [Part 4](../part4-packet-tunnels.mdx#external-readers-and-packet-startup).
+
+| Boundary | Required work |
+| --- | --- |
+| Request | Close local delivery, rearm and output admission. Signal external readers without waiting. |
+| Worker quiescence | On each owner worker, detach watchers and timers. Keep buffers and callbacks' reachable state alive. |
+| Wait | Quiesce external callbacks or join reader threads. A failed join retains the native handle and everything the thread can still access. |
+| Drain and stop | Drain lines on the workers before releasing remaining shared interface, writer, route, DNS and platform resources. |
+| Restart | Open a new generation only after quiescing the old generation and joining its external readers. |
+
+## Linux capture {#linux-capture}
+
+The coordinator services inactive NFQUEUE readers with `NF_ACCEPT` during
+[rule installation](./linux-capture.mdx#linux-capture-conntrack-policy). Once
+every entry succeeds, queue reader activation behind worker packet Init.
+The coordinator continues servicing startup commands while workers remain
+gated. Active capture uses `NF_DROP` and admits detached packets to the bounded
+session FIFO without invoking tunnel callbacks.
+
+Each Netlink descriptor has one worker owner during normal operation. Stop
+closes reader and session admission. Worker quiescence detaches WIOs and
+verdict timers. BringDown waits for admitted callbacks and detached watchers
+before the coordinator takes back native ownership and every retained batch.
+Scalar residual reads and worker batch reads follow the same rules.
+
+| State at handoff | Settlement |
+| --- | --- |
+| Verdict still unsent | Send `NF_ACCEPT`. Never publish the buffer. |
+| DROP sent, buffer still private | Discard unpublished bytes. Never issue a second verdict. |
+| Packet dispatched | Preserve ordinary downstream ownership. |
+
+### Retained batches and rule cleanup {#capture-handoff}
+
+Each Capture lane privately owns its unsubmitted ordinary collector and pending
+fragment result, including a zero-output fragment barrier. Their cursors separate
+unconsumed pointers from buffers already transferred to a FIFO message. Closing
+admission does not publish this private remainder. The current exclusive owner,
+or the coordinator after admitted readers and owner watchers have quiesced,
+discards it with detached destruction and resets the cursors, byte/charge totals,
+scalar retry state, and barrier. This retirement precedes inactive NF_ACCEPT
+service. Those private packets already committed DROP and owe no further
+verdict. Accepted messages retain their own buffers, stored charges, and session
+references independently of this lane cleanup.
+
+Only after this handoff may supervised [rule cleanup](./linux-capture.mdx#rule-cleanup)
+pump the queues. Settle residual packets within the device's packet and time
+bounds and close descriptors even when firewall cleanup fails. Keep unresolved
+ledger entries across close and report them before freeing the ledger at final
+destruction. A failed verdict or drain must report failure and close the queue
+so no bound queue loses its reader. Session and generation references make late
+notifications inert after stop, restart or device destruction.
+
+### Coordinator progress during commands {#command-progress}
+
+`procRunArgvWithDeadline()` supports an optional bounded nonblocking parent-thread
+progress callback. With it, quiet-output poll waits are sliced at 5 ms and child
+reaping/termination grace also service progress. The original absolute command
+deadline remains authoritative. Each Linux Capture reader generation also
+registers a caller-owned progress record on its lifecycle coordinator thread.
+Every supervised command services these records, including another device's
+cleanup and commands without an explicit progress callback. POSIX `execCmd()`
+also services registered progress while waiting for user scripts. Those scripts
+have no deadline.
+Capture residual drains service the registry between their own bounded passes.
+After all owner watchers detach, the coordinator can resume accepting packets
+for a device before its own `onQuiesceWait` hook runs. This keeps all still-bound queues serviced during intervening cleanup.
+The generation unregisters before its device is freed. Late worker tokens retain
+no command registration. Registration, BringUp, BringDown and destruction share
+the same coordinator thread.
+
+Registered progress skips active worker-owned queues. At startup,
+`workers_run_flag == false` proves that queued worker activation has not begun.
+Otherwise, handoff requires closed and quiesced reader admission with zero
+attached watchers. The coordinator accepts packets for inactive devices. It
+drops and queues packets for active devices until the session FIFO fills, then
+stops native reads until capacity returns. A scalar receive tries to flush ready
+ordinary input immediately. It never aggregates across progress passes or opens
+a worker burst scope. One fragment result can use fitting grouped prefixes.
+
+Coordinator progress must never race worker reads, borrow worker pools or invoke
+tunnel callbacks.
+
+## TUN readers {#tun-readers}
+
+Every TUN backend calls `deviceReaderSessionEndRequest()` in the request phase
+and defers `deviceReaderSessionEndWait()` to BringDown. Publish `Down` only after
+releasing required ownership, including admitted writes.
+
+**Linux.** Close the reader generation and capacity-notification admission.
+Each owner detaches its WIO during `onWorkerQuiesce`. BringDown waits for admitted
+reads and detached watchers before retiring pending records. Queued tokens can
+outlive the device. A closed generation permits only token settlement. A failed
+runtime resume or stop notification must never silently strand a disabled
+reader or an attached watcher.
+
+**Windows.** Close receive and rearm admission, disable the one-shot thread-pool
+wait, then wait for admitted worker receives. Disable the wait again to settle a
+concurrent rearm. Quiesce native callbacks before ending Wintun. Queued
+notifications retain only the closed reader generation. The session owns the
+read event, so the backend must never close it separately. The stop event also
+serves DNS command cancellation and must survive those operations. See
+[Windows adapter ownership](../runtime/windows-shutdown.mdx#adapter-ownership).
+
+**Darwin and BSD.** Keep stop pipes nonblocking and close-on-exec. Configure
+the [session budget and FIFO](../reference/device-buffer-storage.mdx#device-receive-dispatch-storage)
+before opening a generation or allocating message records. Drop full-queue input
+without waiting for its own credits. Join the reader before resetting pool
+ownership, retiring the pool or retiring fragments.
+
+### Route and DNS restoration {#tun-restoration}
+
+Linux and BSD built-in TUN configuration commands use a supervisor with a
+7-second deadline per command, 250 ms termination grace and 64 KiB stdout cap.
+These limits exclude user scripts and impose no deadline on the whole shutdown.
+If an attempted route or Linux DNS mutation may have succeeded but ownership is
+uncertain, retain a pending record and report cleanup failure. Never delete
+potentially pre-existing host configuration.
+
+For attached Linux interfaces, serialize configuration with other network
+managers. D-Bus read, compare and write cannot form a cross-process atomic
+transaction.
+
+1. Before mutation, capture systemd-resolved's structured `DNSEx` and `Domains`
+   with supervised `busctl` commands. Preserve order, IPv6 addresses, ports and
+   server names. Check the saved link index before reads and writes.
+2. Keep pending restoration per attempted field, including failed or timed-out
+   commands. Compare the current value with the baseline and requested value.
+   Restore only a still-matching changed field and read back uncertain results.
+3. Keep unreadable or conflicting fields visibly pending and continue with the
+   other field. Do not invoke link-wide `revert` or change unrelated properties.
+   Release the snapshot at device destruction after bounded cleanup attempts.
+
+## Reader delivery and cancellation {#device-delivery}
+
+The reader session owns delivery. `device_reader_session.c` controls generation,
+admission and final release. `device_reader_budget.c` controls reservations and
+capacity notifications. `device_reader_dispatch.c` owns message settlement and
+ordered FIFO continuations. Configure the budget layout before allocating the
+first message pool. See [device receive storage](../reference/device-buffer-storage.mdx#device-receive-dispatch-storage)
+for byte charges and packet slots.
+
+Each [Linux receive worker](./device-readers.mdx#worker-owned-tun-receive) owns its
+queue's scratch. While waiting for capacity, the reader retains unsubmitted
+ordinary packets or a pending offload record and returns to the loop.
+Discard this private input only after receive roots quiesce. Shared fragment
+storage uses detached allocations under its mutex and one device-wide set of limits.
+
+### FIFO and generation checks {#generation-checks}
+
+Ordinary batches, checksum work and GSO work share each worker's session FIFO
+in both offload modes. Before each ordinary packet, the drain enters the session
+delivery gate and compares the message's saved generation with the session's
+current generation. The message and token keep storage alive between packets.
+Only a matching generation under the gate permits device or tunnel access.
+Advance the consumed cursor before handing the packet to its callback, release
+its exact stored allocation charge once, and leave the gate after that packet.
+A closed gate or stale generation sends the packet directly to cleanup. EndWait
+waits for the already-admitted callback. A reopened session rejects packets
+from the previous generation.
+
+A loop stop request lets an admitted drain finish its bounded quantum. The drain
+ends its packet-batch scope before scheduling a continuation for any remaining
+FIFO entries. The next loop checkpoint can close admission, and worker-message
+cancellation then settles pending work. Scheduling can also cancel the token
+synchronously and consume its reference. One packet-batch scope covers the
+ordinary packets and completed work entries in each quantum.
+
+### Offload settlement {#offload-settlement}
+
+A GSO step keeps the delivery gate around its bounded allocation, segmentation,
+checksum completion, and output delivery. Its generation and reservation checks
+apply to that step. Its unfinished aggregate remains the FIFO head for a later
+callback. Completed small entries share the callback's remaining packet/byte
+budget. Credits remain charged through each segment's delivery and are released
+once when the work finishes or is discarded. Refusal or cancellation destroys
+owned input and work storage and settles credits without device access, normal
+delivery, or borrowing a buffer pool, including on a foreign thread.
+
+Ordinary unfragmented TCP/UDP checksum work uses the same FIFO work admission,
+generation check and delivery gate. It copies only its compact packet and retains
+the validated checksum plan independently of reader scratch. Completion runs on
+the destination worker before publication. Canceled or stale work only destroys
+its private packet/context and settles its reservation.
+
+### Session and fragment retirement {#session-retirement}
+
+A scheduled FIFO token owns a session reference through continuation or
+cancellation. Each ordinary message separately owns a session reference, its
+unconsumed buffer suffix and the stored charge for each pointer. Cleanup settles
+only that suffix and returns the message record and its reference once. Late
+cleanup after device teardown can still reach the queue and capacity event.
+The last session reference releases dispatch storage, fragment storage, the
+message allocator and finally the capacity notifier.
+
+Close admission, wait for admitted delivery, quiesce worker producers or join
+external readers, reset exclusive pool ownership where applicable and retire
+assembly or staged buffers before reopening. No incomplete assembly crosses a
+session generation. Detach the pool pointer before delayed cleanup can release
+the last session reference. EndWait waits only for admitted delivery roots.
+Packets handed downstream follow ordinary packet ownership without a device
+receipt.
+
+## Writer shutdown {#writer-shutdown}
+
+TUN and raw devices own bounded output FIFOs per worker. Detach the published
+writer generation before closing admission. Native writes hold that generation's
+operation gate. Close waits for admitted writes without serializing them against
+one another. Retire admitted callbacks and pending native operations before
+destroying queued buffers or closing the native device or session.
+
+Late callbacks and cancellation retain only a generation reference. They cannot
+write into a reopened device or access reclaimed state. Cancellation never
+borrows a worker pool. External producer contexts must quiesce before destruction.
+
+### TUN flushes {#tun-flushes}
+
+Each TUN worker flush checks its writer generation before entering native I/O.
+The Linux batch callback also checks device stop state before emitting each
+record, and releases every dequeued buffer before returning. The lifecycle owner
+closes admission and waits from outside those callbacks. A callback must never
+close or wait on its own writer gate. A fatal native result marks the device
+failed, then requests shutdown only after the writer gate is released. The shared
+atomic GSO-refusal latch disables later aggregation for the device generation
+without changing published checksum capabilities. BringUp resets it.
+
+### Raw output {#raw-output}
+
+Raw Linux output retains an active batch and its unsent suffix across worker
+callbacks. Each native callback attempts at most one `sendmmsg()`. `EINTR` yields
+through an ordinary worker message. `EAGAIN` schedules one 1 ms retry that checks
+`poll(POLLOUT, 0)` before sending. Lack of readiness schedules another timed
+callback. Terminal readiness failures publish device failure. Keep all these
+callbacks nonblocking. Closing the writer generation makes pending
+retry tokens inert, and the coordinator discards their retained buffers after
+admitted callbacks finish. [Remove the output exemption](./device-writers.mdx#linux-raw-output-conntrack-policy)
+only after this settlement.
+
+The Windows raw backend uses overlapped WinDivert writes with a one-shot native
+completion notification. The notification only posts to the recorded worker.
+That worker reads completion results and recycles finished buffers. Stop first
+closes writer admission and waits for admitted callbacks, then disables and
+quiesces completion notifications and cancels/completes outstanding native
+operations. Only afterward may the helper destroy queued buffers or close the
+WinDivert handle. Cancellation is not evidence that the kernel has released its
+buffer. These native roots require no dedicated application writer thread.
+
+## Worker-owned lwIP teardown {#lwip-shutdown}
+
+Each [lwIP engine](./lwip.mdx#worker-owned-lwip-bridge-engines) belongs to one
+event worker. Worker-engine slots and lazy engine control objects use WaterWall's
+fatal heap allocation policy. An unavailable runtime, foreign worker or closed
+admission can still refuse engine lookup. Exhausting a bounded packet or protocol
+pool retains that pool's ordinary failure result.
+
+After stack work, the engine recomputes its next deadline and advances the owner
+wakeup only when needed. It preserves an existing earlier or already-pending
+wakeup. Repeated packet input must not postpone due protocol work indefinitely.
+Due dispatch remains bounded and yields back to the loop.
+
+Worker quiescence closes engine admission and detaches its timer root before
+`wloopQuiesceNormalWork()`. No new engine, flow or netif may appear afterward.
+Node worker drain detaches local stack roots while engine and pools remain live.
+PacketsToConnection (PTC) destroys its owned normal lines.
+ConnectionToPackets (CTP) preserves borrowed state until the
+source's Finish, even if CTP is visited first. Main node stop only releases shared
+services after all workers acknowledge drain.
+
+If a required bridge control submission is refused, the owner-engine callback
+first detaches its producer and records terminal reconciliation for owner drain.
+It then uses `signalmanagerRequestShutdownPreservingAcceptedStatus(1)`.
+An accepted shutdown retains its selected status. A refusal that initiates
+shutdown selects failure. Unavailable orderly handoff still hard-aborts. This
+request never replaces PCB, registry, buffer or line settlement.
+
+Pretend UDP input validates its transport checksum before publishing a child.
+An accepted PTC child belongs to its exact engine/netif/generation even before
+the first receive callback creates a normal line. Route cleanup drains both
+mapped flows and any remaining exact-route children before removing its netif.
+
+### Checksum mode through drain {#checksum-drain}
+
+The trusted TUN/PTC checksum mode is selected before receive activation and
+normal worker dispatch. Keep it immutable through shutdown and local device
+restart. Queued partial packets and PCBs retain that contract until settlement.
+Existing session generations, delivery gates, detached-output cleanup and owner
+drain provide lifetime protection. Never clear a neighbor's mode during destroy.
+
+PTC's certified inline packet output holds the existing output gate through the
+TUN payload callback. It does not bypass stopping checks. All other packet output
+retains one detached sbuf through run-or-cancel worker delivery. Cleanup destroys
+that sbuf without dereferencing the tunnel or borrowing a worker pool. Both paths
+leave normal-line drain, Finish propagation and engine teardown unchanged.
+
+### Engine and shared pool release {#engine-release}
+
+`workerPerformTeardown()` settles detached worker messages, releases the engine,
+then destroys the saved loop and pools. Message detachment already cleared
+`worker->loop`, so engine cleanup uses its saved explicit loop reference. Retained
+pbufs and deferred timer roots must settle before their storage disappears.
+Shared pool/port/quota finalization and ISN-secret erasure occur after all engines
+and workers exit. Destroying one engine must not affect another's live state.
+Dynamic slab finalization requires every checked-out pool object and external
+retained-buffer charge to have settled. Drain engine caches before releasing
+slabs, and keep allocator synchronization alive through the final release.
+Custom pool descriptors retain their registration across runtime lifetimes.
+Reinitialization may reset counters only after the previous slabs are gone.
+Scoped port claims live inside their PCB allocation and unlink before that
+allocation is returned, including TCP TIME_WAIT retirement.

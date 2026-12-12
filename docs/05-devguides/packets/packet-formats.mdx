@@ -1,0 +1,389 @@
+---
+sidebar_position: 10
+title: "Packet formats and checksum rules"
+description: "Ping, Ping6, ProtoSwap, Obfuscator and Encryption layouts, validation and callback directions."
+---
+
+# Packet formats and checksum rules
+
+Apply [packet ownership and direction](../part4-packet-tunnels.mdx)
+before transforming a buffer. Check the actual header lengths, fragment
+policy and [checksum request](../part4-packet-tunnels.mdx#packet-checksum-repair-boundaries)
+for each packet. See [FakeTcpHeader](./fake-tcp-header.mdx) for its
+independent representation, counters and size limits.
+
+## Ping ICMPv4 framing {#ping-icmpv4-framing}
+
+`PingClient` and `PingServer` exchange independent data packets in each
+direction. Each accepted carrier yields one native packet on the arrival
+worker, including repeated carriers.
+
+```text
+[existing IPv4 header H][ICMP header 8][native payload B][saved protocol 1][sender role 1]
+```
+
+`H` includes IPv4 options and ranges from 20 to 60 bytes. Encode retains the
+IPv4 addresses, TTL, DSCP/ECN, ID, DF and options, sets protocol 1 and updates
+the total length. The eight-byte ICMP header contains the configured type and
+code, the ICMP checksum, and two 16-bit values in network byte order. Setting
+either `identifier` or `sequence-start` enables these fields. The omitted field
+defaults to a stable random nonzero identifier or initial sequence 1. The
+node shares its sequence across workers and advances it modulo 65536 on a
+successful encode. The encoder writes both fields as zero when neither setting
+is present. The checksum covers all `B + 10` ICMP bytes. The penultimate byte
+holds the saved IPv4 protocol, including protocol 0. The final byte holds the
+sender role (client 1, server 2).
+The transmit defaults are type 8 and code 0, and both settings accept byte
+values or supported names. Code names resolve within the selected type.
+
+Decode validates the exact IPv4 length, IPv4 protocol 1, minimum ten-byte
+ICMP message, opposite role, and native transport geometry. TCP data offset,
+UDP length (with IP padding allowed), and minimum ICMP size are checked.
+Other native protocols allow an empty opaque payload. Verify the IPv4 and
+ICMP checksums or complete a pending carrier repair. Receive accepts the
+peer's type, code, and checksummed bytes 4–7. The role check rejects reflected
+Echo payloads from the local node. Unrelated ICMP that passes the same checks
+can be delivered, so select the intended peer at capture.
+
+### Echo replies, padding and options {#ping-reply}
+
+With `send-replies` enabled, a validated type-8, code-0 carrier also yields an
+Echo Reply toward the incoming carrier's sender. The reply copies the
+identifier, sequence and complete ICMP payload, including the role byte. It
+swaps the IPv4 addresses, sets TTL 64 and recomputes the IPv4 and ICMP
+checksums. The sender's opposite-role check excludes the reply from native
+delivery. A type-0 carrier with the peer's role still follows normal decoding.
+
+The 1,500-byte carrier ceiling leaves 1,490 bytes for the native packet.
+Both nodes reserve ten bytes of left padding for in-place encode, which
+also works with zero tailroom. Decode restores the native protocol and
+length using the IPv4 header as received. Reassemble fragments at the
+packet adapters. The transform rejects MF or a nonzero fragment offset on
+both paths and accepts DF alone.
+
+Before checksum repair or buffer mutation, both paths inspect the IPv4 options
+in the shared header. Drop the packet if it contains Loose Source and Record
+Route (LSRR, type 131) or Strict Source and Record Route (SSRR, type 137), even
+when the recorded route is complete. A source-routed packet's current IPv4
+destination can differ from the destination used for its transport checksum.
+Reject option lengths that prevent safe traversal. Preserve other well-formed
+options.
+
+### Address rewriting and checksum scope {#ping-addresses}
+
+Encode completes an explicit native checksum repair before framing. For UDP,
+this computes and enables the checksum even if it was zero. Encode then removes
+the source and destination address contribution from TCP and UDP checksums.
+Decode adds the contribution of the received addresses and recomputes the
+IPv4 header checksum. Without native repair, a zero UDP checksum stays zero
+during framing and address rewriting, and corrupt native transport checksums
+retain their residual. A carrier repair covers only the visible IPv4 and ICMP
+checksums. ICMPv4 has no address pseudo-header.
+
+```text
+TunDevice -> PingClient -> RawSocket
+RawSocket -> PingServer -> TunDevice
+```
+
+A direct pair carries the native addresses on the wire. When native and wire
+addresses differ, configure IpOverrider on either side of Ping as required.
+On the native side it sees native protocols and updates TCP and UDP checksums
+for its address rewrites. On the carrier side it sees ICMP and rewrites the
+shared IPv4 header. A fixed inverse mapping can restore a known address pair.
+If several native destinations map to one carrier address, the frame carries
+no original address from which to recover them.
+Protocols that protect the IP addresses themselves need their own policy.
+Capture the peer's wire source address and protocol 1. With IpOverrider
+between RawSocket and the decoder, set `"opaque-flow-mode": "peer"` explicitly
+if peer-based placement is desired.
+
+## Ping6 Echo framing {#ping6-echo-framing}
+
+Ping6 uses two independent Echo Request sessions. When replies are enabled,
+the exact reply clone travels back toward the sender before the native
+packet continues in its received direction. Ping6Server sends the clone
+with `tunnelPrevDownStreamPayload()` and delivers the native packet with
+`tunnelNextUpStreamPayload()`. Ping6Client uses `tunnelNextUpStreamPayload()`
+for the clone and `tunnelPrevDownStreamPayload()` for native delivery.
+
+Direct Ping6 uses `[existing IPv4 H][Echo 8][native body B][P 1]`.
+Ping6 `ipv6-in-ipv4` uses `[existing IPv4 H][IPv6 40][Echo 8][native body B][P 1]`.
+Actual H = 20..60 includes options, and P = 0..255 is the original protocol in
+the final declared IP byte. Visible IPv4 protocols are 58 in direct mode and
+41 in IPv6-in-IPv4 mode. Echo Request is type 128, Echo Reply is type 129,
+and both use code zero. For a native packet of `N = H + B` bytes, framing `F` adds 9 or 49 bytes.
+Total length is `N + F` and tracked Echo payload length is `B + 1`. Both inputs and decoded outputs are native IPv4.
+
+Ping6 mode omission selects `direct`. Only exact `direct` and `ipv6-in-ipv4`
+strings are accepted. Direct forbids either IPv6 address key by presence and uses
+fixed zero/zero pseudo-addresses, including when unused codec fields are nonzero.
+IPv6-in-IPv4 mode requires `local-ipv6`/`peer-ipv6` as actual inner local/peer endpoints,
+mirrored at the peer. Bare IPv6 syntax accepts compressed IPv4 tails, ULA, global
+and link-local unicast. Reject unspecified, loopback, multicast, IPv4-mapped,
+brackets, zones, prefixes, malformed encoding and embedded NULs. No public IPv6,
+OS assignment or common subnet is required. The pair is not authentication.
+No negotiation, automatic mode detection or runtime switching is supported.
+
+### Inner IPv6 and ICMPv6 validation {#ping6-validation}
+
+Generated inner IPv6 has version 6, native TOS as Traffic Class, Flow Label zero,
+Next Header 58, Hop Limit 64 and Payload Length 8+B+1. Admission proves the complete
+base header, exact inner/outer lengths, immediate Next Header 58 and explicit
+peer-to-local 16-byte endpoint pair before repair, reply or tracker admission.
+Extensions, Fragment headers and jumbograms are rejected. Accept other received
+Traffic Class, Flow Label and Hop Limit values, including zero. Consume as an
+endpoint without forwarding decrements or outer/inner Traffic Class equality.
+
+ICMPv6 uses Next Header 58, full Echo length (8+B+1), and the actual validated
+inner addresses in IPv6-in-IPv4 mode, fixed zeros in direct. Exclude both IP headers
+from Echo bytes and include final P at its actual parity. Preserve arithmetic-zero
+checksums without UDP substitution. The IPv6 header has no checksum. This is a
+fixed WaterWall carrier convention, not a general IPv6 router, full RFC 4213
+implementation or automatic native recovery using ordinary ping tools.
+
+TCP requires a complete minimum header and valid data offset. UDP requires its
+minimum header and a declared length within B, retaining accepted IP padding.
+ICMP requires its generic header. Other protocols are opaque, including empty B.
+A zero trailer is valid. A missing trailer is not. Exact buffer/IP total length
+agreement is mandatory. Valid unmatched replies need no trailer or native framing.
+Consume an exact outstanding match or forward the whole carrier unchanged.
+Candidates with unsupported type/code, invalid geometry/checksums or oversize
+are dropped. Valid unrelated protocols retain bytes and pending repair intent.
+Select a dedicated carrier stream. Ordinary pings can satisfy this format.
+The trailer offers no signature or peer authentication.
+Each node's correlation scope is one logical carrier peer, selected by the chain.
+
+### Address and checksum handling {#ping6-addresses}
+
+Preserve source/destination, options, ID, DF, TTL and TOS/DSCP/ECN locally. Only
+protocol, length and IPv4 checksum change for framing. Transit changes survive.
+No original header copy exists. No `local-ipv4`, `peer-ipv4`, `ttl` or `tos`
+settings are accepted. Configure `identifier`, `sequence-start`, and
+`send-replies` alongside Ping6's mode-dependent settings above. Empty or
+omitted settings select direct mode. Address rewriting and restoration belong
+to the chain.
+
+```text
+TunDevice -> Ping6Client -> IpOverrider -> RawSocket
+RawSocket -> IpOverrider -> Ping6Server -> TunDevice
+```
+
+Capture the peer's network address and protocol 58 or 41 according to the mode.
+An intervening IpOverrider
+breaks direct decoder discovery, so examples intending carrier locality use
+explicit `opaque-flow-mode: "peer"`. Do not change automatic-neighbor discovery.
+
+Before framing, complete an explicit native repair request under original
+protocol/addresses. Then use `updateIpv4TransportChecksumAddresses()` for TCP/UDP
+actual-address to zero/zero normalization. After stripping, restore zero/zero to
+current addresses and recalculate only the surviving IPv4 header checksum.
+Disabled UDP zero and invalid native residuals survive absent native repair.
+Carrier repair authorizes visible checksums only, never hidden native repair.
+Opaque protocols can protect addresses/header fields themselves. Preserve or
+restore those fields or use a protocol-aware transform. ICMP quoted bytes are
+not translated. Native checksum lengths exclude framing/trailer and UDP padding.
+
+### In-place framing and size limits {#ping6-size}
+
+Advertise per-instance F = 9 or 49 bytes of left padding during construction.
+Never assume tailroom. Encode shifts left F, overlap-safely moves the actual
+header left F then body left one, and writes P into the final free byte. Decode
+saves P, moves body right one then header right F and advances the cursor F.
+Reacquire pointers after shifts. Packed header and byte/checksum operations must support unaligned input.
+Refuse malformed geometry, fragments, excess size and insufficient headroom
+before repair/mutation or sequence/tracker admission. Call mutating helpers
+outside assertions so Release performs them too.
+
+Both entry points reject MF or nonzero offset, for all native protocols and with
+either repair-flag value, before native parsing or mutation. DF alone is accepted
+and preserved. Reassemble native fragments before encoding and fragmented
+carriers before decoding. `preserve-fragments` does not make them admissible.
+Inner IPv6 Fragment headers are rejected rather than reassembled here.
+The 1,500-byte final ceiling permits at most 1,491 bytes of **complete native IP**
+for direct Ping6 or 1,451 for IPv6-in-IPv4 Ping6. The user budgets all chain overhead and actual path MTU through TunDevice device-mtu, applicable CTP/PTC mtu and core misc.mtu in
+both directions. Larger core/device MTUs do not waive the ceiling. No PMTU,
+negotiation, MSS, segmentation, fragmentation or automatic MTU configuration is
+added. Drops retain the shared five-second ERROR limiter and report geometry,
+reassembly, size, checksum, headroom and bounded tracking failures with byte limits.
+
+### Reply matching and reentry {#ping6-reply}
+
+An IPv6-in-IPv4 reply also reverses the received inner pair, preserves exact Echo
+length and payload, copies inner Traffic Class independently of outer TOS, and
+sets Flow Label zero, Next Header 58 and Hop Limit 64. Outer reply policy remains
+reverse received addresses, generated ID, TTL 64, copied outer TOS and cleared
+fragment flags. Clone before native restoration/stripping. Carrier repair only
+repairs admitted visible IPv4/ICMPv6. Hidden native checksum restoration still
+uses the surviving outer IPv4 pair, never the inner IPv6 endpoints.
+
+Each node has synchronized 1024-entry outstanding/replay rings and a local random
+key. Correlation uses type/code, identifier, sequence, Echo payload length and
+keyed digest of exact normalized body plus trailer, excluding network addresses
+and WID. Matching replies clear their entry. Bounded replacement permits an old
+evicted identity to return. Mark requests before callbacks. Duplicate requests
+deliver data once while remembered and can receive another optional reply.
+Tracking remains active with send-replies false and works across arrival workers.
+It is bookkeeping, not authentication or reliability.
+
+Send-replies defaults false independently at each endpoint. True clones before
+native restoration, preserving identifier, sequence and exact body/trailer.
+Reverse the received addresses, copy TOS, use TTL 64, the existing reply-ID
+generator and cleared fragmentation flags. Recalculate checksums over actual IHL
+and full Echo length. Do not repair hidden native checksums in the clone. Hold a
+temporary line reference and check logical aliveness across the reply callback
+before continuing with the still-owned original. These zero-line-state middle
+transforms retain lifecycle forwarding and never create/destroy normal lines,
+destroy packet lines, start private readers or redistribute native packets.
+
+## ProtoSwap checksum representation {#protoswap-checksum-representation}
+
+ProtoSwap normalizes the TCP/UDP checksum's source and destination address
+contributions to zero before mapping, then restores the current addresses'
+contributions when decoding. The actual IP addresses stay intact. The mapped
+checksum still uses the native TCP (`6`) or UDP (`17`) pseudo-header protocol,
+not the mapped number. Address rewrites between endpoints therefore preserve
+valid checksums after decoding, without payload scans, packet expansion, or
+per-flow state. Both endpoints must use this checksum convention.
+
+Without an existing recalculation request, the incremental adjustment preserves
+invalid checksum residuals and detection of payload corruption. Disabled IPv4
+UDP checksum zero stays zero. Enabled UDP arithmetic zero is transmitted as
+`0xffff`. TCP zero is an ordinary checksum value.
+
+Every fragment receives the protocol mapping. Only the fragment containing both
+transport checksum bytes receives the address adjustment, including a later TCP
+fragment after an 8- or 16-byte first fragment. Fragmentation may occur before
+encoding or between endpoints. Checksum conversion itself needs no reassembly
+or ordering state. Plain ProtoSwap forwards decoded fragments on the current
+worker. Any required fragment association belongs to the later consumer.
+Fragments of one datagram must receive consistent final addresses. Malformed
+IPv4/transport lengths, partial checksum fields and invalid local fragment
+geometry pass through unchanged, with their pending request preserved. Trailing
+buffer bytes are excluded from the transform. Final writers still validate the
+packet length.
+
+### Transitions and address contributions {#protoswap-transitions}
+
+Native shaping and port ghost run before upstream normalization. An existing
+checksum request is completed under the native protocol and actual addresses
+before encoding, in either callback direction. A failed request prevents mapping.
+For fragments, that request repairs only the IPv4 header. Decoding restores the
+address contribution and native protocol before downstream port restoration or
+TCP/TLS parsing. Existing downstream checksum requests are handed onward.
+Upstream decoding can complete them immediately. ProtoSwap creates no new
+recalculation request. Arbitrary payload edits while mapped require a transform
+that understands this checksum convention.
+
+The shared `updateIpv4TransportChecksumAddresses()` helper takes an effective
+TCP/UDP protocol separately from the visible IP protocol and explicit old/new
+address contributions in network byte order. This byte-oriented helper must
+never manage an sbuf's checksum request. It applies RFC 1624 equation 3 with 16-bit complements and
+end-around carry, and changes at most the two transport checksum bytes.
+For whole packets, validate TCP minimum header/data offset or UDP declared length
+against IPv4 total length using the effective protocol. For fragments, compute
+`fragment_start = fragment_offset * 8` and locate TCP offset 16 or UDP offset 6
+relative to the original IP payload. Never form a later-fragment TCP-header
+pointer or require every fragment to contain a full transport header.
+
+Preflight the complete transition before any mutation or request consumption.
+A no-match or rejected transition must leave bytes and the request unchanged.
+A successful encoder must not hand a normalized packet with an unsettled request
+to a generic writer. Mapped protocol `1`, for example, would select ICMP checksum
+logic. Preserve the post-transition request per duplicate or delayed packet.
+Never restore a consumed request from an earlier cached boolean. An already
+mapped upstream packet is decoded exactly once at this node and forwarded native.
+
+## Obfuscator stream and packet roles {#obfuscator-stream-and-packet-roles}
+
+ObfuscatorClient encodes upstream and decodes downstream. ObfuscatorServer
+decodes upstream and encodes downstream, so framed traffic arriving through a
+server-side TcpListener is unwrapped before forwarding to the next application
+node. Bridge reverses callback direction. Two transport-at-next Bridge legs use
+the Client role. Shared codec operations make no tunnel callbacks. Wrappers keep
+same-direction publication and the exact line's lifecycle obligations.
+
+With `tls_record_header` enabled, ObfuscatorClient and ObfuscatorServer reserve
+normal-line receive state through `tunnelCreate()`. Both supported Init directions
+initialize that state before forwarding. Upstream Est remains pass-through.
+Exact worker packet lines bypass this state and preserve one-packet/one-record
+validation, checksum requests, and oversized-datagram drops. Packet Finish remains
+same-direction forwarding and never destroys the packet line.
+
+Ordinary stream deliveries split into records with at most 65,535 body bytes.
+XOR and skip operate per record. One encoded aggregate is sent per delivery.
+Complete received records become one decoded aggregate, with partial tails kept
+for later input. Receive retention is bounded by 2 MiB plus one maximum wire record
+(65,540 bytes), for a fixed total of 2,162,692 bytes. This is independent of
+pool sizes, RAM profile and splice settings.
+Pause/Resume use transparent defaults in both directions, including repeats.
+Complete records decode into the current aggregate without waiting for Resume.
+Only an incomplete suffix remains in the read stream. XOR and record processing
+remain necessary for every payload, so these nodes do not permanently bypass.
+Aggregate transformation follows [Part 2's FIFO and advisory Pause rules](../part2-lines-and-callbacks.mdx#flow-control-roles-and-admission).
+Malformed records and overflow close the borrowed normal line through its owner.
+Record the Init source direction before forwarding. Error close destroys local
+state, finishes the opposite side, then the still-live source side while holding
+a line reference. This supports both upstream and downstream Init without
+destroying a right-side owner's line before left-side cleanup. Received Finish
+releases state and continues only away from its sender.
+
+## Encryption packet profile {#encryption-packet-profile}
+
+`EncryptionClient` and `EncryptionServer` use normal L4 lines by default.
+At `Init` they choose stream records for TCP or a flexible offer, and one
+authenticated record per datagram for exact UDP.
+
+Explicit `packet-mode: true` selects Layer-3 metadata, zero line-state size
+and packet-tunnel defaults. The client encrypts upstream and the server encrypts
+downstream. Each decrypts in the reverse direction. Both borrow chain-owned
+packet lines and synchronously forward each accepted packet in the original
+callback direction. Malformed input, wrong keys and authentication failure
+cause the packet to be recycled locally.
+There is no record reader, chunking, retained fragment, per-flow state or timer.
+
+The packet profile only accepts `xchacha20-poly1305`, also its omitted-algorithm
+default. Normal L4 lines support ChaCha20-Poly1305 and AES-GCM.
+Only the L4 profile accepts `max-frame-size`. Both profiles use the salt as the
+BLAKE2s key for the first round, so the salt may contain at most 32 bytes.
+Repeated rounds use the password directly on normal L4 lines, where more than one
+round limits the password to 32 bytes. Packet mode uses SHA-256(password) as
+the fixed-size key for repeated rounds and derives separate client-to-server
+and server-to-client keys from the resulting base key. Each outgoing packet
+draws a fresh 24-byte nonce from the cryptographic random source. Opposite
+directions cannot decrypt one another's packets. Receivers can decrypt packets
+after loss or reordering. They can also accept a replayed authenticated packet.
+
+### Authenticated packet layout {#encrypted-packet}
+
+```text
+plain:     [IPv4][visible TCP/UDP header + options][transport payload]
+encrypted: [IPv4][visible TCP/UDP header + options][nonce:24][ciphertext][tag:16]
+```
+
+There is no TLS-like or second IP header. Actual IPv4 IHL/TCP data offset locate
+the payload. Header/options, addresses, ports, sequence, acknowledgment and flags
+survive. Only IPv4 length, UDP length and visible checksums change. The visible
+protocol is AEAD associated data. Mutable IP/transport headers are not protected,
+allowing `IpOverrider`, port rewriting and TTL updates. Ciphertext authentication
+does not claim header integrity. Empty transport payload is valid.
+
+Admission requires exact, complete unfragmented IPv4 TCP or UDP, valid TCP header
+bounds, and UDP length exactly equal to IPv4 payload length (no UDP padding).
+Reject MF/nonzero fragment offsets, IPv6, trailing bytes and unsupported visible
+protocols. DF alone is accepted. Ordinary input must have valid visible IPv4 and
+TCP/UDP checksums. Disabled UDP checksum zero is accepted and preserved. Checksum
+repair intent authorizes outgoing repair and waives only visible received checksum
+authority, never geometry or AEAD verification. Explicit repair enables a UDP
+checksum even from zero. Successful transforms settle checksum intent.
+
+Expansion is exactly 40 bytes. Final IPv4 length cannot exceed 65535. The generic
+codec does not impose FakeTcpHeader's 1500-byte cap or discover the path MTU.
+It advertises 24 bytes of left padding and manages the tag's required capacity.
+It never adjusts TCP sequence/ACK, MSS or application MTUs. Callers must plan
+payload expansion where sequence or MTU accounting belongs.
+
+**Focused tests**
+
+- `waterwall.ping_wire_unit`, `waterwall.ping6_wire_unit` and their `ping_flow_unit` and `ping6_flow_unit` counterparts cover framing and direction.
+- `waterwall.ipmanipulator_protoswap_unit` exercises protocol mapping.
+- `waterwall.encryption_packet_unit` and `waterwall.encryption_packet_nodes_unit` cover the codec and nodes.

@@ -1,0 +1,204 @@
+---
+sidebar_position: 9
+title: "WireGuard carriers and bindings"
+description: "Packet and normal-line ownership, timers, carrier queues, binding admission, retirement and shutdown."
+---
+
+# WireGuard carriers and bindings
+
+The client creates a normal UDP carrier on worker 0. The server borrows
+ingress lines and publishes inner packets on the chain's worker packet line.
+Only [PacketsToConnection (PTC)](./lwip.mdx#packetconnection-bridge-ownership)
+creates inner normal lines in connection mode. Follow
+[Part 4](../part4-packet-tunnels.mdx#dual-role-handlers-must-check-the-exact-role-first)
+for packet and normal Finish handling.
+
+## WireGuard authenticated packet-to-connection ownership {#wireguard-authenticated-packet-to-connection-ownership}
+
+For `WireGuardClient`, start at `upstream/payload.c` for an inner IP packet or
+`downstream/payload.c` for a message from the carrier. `WireGuardServer`
+receives carrier messages upstream and inner IP packets downstream. In each
+node, `common/output.c` sends messages produced by the shared WireGuard engine
+to the appropriate neighbor. A handshake timer can reach this same output path.
+
+WireGuard protocol state has one event-worker owner per node. Cross-worker input
+is bounded and never borrows a foreign pool. WireGuardClient owns one normal
+carrier and requires one complete WireGuard message per payload callback in both
+directions. Its endpoint seeds the destination address, port and UDP protocol
+before Init without pinning. Subsequent nodes apply their ordinary destination
+selection. It neither searches for a named connector nor reads connector-private
+endpoint state. Framing nodes may convert these datagrams to a stream and back.
+The selected transport owns DNS and socket addressing.
+
+### Node initialization and MTU {#initialization}
+
+Direct engine callers can pass a separate 32-byte private key to
+`wireguardDeviceInit()` or load it into `device.private_key` before initialization.
+Both forms derive the same public identity.
+
+Both wrappers resolve the optional node `mtu` in inner IP bytes at construction.
+An explicit value must be an integer in `68..65535`. When omitted, the padding
+ceiling is the smaller of core `misc.mtu` and `WIREGUARDIF_MTU` (1420 bytes).
+Direct callers of `wireguardDeviceInit()` get a 1420-byte ceiling. For outbound
+transport data below the ceiling, round the inner packet length up to a multiple
+of 16 and cap the padded length at the ceiling. At or above the ceiling, encrypt
+the original length with zero padding bytes added. In server connection mode an
+explicit `mtu` also configures the embedded PTC netif. With the setting omitted,
+the PTC netif uses core `misc.mtu` in full.
+
+Configured private, public and preshared keys require canonical Base64 encoding
+of exactly 32 bytes. Decode with an explicit 32-byte output capacity. Checking the
+decoded length after an unbounded write cannot protect the destination.
+
+### Client queue and carrier identity {#client-queue}
+
+The WireGuardClient timer can send handshake datagrams once next Init returns on
+the live current carrier and downstream pressure permits writes. The client
+processes messages from that exact carrier independently of transport Est. The
+client retains up to 128 inner packets and 1 MiB of allocation while waiting for
+a send key. It drains the FIFO before sending fresh packets. If the final send
+check rejects the key, the engine returns the original plaintext and the client
+restores a dequeued packet at the front. The queue expires 90 seconds after the
+last fresh packet accepted into it. Handshakes, queue admission refusals and
+restoring the head leave that deadline in place. The client discards an expired
+queue before admitting fresh packets or draining on a timer tick or handshake.
+Worker 0 recycles packets dropped by the queue at admission, expiry or
+worker stop through its own pool, including packets received from other workers.
+
+Client receive processing binds cookie challenges to a nonzero opaque carrier
+generation, renewed for each created carrier. It does not invent a network
+address or learn the physical endpoint from incoming data. Cryptographic peer
+authentication remains mandatory, and output uses the current owned carrier.
+
+### Server ingress and rekey buffering {#server-ingress}
+
+WireGuardServer's UDP ingress snapshots use the source address and
+`routing_context.peer_source_port`. The address context's port can be the local
+listener port. Server cookies bind to that actual remote IP/port, and only
+authenticated proof/data updates a peer's learned endpoint. Server replies retain
+the exact ingress handle.
+
+In either server mode, an inner packet for a previously authenticated peer
+with a live carrier can trigger a handshake when its send key is unavailable.
+The server may retain the first packet on that binding for up to 90 seconds.
+Each binding retains at most one existing buffer with an allocation charge of
+at most 128 KiB. All bindings share the node's `max-pending-rekey-bytes` budget.
+Charge the allocation on retention and return it on transfer or discard. Further packets while that slot is occupied are
+dropped. A usable send key releases the held packet to the same authorized
+binding and carrier. Expiry, loss of the carrier, binding retirement and
+shutdown release the held buffer.
+
+## Deadlines and clock selection {#deadlines}
+
+Both engines track one-way traffic for each peer independently of
+`persistentkeepalive`. Sending the first unanswered nonempty data packet starts
+a 15-second wait for authenticated input. Further sends leave this deadline in
+place. Receiving nonempty data starts a 10-second wait for an authenticated
+reply. An empty transport packet can satisfy either wait without starting
+another one. When the send-side wait expires, the peer initiates a handshake.
+An outstanding initiation retries with a fresh handshake after five seconds,
+even while the previous key can still carry traffic. The initiation timers add
+up to 333 ms of jitter and run on the next protocol tick. A passive peer's
+handshake attempt expires after 90 seconds. Fresh local demand can start
+another attempt. Key age requests rekey once per key. A delayed cookie for an
+expired initiation cannot renew its attempt. An active client continues trying
+to connect while keyless.
+
+Traffic timers use the owner loop's cached monotonic time to schedule keepalives
+and detect unanswered data. The client samples fresh monotonic time for its
+400-ms carrier retry limit. The engine uses fresh time to space ordinary
+handshake initiations and enforce the 90-second retry window. A valid cookie
+reply only caches the cookie and its receipt time. The next scheduled initiation
+or response to a valid initiation uses the cached cookie while it remains valid.
+The client uses fresh time for queue expiry, and the server samples fresh time
+when it holds a packet and before releasing it for encryption. Transport key
+rejection and session-secret erasure check fresh time. Generating a cookie
+secret during construction uses a thread-independent clock. The on-wire TAI64N
+timestamp uses wall time.
+
+An already paused carrier or refused worker handoff leaves a due keepalive
+pending for the next protocol tick. When many peers are due together, the timer
+rotates send opportunities across peers and still checks each peer for expired
+keys on every pass. A datagram admitted before Pause can finish its handoff on
+the live, authorized carrier.
+
+### Session cleanup deadlines {#session-cleanup}
+
+Session-secret erasure is armed independently of current-key validity. The first
+unfinished handshake arms cleanup, and successful session derivation resets its
+540-second deadline, including responder next-only sessions. Ordinary data and
+retries do not extend it. Erasure securely clears all session slots and unfinished
+handshake state while preserving static peer configuration and the greatest
+authenticated initiation timestamp. The fixed 165-second receive rekey deadline
+also runs independently of persistent keepalive scheduling.
+Current, previous and next keypairs are also zeroed individually when each reaches
+180 seconds or its local sending-message limit. This leaves the independent
+handshake cleanup deadline armed. Session installation passes the new keypair by
+pointer so the caller can wipe its temporary without an extra by-value copy.
+
+## Connection-mode bindings and retirement {#binding-retirement}
+
+WireGuardServer's connection pipeline
+is `server (L3) -> PTC -> user binding -> UserController -> configured next`.
+The helper attaches a consistent current account/profile to each PTC-owned normal
+line before Init, preserving its inner client source. UserController reserves the
+inner source IP key, counts TCP/UDP flows, and charges inner payload only.
+
+Key/range continuity uses installed-table generations and a credential continuity
+floor preserved only across unchanged key/range membership. The 400 ms owner
+timer checks cached eligibility for every active connection-mode binding, even
+on the same generation. Expiry and local quota exhaustion start retirement even
+when the peer sends no traffic. A fresh packet checks its own binding, and a new
+table generation triggers reconciliation. The owner indexes live peers by public
+key and WireGuard receiver index. IP routing and address reservations use prefix
+lookups. Worker messages identify bindings by a non-reused epoch and revalidate
+them under the bindings lock. A retiring range stays in the reservation index
+after its cryptographic peer is removed.
+
+Close the binding gate before posting range retirement to every PTC owner.
+Retire owned normal lines, UDP entries and child PCBs, pending TCP PCBs/TIME_WAIT
+and post-line closers. Release
+reservations through ordinary closure. The old range stays reserved until all
+owner acknowledgments settle. Input affinity, deferred Init and reverse output
+carry/check a non-reused binding epoch. A stale packet cannot acquire the range's
+next owner. Cancellation only notifies the barrier and keeps admission closed.
+
+An already authenticated, usable binding validates its saved identity, key/range
+continuity and cached account eligibility during control credential rejection.
+It may rekey even after its crypto keys expire. An occupied provisional slot does
+not qualify. New peer bindings and every new PTC-owned inner Init require current
+fresh admission, including Init delayed across rejection. Denying one new flow
+must close only that flow. Retirement, key/range reassignment, cached account
+revocation and terminal continuity still close the binding gate.
+
+## WireGuard worker ownership and retirement {#wireguard-worker-ownership-and-retirement}
+
+WireGuardClient owns and drains one worker-0 normal carrier and its bounded
+initial packet FIFO. WireGuardServer borrows ingress lines from UdpListener.
+Shutdown detaches each handle and requests Finish through the adapter owner.
+Opening an ingress charges an unauthenticated slot. Its first authenticated
+binding returns the slot. A live ingress losing its last binding must obtain
+a new slot or close on its line owner. When a new ingress needs a slot, the server
+can reclaim one from a previously authenticated endpoint with no remaining
+bindings. The old endpoint keeps its slot until its owner accepts the close
+request. After a refusal, subsequent arrivals get a turn with other reclaimable
+endpoints. Detach returns any outstanding slot exactly once, including during
+shutdown.
+
+Ingress detach and binding retirement destroy the corresponding server-side
+buffer held for rekey. A carrier on another worker can close while that buffer
+is held, so cleanup must preserve buffer-pool ownership. Worker 0 releases any
+remaining held packets during quiescence.
+Both nodes close dispatch admission before deleting timers. Queued task/cancel tokens
+settle while the tunnel state and chains remain allocated. Inserted PTC and
+UserController helpers receive stop from the central chain traversal exactly once.
+
+Connection-mode range retirement closes binding admission before all-worker PTC
+drains. Cancellation is notification only and leaves the range reserved. Only
+successful completion plus fresh account validation permits reuse.
+
+**Focused tests**
+
+- `waterwall.wireguard_client_carrier_unit` and `waterwall.wireguard_server_endpoint_unit` cover carrier behavior.
+- `waterwall.wireguard_user_binding_unit`, `waterwall.wireguard_server_retirement_unit` and `waterwall.wireguard_server_capacity_unit` cover owner and capacity decisions.
+- `waterwall.wireguard_server_lifecycle_unit` covers shutdown.

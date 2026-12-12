@@ -1,0 +1,345 @@
+---
+sidebar_position: 15
+title: "HTTP forward proxy"
+description: "CONNECT, one-request HTTP, branch selection, pressure, admission limits and line ownership in HttpProxyClient and HttpProxyServer."
+---
+
+# HTTP forward proxy
+
+[HttpProxyClient](../../02-noderefs/HttpProxyClient.mdx) makes one HTTP/1.1
+request or opens a CONNECT tunnel. [HttpProxyServer](../../02-noderefs/HttpProxyServer.mdx)
+is an HTTP/1.x forward proxy. See [HTTP transports](./http.mdx) for body
+tunneling, split connections, WebSocket and HTTP/2.
+
+| Role | Normal lines | Who sends the next Init? |
+| --- | --- | --- |
+| HttpProxyClient | One borrowed line, including through the optional origin resolver | The client forwards that line toward the proxy transport. |
+| HttpProxyServer | One borrowed client line, plus an owned child for the selected branch | Only the child enters the selected branch. The client line ends at the proxy. |
+
+A connection through the two nodes crosses independent lifetimes. Apply the
+[normal-line Finish contract](../part2-lines-and-callbacks.mdx#synchronous-normal-line-finish)
+per line. Hold references across callbacks to protect the session and the
+allocations of any lines you still need. Recheck logical life and association
+before continuing.
+
+## HttpProxyClient single exchange {#httpproxyclient-single-exchange}
+
+For CONNECT with origin DNS, the chain looks like this.
+
+```text
+source -> DomainResolver -> HttpProxyClient -> optional TlsClient -> proxy transport
+```
+
+The client owns its optional helper tunnel and borrows the source's line. The
+helper participates in indexing, padding, layer solving and splice eligibility.
+Branch callers enter through `tunnelGetBranchEntry()`. Destroy the helper through
+owned-child teardown. The chain already drives its shutdown hooks. The client
+has no AuthenticationClient dependency.
+
+1. Complete origin DNS before core Init, timers or next Init. Early input stays
+   in [DomainResolver](./dns.mdx#application-backlog) under its own 2 MiB logical and 2 MiB queue
+   charge limits, with no separate 1,024-entry cap. Ordinary, private-pipe and
+   prefix-plus-pipe input can wait there unchanged. DNS uses the service retry
+   and timeout policy. On DNS failure finish only the initialized source side.
+2. In [`tunnels/HttpProxyClient/upstream/init.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/HttpProxyClient/upstream/init.c), start idle accounting and
+   snapshot the configured or dynamic origin for CONNECT authority or an
+   absolute HTTP target. Next Init may change the destination when selecting
+   and resolving the proxy. That wait counts toward idle time.
+3. Once next Init returns on a live line, send the complete request header.
+   Keep reentrant uploads behind it. Forward transport Est promptly, including
+   repeats. CONNECT waits for a successful 2xx reply before releasing uploads.
+   Ordinary HTTP may send its body immediately and delivers the decoded body
+   only for a successful final response.
+
+CONNECT response timing starts at header handoff. Incomplete header timing
+starts at its first byte. Both include paused time. CONNECT remains active
+after acceptance to enforce the configured idle deadline. Permanent bypass
+would lose that obligation. HTTP mode also retains framing and response
+completion work.
+
+### Combining source pressure {#client-pressure}
+
+`updatePressure()` in [`tunnels/HttpProxyClient/common/flow.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/HttpProxyClient/common/flow.c) combines the local
+hold with the latest next-side pressure on **the source**. Local reasons
+include an unsent header, pending CONNECT acceptance, an active upload or an
+upload backlog. The opposite direction relays signals transparently once
+initialized. Publish the new hold before calling out because Resume can
+synchronously deliver more input.
+
+| Event | Local hold | Next-side hold | Source |
+| --- | --- | --- | --- |
+| Waiting for CONNECT acceptance | Yes | No | Paused |
+| Transport sends Pause | Yes | Yes | Paused |
+| Transport sends Resume before the reply | Yes | No | Still paused |
+| Successful reply arrives and the upload FIFO drains | No | No | Resume |
+
+If the reply arrives **first**, drain accepted bytes in order but keep the
+source paused until transport Resume. Neither release clears the other hold.
+A ready header, chunk suffix, admitted backlog or due timer can progress
+without Resume. Init, protocol readiness and reentrant dispatch still constrain
+ordering. Bound each drain to its captured entries. The owner-loop timer
+continues later arrivals without waiting for another Payload.
+
+`combinedPressure()` in
+[`tests/unittests/tunnels/http_proxy/http_proxy_client_lifecycle_test.c`](https://github.com/radkesvat/WaterWall/blob/main/tests/unittests/tunnels/http_proxy/http_proxy_client_lifecycle_test.c) checks
+both release orders, repeated signals, and Resume or Pause during callbacks.
+Run `waterwall.http_proxy_client_lifecycle_unit` when changing this contract.
+
+### HttpProxyClient framing and retention {#httpproxyclient-framing-and-retention}
+
+Use the per-direction budgets from core Init onward, separately from the DNS
+stage. Each delivery is at most 2 MiB. Each direction's `buffer_budget_t`
+allows 2 MiB logical bytes and 2 MiB [queue charge](../part3-buffers-and-padding.mdx#choosing-the-right-buffer-quantity).
+Active retained parsing input keeps a reservation in the same budget.
+Release consumed bytes before callbacks. Full upload storage must still allow
+response progress. Header and framing carry have independent fixed bounds.
+
+- **Request framing.** The node advertises ten bytes of left padding. Allocate
+  the opening header in a separate checked best-fit ordinary buffer with onward
+  padding. Check actual headroom before prepending a chunk-size prefix to the
+  body wrapper. Publish an ordinary two-byte CRLF suffix before handing off that
+  body and send it immediately afterward if still live. Nested uploads wait
+  behind the suffix.
+- **Response storage.** On CONNECT acceptance clear borrowed parsed-header
+  pointers and release response carry and the final header copy before queued
+  uploads or coalesced tunnel bytes can reenter. Pending queues, active
+  reservations and the timer stay live. HTTP mode keeps its parser storage
+  through body framing and trailer validation until teardown.
+- **Splice input.** The client requests no ordinary reads by default. Accept
+  either representation in every phase. Ready CONNECT data, fixed uploads and
+  response buffers wholly within a known fixed, EOF or chunk-data range can
+  transfer intact. After checking delivery size, convert metadata and mixed
+  boundary input completely through `sbufEnsureOrdinary()`. Only ordinary
+  storage reaches the parser. Conversion can temporarily add a full 2 MiB
+  ordinary payload plus onward padding. The admission limits do not bound
+  physical memory or pipe capacity.
+
+Client callbacks handle startup, upload framing, response decoding and
+directional cleanup. Use `common/settings.c` for strict settings,
+`common/request.c` for request construction and `common/lifecycle.c` for
+timers and resource release. The shared HTTP/1.1 parser lives in
+[`tunnels/Internals/HttpProxyCommon/src/parser.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/Internals/HttpProxyCommon/src/parser.c).
+
+### Ending an exchange {#proxy-client-finish}
+
+Completing a fixed-length or bodyless upload leaves its response live. A
+complete framed response closes both sides and cancels any remaining upload,
+including a pending chunk suffix. Trailing bytes never start another exchange.
+Downstream Finish completes a close-delimited response or an established
+CONNECT stream. Other incomplete responses are truncated.
+
+A source Finish on a chunked upload can emit one terminal chunk if the request
+header was sent, the response is incomplete, normal admission remains open
+and there is no older backlog, active frame or outstanding suffix. Mark the
+source direction finished before sending. Suppress reflection and duplicate
+next Finish, destroy local state and propagate any owed Finish synchronously.
+
+An empty Payload does not finish a request. Finish closes the line, so the
+client cannot wait for a later response after that callback. Use a known
+Content-Length for finite uploads that require a later response. Chunked
+uploads need a peer that responds while the upload is open. See the
+[chunked upload limitation](../../02-noderefs/HttpProxyClient.mdx#chunked-upload-completion-limitation).
+
+## HttpProxyServer branch selection {#proxy-server-selection}
+
+The server creates the child on the client's worker in
+[`tunnels/HttpProxyServer/common/lifecycle.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/HttpProxyServer/common/lifecycle.c). Publish it in the worker inventory
+and link the session before Init. Resolve the real branch entry, including
+inserted helpers, and use that entry for every child callback, including
+pressure and Finish. Map responses and pressure back to the associated client.
+
+| Source under `tunnels/HttpProxyServer/` | Responsibility |
+| --- | --- |
+| `instance/create.c`, `common/settings.c` | Construction, callback wiring, rollback, strict settings and local users |
+| `upstream/payload.c`, `common/auth.c` | Authentication decision, commitment, reuse and branch selection |
+| `common/parser.c`, `common/input.c` | Rewriting, credential decoding, admission and HTTP framing |
+| `downstream/payload.c`, `common/flow.c` | Response handling and the shared pump for exchange progress, relay and pressure |
+| `common/lifecycle.c`, `instance/stop.c` | Session references, child creation and teardown, worker cleanup |
+
+Keep each directional event in its callback file. Both proxy nodes use
+`internal.h` for helpers, `structure.h` for state and `interface.h` for exports
+and custom callbacks. The common parser handles authority, header syntax and
+streaming bodies. The server's request entry also admits HTTP/1.0. HTTP/1.1
+response parsing distinguishes ordinary, HEAD and CONNECT requests. Successful
+CONNECT validates general header syntax and ignores Content-Length and
+Transfer-Encoding framing, even when those fields conflict. Other responses
+require strict framing.
+
+### Authentication and child reuse {#proxy-server-reuse}
+
+Select exactly one mode. Reauthenticate every protected request before reuse.
+Only ordinary HTTP requests can reuse a child. Compare the requested authority
+and mode. Never substitute mutable resolved destination context for that authority.
+
+| Mode | Additional reuse condition | Child identity |
+| --- | --- | --- |
+| No authentication | None | Inherited ingress identity |
+| Immutable local list | Same complete credential pair | Credentials-only routing marker, without account tracking or per-user limits |
+| Tracked AuthenticationClient account | Same credential bytes, user ID and generation | User handle plus credentials, with a private UserController |
+
+Preserve inherited identities. Never append repeated markers to the borrowed
+client or a reused child. For Basic credentials use the shared ASCII/hex helpers
+and `wwBase64DecodeCanonical()`. It bounds the destination, requires standard
+padding where needed and rejects nonzero padding bits. Reserve and write the
+NUL terminator separately. Reject controls, split on the first colon and require
+1–255 bytes each for username and password. `wwBase64Decode()` does not enforce
+canonical padding bits.
+
+### HTTP and CONNECT startup {#proxy-server-startup}
+
+After child Init returns on a live association, reconcile the latest receiver
+pressure and preserve FIFO order for input retained during Init. The first Est
+per child clears its connect deadline and records initial progress. Forward
+Est to the client once per session, independently of request output, Pause,
+CONNECT success or replay. Repeats never extend the idle deadline.
+
+- **HTTP.** Release the rewritten header and accepted body as receiver
+  permission and delivery budgets allow. A Router may need those bytes before
+  it can establish its branch. Do not wait for Est.
+- **CONNECT.** Queue one `200 Connection Established` after Init. Keep raw
+  data in both directions behind its handoff, including input received during
+  Init. Before handoff, child failure takes the 502 path and connect or idle
+  expiry takes the 504 path. After handoff these conditions close the stream.
+
+### HttpProxyServer fallback association {#httpproxyserver-fallback-association}
+
+Only first-request authentication denial or service unavailability can select
+`fallback-node-name`, a distinct configured L4 branch. Internal lookup errors,
+parser failures, local-storage failures and post-authentication errors never
+select fallback. Successful authentication permanently commits the protected
+path before rewriting, local OPTIONS or outward callbacks. Returning to request
+parsing cannot reset it.
+
+1. While fallback remains eligible, snapshot the complete original header
+   before parsing. This immutable copy is bounded by `max-header-bytes + 1`.
+   Keep bodies and pipelined tails in the input and deferred slots. Wipe the
+   snapshot on protected commitment, refusal or completion of the replay copy.
+2. On selection, mark the borrowed client as fallback immediately. Charge the
+   original wire replay, including credential bytes, to the working/output
+   budget. Publish replay, working input and the active suffix in FIFO order
+   before reentry.
+3. Create one owned child and mark it before branch Init, allowing its
+   connector to observe peer write shutdown. Bypass the private UserController.
+   Copy legitimate ingress metadata without installing rejected credentials
+   or the failed authority. Record receiver pressure even before selection.
+   No drain or pressure notification may enter unfinished Init. After Init,
+   combine the latest received pressure with independent backlog pressure.
+   A nested Resume supersedes an older Pause. Est is unnecessary.
+4. Continue as an opaque bidirectional relay. No local HTTP reply or retry
+   follows fallback selection. Connect and idle deadlines remain active.
+   HTTP header deadlines end at handoff. The child can send a raw reply and
+   Finish inside Init. Destroy that child, discard upstream work and drain
+   accepted replies toward the client before Finish. Never reflect a callback.
+
+If the fallback child reports `kLineCloseLingerPeerWriteShutdown` on Finish,
+copy the marker to the client before destroying the child. Keep it through
+paused reply delivery for the adapter's [TCP close policy](./adapters.mdx#tcp-socket-close-lingering).
+
+## Server direction state and pressure {#proxy-server-pressure}
+
+The session embeds two `hps_direction_state_t` objects. Each groups ordinary
+input, output, deferred and active incoming buffers, body parser, optional
+trailer owner, header deadline, receive nesting count and permission flags.
+`paused` records consumer pressure. `read_paused` records the signal sent to
+the producer.
+
+| Direction | Data path | Pressure received through |
+| --- | --- | --- |
+| `kHpsUpstream` | Client to selected child entry | Downstream Pause/Resume |
+| `kHpsDownstream` | Child to client | Upstream Pause/Resume |
+
+The pump serializes reentry from Payload, Resume, Est and timers. Upstream
+producer pressure takes total session retention into account. Preserve response
+progress when pipelined requests fill request storage. Use the client worker's
+cached `wloopNowMonotonicMS()` for activity and deadlines.
+
+A direction pointer borrows the session's lifetime. Never copy or reset a live
+direction wholesale. Preserve counters that unwind after reentrant close.
+Child detachment resets only upstream `paused` and downstream `read_paused`
+within the directions. Association, authentication, timer, pump and asymmetric
+exchange state stay on the session.
+
+Only an effective chunked body allocates a trailer owner before calling out.
+Parsed trailer names borrow its saved raw header, stored with length and parsed
+context. Transfer-Encoding metadata on HEAD/304 responses needs no owner.
+On completion, early final response canceling upload, error or teardown, detach
+the pointer before wiping and freeing the header and owner. Keep its header
+deadline independent. Apply the [heap policy](../part5-tunnel-anatomy.mdx#heap-allocation-failure).
+
+## HttpProxyServer admission limits {#proxy-server-budgets}
+
+Let `P` be the configured `max-pending-bytes` and `D` be **2 MiB** of delivery
+headroom per direction. These limits apply across platforms, RAM profiles and
+splice settings.
+
+| Scope | Limit |
+| --- | --- |
+| Four working buffers | `P` logical bytes combined and at most `4 * P` allocation bytes |
+| Already delivered remainder | Up to `D` logical bytes per direction, shared by active suffix, nested input and deferred remainder |
+| Retained logical bytes | `P + 2 * D` for the whole session |
+| One delivery | `P + D`. Only the immediately drainable prefix may exceed the remainder allowance. |
+| Each remainder's payload capacity | `max(small_capacity, 2 * D)` plus cache-line rounding. Account separately for padding, sbuf header and aligned-allocation overhead. |
+
+Before a streaming slice calls out, publish the unconsumed suffix. Append nested
+input **after** it, never to a queue that may drain earlier. Admission may copy a
+remainder to ordinary best-fit storage to meet the bound. Exclude deferred bytes
+when calculating working slice room so moving them into working storage counts
+them once. Include remainders in pressure, FIFO delivery, early final response,
+error, timeout and close handling. Raw relay can hand off retained ordinary
+buffers directly without borrowing capacity from the opposite direction.
+
+### Splice handoff {#proxy-server-splice}
+
+For a normal HTTP exchange, request ordinary upstream reads on the client
+line and ordinary downstream reads on each child before its Init. These are
+separate line preferences. CONNECT and fallback request neither. An earlier
+client preference persists across a switch to CONNECT. Still accept splice
+input already delivered or received through another association.
+
+Only ready CONNECT or fallback relay can forward a complete splice wrapper
+directly. Require a live child, an open sending direction, receiver permission,
+no older directional storage, no active pump, no unfinished child Init and no
+outer Payload dispatch. CONNECT must have handed off its success reply. Deliver
+under the pump guard. Handoff consumes the wrapper even on reentrant close.
+
+For parsing, transitions, paused or nested deliveries, materialize the complete
+input before retaining it. Check the temporary ordinary allocation against the
+remainder bound before reading the pipe, preserve onward padding and reject
+excess storage through the 503 path. The temporary input fits `P + D` and grants
+no additional retention. All HTTP body and session slots stay ordinary. The
+[whole-chain splice rules](../reference/splice-eligibility.mdx) also apply.
+
+## Closing the proxy and stopping workers {#proxy-server-finish}
+
+CONNECT and fallback always map two lifetimes. Keep the proxy active for pressure,
+deadlines and child cleanup. TCP read EOF closes the full transport, including
+on IOCP. Persistence does not add TCP half-close.
+
+- **Client Finish.** Clear the client slot and discard retained replies. Detach
+  the child, branch entry and worker inventory before notifying the branch.
+- **Child Finish.** Destroy the owned child before pumping any client reply.
+  In raw relay, retain already accepted replies including the active remainder
+  until client permission allows delivery or client Finish discards them.
+  Finish the borrowed client through its owner after draining.
+- **Proxy closes both.** Detach the child and finish the client direction
+  before notifying the child's branch. Closing that branch first can reach the
+  same client through another session on a shared transport. Recycle any final
+  branch payload on the detached child while notifying the client. An independent
+  child Finish destroys it immediately and consumes the pending notification.
+
+Both proxy nodes unlink their timer registries during worker quiescence. These
+registries confer no ownership of borrowed lines. Server worker Stop closes its
+remaining inventoried children while borrowed client slots remain available
+for their owners' Finish callbacks.
+
+## Focused checks {#proxy-validation}
+
+Select tests from [`tests/cmake/native/http-proxy.cmake`](https://github.com/radkesvat/WaterWall/blob/main/tests/cmake/native/http-proxy.cmake) and
+[`tests/cmake/integration/http-proxy.cmake`](https://github.com/radkesvat/WaterWall/blob/main/tests/cmake/integration/http-proxy.cmake) using [Part 6](../part6-build-test-review.mdx#choosing-validation-and-regression-coverage).
+In addition to the [combined pressure case](#client-pressure), use
+`waterwall.http_proxy_client_dns_unit` for helper ordering and
+`waterwall.http_proxy_client_no_splice_unit` for ordinary fallback.
+`waterwall.http_proxy_common_parser_unit`, `waterwall.http_proxy_server_parser_unit`
+and `waterwall.http_proxy_server_lifecycle_unit` exercise parsing and ownership.
+Use `waterwall.http_proxy_acceptance` and
+`waterwall.http_proxy_fallback_halfclose_probe` for real transport behavior.

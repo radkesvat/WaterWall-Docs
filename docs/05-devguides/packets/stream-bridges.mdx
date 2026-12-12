@@ -1,0 +1,63 @@
+---
+sidebar_position: 8
+title: "Packet and stream bridge lifetimes"
+description: "Pressure, return-path selection, heartbeats, replacement and cancellation in PacketsToStream and StreamToPackets."
+---
+
+# Packet and stream bridge lifetimes
+
+[Part 4](../part4-packet-tunnels.mdx#streampacket-bridge-flow-control)
+defines pressure at these endpoints. `PacketsToStream` owns each normal
+stream it creates. `StreamToPackets` borrows the stream and stores parser
+state on that normal line. Each worker's packet line belongs to the chain.
+
+## StreamToPackets return carriers {#return-carriers}
+
+`StreamToPackets` detaches the old source's stream entries and takes one
+reference per evicted line under the registry lock. A stream owner may finish
+its detached line before the eviction post. An accepted post transfers the
+reference to the task or its cancellation callback. On refusal the caller keeps
+it through recovery. Delivery skips an already-finished line. Return writes
+retain the selected stream identity and generation, so old writes cannot follow
+a later stream from the same IP.
+
+## PacketsToStream heartbeats {#heartbeat}
+
+`PacketsToStream` tracks one outstanding Ping per worker. Arm its reply timer
+before handing off the Ping and publish a fresh monotonic deadline at handoff,
+before a synchronous Pong or Finish can arrive. A matching Pong must be
+processed before that deadline. An early timer wake rechecks the current wait
+and rearms for the remaining time if needed. Expiry retires only the owned
+normal stream line and preserves the worker packet line for its replacement.
+
+## Replacing a carrier after Finish {#carrier-replacement}
+
+After creating a live, unpaused stream line, `PacketsToStream` sends packet-side
+Resume so a Pause from an earlier carrier cannot strand the packet producer.
+Replacement Init must settle first. A Pause during Init prevents that release.
+If creation happened while handling a packet or heartbeat, settle that buffer
+before Resume can reenter and release more input. Reset, failed Init and shutdown
+do not send a recovery Resume.
+
+A downstream Finish must target the attached normal stream. It clears that
+stream's state and destroys the stream before queuing its replacement in the same
+worker FIFO as packet deliveries. A packet queued after the replacement can use
+the new stream once Init succeeds and the stream is unpaused.
+
+This ordering explains the separate retry path. Using `wloopDefer` for
+every replacement would let a later packet run first and be dropped while the
+stream is missing. If the FIFO post is refused while normal admission is open,
+the replacement has no place in that queue. An intervening packet or heartbeat can
+create the stream first. Otherwise, `wloopDefer` retries creation on a later turn
+so a paused producer can recover even with heartbeats disabled and no further
+packets. Worker quiescence cancels the retry.
+
+A Finish targeting the packet line is fatal. If the owner loop has closed
+normal admission, final packet payload can use a still-attached stream.
+Once that stream closes, late packet payload is recycled without creating a
+replacement or restoring parser state that worker Stop already released.
+
+**Focused tests**
+
+- `waterwall.streamtopackets_ownership_unit` checks source ownership and retirement.
+- `waterwall.packetstostream_bridge_affinity_unit` covers stream and packet worker selection.

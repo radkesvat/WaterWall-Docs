@@ -1,0 +1,590 @@
+---
+sidebar_position: 11
+title: "Mux"
+description: "Parent and child ownership, frame boundaries, pressure, queue budgets, keepalive, parent loss and shutdown in MuxClient and MuxServer."
+---
+
+# Mux
+
+A **parent** is a carrier connection. Each **child** is an independent ordered
+byte stream identified on that parent by a connection ID (CID). Trace both
+lines whenever a callback crosses this boundary. A reference on one line
+protects only that allocation.
+
+| Node | Parent | Child | Decoded child output |
+| --- | --- | --- | --- |
+| MuxClient | Owns the normal line created in `common/helpers.c` by `muxclientCreateParentLine()` | Borrows the normal line from the source | Downstream toward `prev` |
+| MuxServer | Borrows the normal line from the carrier source | Owns the normal line created in `upstream/payload.c` by `handleOpenFrame()` | Upstream toward `next` |
+
+For changes to close ordering, start with [parent loss](#parent-loss) and
+[shutdown](#shutdown). For a stalled stream, distinguish [retained input](#mux-parent-streams-and-decoded-child-queues),
+[parent output](#mux-outgoing-parent-queues), [child pressure](#child-pressure)
+and [probe timing](#keepalive). The [budget table](#queue-capacity-budgets)
+gives the units and equality rules for each limit.
+
+## Source map {#source-map}
+
+| Responsibility | WaterWall source |
+| --- | --- |
+| Choose and register a parent, attach a child | `tunnels/MuxClient/upstream/init.c` and `tunnels/MuxClient/common/helpers.c` |
+| Decode frames on the parent | `tunnels/MuxClient/downstream/payload.c` and `tunnels/MuxServer/upstream/payload.c` |
+| Encode child input | `tunnels/MuxClient/upstream/payload.c` and `tunnels/MuxServer/downstream/payload.c` |
+| Wire encoding, flow notifications, deferred delivery | `tunnels/Internals/MuxCommon/src/` and `tunnels/Internals/MuxCommon/include/MuxCommon/` |
+| Manage associations, queues and teardown | Each node's `common/helpers.c`, `common/line_state.c` and `instance/stop.c` |
+| Schedule probes and reply deadlines | `tunnels/MuxClient/downstream/est.c` and `tunnels/MuxClient/common/keepalive.c` |
+
+The [MuxClient](../../02-noderefs/MuxClient.mdx) and
+[MuxServer](../../02-noderefs/MuxServer.mdx) node references describe settings,
+profile tables and configuration examples.
+
+## MuxClient fixed-parent selection {#muxclient-fixed-parent-selection}
+
+Initialize the borrowed child as unattached and hold a reference across
+selection. Selecting a parent can close an old carrier or call a new carrier's
+`Init`. Either can reenter the source. If the source sends `Finish` before
+attachment, clear the child state without reflection. Check both line life and
+the local association before assigning a CID or sending `Est`.
+
+A new parent publishes its TCP destination, initialized state, owner inventory
+entry and selection slot before calling upstream `Init`. A slot is a candidate
+for new children. The inventory also contains parents that have stopped
+accepting children but still own work.
+
+MuxClient reserves its trailing worker-state array as part of the checked
+tunnel allocation. Each slot holds the selectable timer or counter parent,
+owned-parent list, detached-child accounting, quiescence gate and local
+keepalive table. Fixed-mode selection uses a separate array indexed by worker
+and slot.
+
+Fixed mode assigns a worker-local key to each new child and a stable identity to
+each parent. Exclude finishing, retired and exhausted parents, including those
+at `max-children` or out of CIDs. Prefer eligible parents with healthy
+[probe status](#keepalive), then use rendezvous hashing. The higher parent
+identity breaks a tied score. Existing children keep their associations.
+
+After selection, insert the child in the parent's CID index and child list,
+bind its empty queue to the parent budget, then send downstream `Est` on the
+child. Keep both lines referenced and reconcile source pressure if the child
+survives. MuxClient sends Open before the first Data for that CID.
+
+## MuxServer admission {#server-admission}
+
+The server initializes a borrowed TCP parent and sends downstream `Est`.
+A duplicate Open on a live CID closes the parent. For a fresh CID, check
+worker admission, the per-parent child limit and the memory gate before
+allocating a child.
+
+- `max-children` is a positive per-parent limit. One atomic count tracks live
+  children across all parents and workers of the instance, including detached
+  and draining children. Reserve a slot before allocation and release it when
+  child state is destroyed.
+- `max-live-children` defaults to zero, disabling the configured aggregate
+  ceiling. A positive ceiling must be at least both `max-children` and
+  `memory-fallback-max-live-children`.
+- With fresh cached memory data, enforce high and low pressure watermarks and
+  the byte reserve even when the aggregate ceiling is disabled. With missing,
+  unsupported or stale data, apply the positive fallback ceiling as well as
+  any configured aggregate ceiling. Only fresh data can reopen a gate closed
+  by memory pressure.
+
+A new child requires the worker's local idle table. If timer admission fails,
+release the slot and reject the Open before sending any child `Init`. Fresh
+Opens refused for capacity or resources get a Close while the parent's rejection
+budget permits. Sustained refusals can close the parent. The burst budget
+refills against the owner loop's monotonic clock.
+
+Create the child on the parent's worker. Set its TCP destination, initialize its
+state and reservation, arm the idle item and attach it before upstream `Init`.
+Retain both lines across that call. Reconcile source pressure on a surviving
+child and check the parent before continuing the decode loop.
+
+## Wire format {#wire-format}
+
+Serialize `mux_wire_header_t`. The decoded `mux_frame_t` uses a 32-bit host
+length and must never be copied onto the wire.
+
+| Offset | Width | Wire value |
+| --- | --- | --- |
+| 0 | 3 bytes | Unsigned big-endian payload length |
+| 3 | 1 byte | Open 0, Close 1, FlowPause 2, FlowResume 3, Data 4, Ping 5, Pong 6 |
+| 4 | 4 bytes | Unsigned big-endian CID or probe token |
+
+Every frame type has the same inclusive **1 MiB** payload maximum. Reject a
+larger declaration as soon as the eight-byte header arrives, even for an
+unknown CID or type. Close only the affected parent. The maximum wire frame
+occupies 1,048,584 bytes, or 1,048,592 bytes including a preceding Open.
+
+Child CIDs use the full 32-bit field. Ping and Pong are empty parent controls
+independent of child lookup. The responder echoes the 32-bit Ping token in
+Pong. Apply a control only after consuming its declared body.
+
+A child has no general Payload or wire-frame boundary guarantee. To carry UDP,
+place UdpOverTcpClient before MuxClient and UdpOverTcpServer after MuxServer.
+An empty datagram then travels as two bytes (`00 00`) in the child stream.
+
+## Parent streams and decoded child queues {#mux-parent-streams-and-decoded-child-queues}
+
+Each parent owns a [fixed-header splice stream](../reference/buffer-containers.mdx#fixed-header-splice-stream).
+Append carrier input before dispatch so nested input follows every older byte.
+Cache the eight-byte header until the current body ends. Track the CID and
+remaining length, looking up the child again for each chunk. Never cache a
+child state pointer across deliveries.
+
+| Condition | Action |
+| --- | --- |
+| Empty carrier buffer | Recycle it. |
+| Zero-length Data | Consume the header. No child callback, queue entry, idle refresh or first-frame transition occurs. |
+| Missing or closing child | Discard the body incrementally. A child closed partway through delivery receives no more of that frame. |
+| First nonempty Data for a MuxServer child | Wait for the entire body. Deliver it in one Payload or retain it as one FIFO entry. |
+| Paused child or older queued Data | Keep the incomplete remainder in parent assembly. Once complete, queue that remainder as one entry if retention is still needed. |
+| Writable child with no older backlog | On MuxClient and after MuxServer's first nonempty frame, extract available bytes up to the remaining length. Respect any [pending sibling delivery](#parent-loss). |
+
+The first-frame rule prevents carrier read boundaries from splitting a
+credential-bearing first Payload expected by VlessServer or TrojanServer.
+Both decoders publish the remaining length before callbacks. MuxServer also
+publishes first-frame completion before dispatch. Received nonempty Data counts
+as server child idle activity, including bytes still waiting in assembly.
+That activity starts or refreshes the active timeout.
+
+**Resume can make a partial body deliverable.** After older queued Data drains,
+process eligible bytes already in the parent stream without waiting for another
+read. A Resume nested inside parent input leaves this step to the active
+receive loop. MuxServer's first-frame rule still applies. Waiting for the
+complete remainder while blocked avoids retaining a separate allocation or pipe
+for every small read.
+
+A closed child cannot change frame alignment. Consume or discard the entire
+suffix before parsing another header. Later frames on the shared carrier wait
+behind the current body, even when the receiver can deliver a prefix early.
+
+## Mux allocation and data flow {#mux-allocation-and-data-flow}
+
+The receive path for a live child depends on the state at each extraction.
+
+<details>
+<summary>Diagram — Follow a frame through parent assembly, child delivery and Resume</summary>
+
+```mermaid
+flowchart TD
+    A["Carrier input"] --> B["Append ordinary buffer or private pipe"]
+    B --> C["Gather or reuse the eight-byte header"]
+    C --> D{"Body ready under current child rules?"}
+    D -- No --> W["Keep received bytes in parent assembly"]
+    W -. More input .-> B
+    W -. Child Resume after backlog drains .-> D
+    D -- Yes --> E["Publish progress and extract the body or a chunk"]
+    E --> F{"Can deliver now?"}
+    F -- Yes --> G["Transfer to the child"]
+    F -- No --> H["Retain in child FIFO"]
+    H -. Resume or deferred delivery .-> G
+    G --> I{"Current frame consumed?"}
+    H --> I
+    I -- No --> D
+    I -- Yes --> C
+```
+
+</details>
+
+| Storage | Acquisition | Release |
+| --- | --- | --- |
+| Worker pools and caches | Runtime setup with pool refills on demand | Worker and runtime teardown after users drain |
+| Parent-only state | Parent initialization creates the child map, outgoing queue and incoming stream | Parent loss or Finish |
+| `splice_stream_t` and header cache | One allocation per parent with a trailing eight-byte cache | Stream destruction, including the active head |
+| Child state and pending queue | Child initialization requests space for eight entries. Storage can grow. | Child cleanup, including detached drain completion |
+| Ordinary buffer or splice wrapper | Worker pool checkout | Transfer, recycle or physical destruction by pool policy |
+| Private pipe pair | Created on demand under global ceilings and leased exclusively with a wrapper | Recycle returns the lease. Healthy pipes close at inventory teardown. |
+
+For example, consider an eight-byte header split after its first three bytes.
+
+1. The socket supplies an ordinary buffer or a splice wrapper. The latter
+   holds a 32-byte header, padding and 32 bytes of control storage. Actual
+   positive socket-to-pipe progress establishes its body length. Opening a
+   child alone allocates no pipe.
+2. Gather three bytes, then five from the next delivery. Recycle an exhausted
+   source. Leave any body bytes in their original buffer or pipe until ready.
+3. Extract body bytes only. The reader already consumed the header. Transfer
+   a suitable whole source directly or assemble an independent result from
+   ranges in order. Move pipe bodies pipe-to-pipe when possible and copy or
+   write resident prefixes and ordinary bytes as needed. Use the returned
+   buffer because an ordinary fallback can replace the proposed destination.
+4. Settle source charge before forwarding or queueing the result. A split
+   remainder and a retained output each contribute their own charge. A
+   whole-buffer transfer never counts twice.
+5. Drain ready data and complete controls, then enforce [receive limits](#receive-pressure).
+   Once an adapter accepts a buffer, its write queue owns any partially written
+   prefix or pipe body. The wrapper has no reference to the original socket.
+   Closing that socket cannot invalidate the private body.
+
+## Queue-capacity budgets {#queue-capacity-budgets}
+
+Mux charges each retained buffer using `sbufGetQueueCharge()`. Use
+`sbufTryGetQueueCharge()` when representability needs checking, including
+32-bit overflow.
+
+```text
+queue charge = sizeof(sbuf_t) + sbufGetTotalCapacity(buf) + kSbufAllocationAlignment
+```
+
+Capacity includes left padding. Ordinary buffers charge their entire storage
+capacity. A splice wrapper charges its logical capacity. For example, a
+100-byte pipe body and 64 bytes of left padding give these quantities.
+
+| Quantity | Bytes |
+| --- | ---: |
+| Payload length before prepending | 100 |
+| Logical capacity including padding | 164 |
+| Queue charge, `32 + 164 + 32` | **228** |
+| Wrapper allocation charge, `32 + 64 + 32 + 32` | **160** |
+
+The queue charge stays 228 bytes even for a 1 MiB pipe. Use
+`sbufGetAllocationCharge()` for the wrapper's own userspace storage.
+See [Part 3's quantity table](../part3-buffers-and-padding.mdx#choosing-the-right-buffer-quantity).
+
+| Boundary | Default | Scope and action |
+| --- | ---: | --- |
+| Splice socket read request | 1 MiB in every profile | Per attempt. A positive short read produces a shorter valid buffer. |
+| Frame payload | 1 MiB | Inclusive wire maximum, independent of pool and pipe geometry. |
+| Retained incomplete input | 1 MiB + 8 bytes | Received logical bytes including the cached header. A larger remainder closes the parent after ready input drains. |
+| `child-buffer-limit` | 128 MiB charge | Reaching this amount in one decoded child queue closes that child. |
+| `child-buffer-resume-threshold` | 512 KiB payload | Send FlowResume below this logical byte count once the child is writable. |
+| `parent-buffer-limit` | 512 MiB charge | Incoming stream plus all attached child queues on one parent. At the limit, compact, shed children or close that parent. |
+| `parent-write-buffer-pause-threshold` | 128 MiB charge | Reaching it pauses all attached open child producers. |
+| `parent-write-buffer-resume-threshold` | 4 MiB charge | Release local holds at or below it while transport is writable. |
+| `parent-write-buffer-limit` | 512 MiB charge | One outgoing FIFO including complete admitted batches. Equality is allowed. Overflow refuses the output and closes that parent. |
+| `detached-buffer-limit` | 32–256 MiB charge | Per instance and worker. Reaching it rejects the newly blocked detached child. L2 defaults to 256 MiB. |
+| `detached-child-limit` | 4,096–12,000 children | Same scope and rejection rule for blocked children. L2 defaults to 12,000. |
+
+The named queue settings accept JSON overrides. Zero disables the combined
+receive limit or either detached limit independently. Individual child and
+protocol limits still apply. The outgoing thresholds have [separate ordering
+requirements](#mux-outgoing-parent-queues).
+
+Mux has no worker-wide pipe quota or cross-parent pipe reservation. The shared
+splice inventory has its own limits. More retained splice data can consume more
+descriptors and kernel capacity under the same queue budget. A decrease in
+charge cannot establish that pipes closed or RSS fell.
+
+### Receive pressure {#receive-pressure}
+
+```text
+parent_receive_charge = incoming_stream_charge
+                      + sum(attached_child_queue_charges)
+```
+
+Keep `splicestreamCharge()` separate from the mutable child aggregate. Each
+child queue binds to the stable parent budget while attached. The accounting
+budgets use `SIZE_MAX` for logical bytes and charge. Mux applies the policy
+limits separately. A pop releases queue and aggregate usage before callbacks.
+
+Queue entries are immutable. Reconcile the mutable active head after every
+consumption. Consuming a splice body reduces its logical capacity and charge.
+Consuming its resident prefix or moving an ordinary cursor leaves capacity
+unchanged. The cached header contributes to the logical incomplete-input limit
+but carries no buffer charge. Stream and queue metadata also carry no buffer
+charge. Missing body bytes consume neither allowance.
+
+An incoming delivery can temporarily exceed the combined receive limit.
+Parser depth defers enforcement until nested deliveries unwind and ready chunks
+and complete controls have drained. A retained first frame or a paused child's
+partial body counts against the parent in assembly. Moving it to an attached
+child's FIFO transfers its cost into the child aggregate.
+
+When retained charge reaches a finite limit, follow this order.
+
+1. Try `splicestreamCompact()` only if a best-fit ordinary result would strictly
+   lower total incoming charge. Preserve the cached header and byte order.
+   Avoid compacting on every push or rewriting child and output queues.
+2. Shed the largest queued child, choosing the oldest on a tie. Recheck after
+   every callback. Multiple children may need to close.
+3. If there is no victim or Close makes no progress, close only that parent.
+   Prevent recursive pressure enforcement.
+
+A candidate for a paused child's queue can separately move to a cheaper
+ordinary pool tier. Keep valid splice candidates in their representation.
+A large kernel pipe alone never justifies materialization.
+
+## Outgoing parent queues {#mux-outgoing-parent-queues}
+
+The client advertises 16 bytes of left padding for Open and Data. The server
+advertises eight for Data. Both support ordinary and splice input.
+
+| Child input | Encoder behavior |
+| --- | --- |
+| Zero through 1 MiB inclusive | Prepend headers in place. Zero emits one empty Data frame. A fitting single buffer can go directly to a writable parent when ordering permits. |
+| Larger ordinary delivery | Encode multiple frames in one aggregate. The callback size can exceed the frame limit. |
+| Larger splice delivery | Stage a complete ordered batch of independently owned frames. Include the resident prefix in the length. A full 1 MiB pipe plus a prefix requires splitting. |
+
+### Publish a complete batch {#batch-publication}
+
+`muxEncodeSpliceBatch()` uses exact range transfers with ordinary fallback.
+There is no temporary stream around the encoder input. Stage Open before the
+first Data for a new client CID. Before any callback, check frame and wire
+counts, existing backlog, all projected charges and all required FIFO entries.
+
+Estimate pipe entries from completed logical capacity. Reserve ordinary costs
+for remaining frames before choosing expensive pipes so a batch that fits as
+ordinary still fits. Every split batch must fit the hard limit, even on a
+writable transport. On refusal recycle all local frames and any remainder,
+publish neither Open nor output charge, and close only the affected parent.
+
+Once admitted, the parent owns every frame. Publish wire state before pressure
+notifications or Payload callbacks. Parent transport Pause stops **all**
+parent-bound Payload, including Open, Close, flow controls and Ping/Pong.
+Resume drains the FIFO in order. A Pause during the first handoff leaves the
+rest of that batch ahead of any nested Data or child Close. Child death leaves
+the output charged to its parent. Parent death discards unsent frames.
+
+### Apply the watermarks {#output-watermarks}
+
+Pause and hard settings accept integers in `[1, INT_MAX]`. Resume accepts
+`[0, INT_MAX]` and defaults to 4,194,304 bytes independently of the pause
+setting. Require `0 <= resume < pause < hard` without clamping. Report all three
+effective values on failure. Zero resume requires an empty writable FIFO.
+Positive resume can release writers while output remains queued.
+
+A pop releases charge before handoff. Check for low water **after** the
+delivery callback returns and before selecting the next buffer. Guard the pump
+during notifications so any synchronous new output joins the tail. Neither
+crossing low water nor a peer FlowPause withdraws data already admitted.
+
+## Child pressure {#child-pressure}
+
+Separate the direction in which the child **produces** bytes from the
+direction in which it **receives** decoded bytes.
+
+### Hold and release producers {#producer-holds}
+
+A blocked Data writer acquires a local hold immediately after admission,
+including empty Data and complete splice batches. A direct delivery that leaves
+the transport paused also holds its writer before returning. If Pause and Resume
+both arrive during delivery, use the final permission. Control frames alone
+have no attributed writer. Below high water, idle siblings remain runnable.
+Reaching high water sets a separate pause-all latch for all attached open
+children.
+
+The local hold FIFO borrows child state. Release its waiters even when the
+aggregate latch never activated. Before each release or pop, and after each
+callback, require a live active parent, open worker admission, writable
+transport and charge at or below low water. Renewed Pause or a rise above low
+water stops release. A writer held again joins behind remaining waiters.
+An empty writable parent must release eligible waiters without another event.
+
+When notifying a group, retain every member in the snapshot before the first
+callback. Then check life, attachment and state before using each member.
+A child callback can retire a sibling or the parent.
+
+### Represent each reason once {#child-flow-state}
+
+`MuxCommon/mux_child_flow.h` defines the embedded `mux_child_flow_t` and
+parent-only `mux_hold_list_t`. A child entry contains two borrowed links, peer
+pressure, local membership, the last emitted notification and a startup guard.
+Node-local typed `offsetof` accessors recover the containing state and its
+existing line pointer. The list needs no additional line pointer, persistent
+reference or second cursor. Keep the independent all-children list in order.
+
+`muxHoldAdd()` appends once. `muxHoldRemove()` unlinks once and clears membership
+and links. Both operations require the correct parent list, allocate nothing,
+invoke no callbacks and preserve peer pressure and the notification latch.
+The count measures held children independently of buffer budgets. Remove local
+membership before clearing the association. Repeated removal must return before
+trying to obtain a list through a detached parent.
+
+`muxChildFlowSync()` uses the combined source state.
+
+```text
+source_paused = peer_flow_paused || parent_write_paused || !child_open
+```
+
+During child Init or Est, record changes without updating the notification
+latch. Reconcile once startup callbacks return. Worker quiescence suppresses
+notifications too. Otherwise publish each transition before dispatching one
+Pause or Resume with the child referenced. After dispatch, release only the
+saved reference. A nested change remains authoritative even if it retired the
+child state. Local unlink and terminal cleanup never emit Resume.
+
+The wrapper takes the worker from `lineGetWID(child_l)`. MuxClient uses
+`kMuxChildrenTowardPrev` and `tunnelPrevDownStreamPause/Resume`. MuxServer uses
+`kMuxChildrenTowardNext` and `tunnelNextUpStreamPause/Resume`. Orientation selects
+direction only. The node still manages parent references and the output pump.
+
+### Signal a blocked destination {#destination-flow}
+
+Keep local destination `paused` and wire `flow_paused_sent` separate from the
+source holds. Local child Pause requests FlowPause immediately without a byte
+threshold. MuxClient waits until Open is admitted. After submitting the entire
+first payload, including any splice batch, recheck both referenced lines, the
+attachment, child permission and whether the control was already sent.
+A synchronous Resume or close can make a pending FlowPause obsolete.
+
+FlowResume requires a writable child and queued logical payload strictly below
+the child resume threshold. A pressure callback during control submission can
+close the child and leave the parent active. Retain the parent, discard the
+closed child's remaining body and continue with sibling frames and normal
+receive-limit enforcement.
+
+## Parent loss and sibling delivery {#parent-loss}
+
+A local child Finish unlinks its CID before submitting Close. If MuxClient
+still owes Open for that child, it sends Open and Close together. Never reply
+to peer Close with another Close. The carrier may
+synchronously return Data or Close for a sibling, or change pressure. Even a
+writable sibling's Payload can close another Mux carrier and reenter the
+original child's active close. Record accepted bytes, close state and pressure
+before calling out. Defer any sibling delivery that can return into that close.
+A peer Close keeps earlier accepted bytes eligible for delivery and discards
+later Data for its CID.
+
+When the parent fails, follow `muxclientHandleParentLoss()` or
+`muxserverHandleParentLoss()` in the corresponding `common/helpers.c`.
+
+1. Retain the parent and mark it finishing. MuxClient removes it from selection
+   and unregisters it from the owned inventory.
+2. **Detach every sibling before the first outward callback.** Remove each CID
+   and local source hold. Transfer or release each queue's charge, including
+   unlinking empty queues from the parent budget. Publish each child's pending
+   state and retain the child for immediate or deferred delivery.
+3. Clear parent state, including the incoming stream, active head, header cache
+   and unsent output. Notify the parent neighbor only for a locally initiated
+   close that owes that notification. Never reflect a received Finish.
+4. MuxClient destroys its owned parent **before** immediate child delivery.
+   MuxServer leaves destruction of its borrowed parent to the creator.
+5. A single child can run immediately if no child close is active and that
+   child has no deferred delivery pending. Recheck the retained child's life
+   and state first. Otherwise, or for multiple children, arrange a later
+   owner-loop turn during normal operation. MuxClient checks child close depth
+   on the parent. MuxServer checks close depth across the worker.
+
+The deferred queue in `tunnels/Internals/MuxCommon/src/mux_deferred_close.c`
+retains each pending child. `wloopDefer()` schedules its wakeup. Cancellation
+or refusal of the wakeup leaves the inventory responsible for settlement.
+An independent child Finish withdraws its pending callbacks. Preserve FIFO if
+more Data, Resume or peer Close arrives before delivery. No deferred sibling
+work can postpone a [same-line Finish](../part2-lines-and-callbacks.mdx#synchronous-normal-line-finish).
+See also [sibling notifications](../part2-lines-and-callbacks.mdx#sibling-notifications-during-finish).
+
+### Detached queues {#detached-queues}
+
+Already delivered prefixes stay delivered. Discard incomplete input still in
+parent assembly. Decoded child queues can survive independently on the worker.
+
+- Apply the worker's detached count and charge limits to already-paused
+  children at detachment. Reaching either finite limit discards the rejected
+  backlog immediately, even when its Finish must wait. A Resume before the
+  deferred turn cannot recover discarded bytes.
+- Keep writable queues charged to the worker while awaiting delivery. Only
+  blocked children count against the blocked quotas. Publish ownership before
+  Payload and release each popped charge before handoff. If the destination
+  pauses during delivery, apply the detached limits to the remainder.
+- Deliver accepted data in order before Finish, respecting destination Pause.
+  The child's own Finish or worker Stop can settle the remaining obligation.
+
+## Keepalive and retirement {#keepalive}
+
+MuxClient enables keepalive by default in every mode. `ping-interval` defaults
+to 15,000 ms and `tolerance-ms` to 45,000 ms. Both accept integers in
+`1..INT_MAX`. MuxServer's `keepalive` defaults to true and controls replies
+only. A disabled endpoint consumes the controls without responding or
+acknowledging. MuxServer sends Pong through the bounded parent FIFO under its
+Pause gate and creates no child or health timer for Ping.
+
+Use `wloopNowMonotonicMS()` on the owner worker for probe timing and timer-mode
+parent age. The [local idle table](../runtime/idle-tables.mdx#choosing-an-idle-table)
+has approximately one-second wakeup precision even with shorter settings.
+
+| Event | Decision |
+| --- | --- |
+| First downstream transport Est | Latch this parent's notification, even if a junction already marked the shared line established. Schedule the first probe one full interval later. Repeated Est leaves the due time unchanged. Child work continues. |
+| First eligible Est on the worker | Try to create the local table. Timer refusal skips optional probe registration and retains the established parent in its inventory. |
+| Ping due while paused, pumping, backlogged or awaiting Pong | Keep the due time. Retry after 1,000 ms without allocating a frame, starting a reply deadline or accumulating missed probes. |
+| Direct Ping handoff | Publish the token, send time and independent deadline before the callback. A matching Pong or Finish can arrive inline. Downstream queueing and transfer consume tolerance. |
+| Matching complete Pong on that parent | Confirm peer support and cancel the outstanding reply deadline only. The recurring ping schedule stays intact. Traffic, partial frames and wrong tokens cannot acknowledge a probe. |
+| Discovery expires without a matching Pong | Clear the outstanding obligation and allow another due Ping. Unconfirmed peers incur no suspicion or health retirement. |
+| Confirmed peer leaves a Ping unanswered for a quarter of tolerance, minimum 1 ms | Lower its priority in fixed selection. A late matching Pong can restore a still-selectable parent. |
+| Full tolerance elapses | Deadline expiry or new-child selection can retire an occupied parent in any mode. Close an idle unresponsive parent without waiting for Resume. |
+
+Neither parent Pause nor child FlowPause suspends deadlines. A confirmed
+peer's reply alone suffices on quiet connections and one-way uploads.
+Keep a reference to the exact parent during each expiry callback. Reentrant
+sibling removal removes its table items before the heap visits them, so no
+sibling pointer needs to survive a callback.
+
+Retirement removes both timer items, preserves the outstanding token and leaves
+active children and owner inventory intact. The parent never returns to
+selection. Each worker permits one keepalive-retired parent per fixed slot,
+or one in timer and counter modes. Pending final output counts until
+unregistration releases that count once. When the quota is full, an occupied
+unresponsive parent stays selectable. Retry retirement after 1,000 ms with the
+original probe time and suspicion intact.
+
+Only new-child selection creates a replacement. A watchdog-retired parent
+closes when its last child leaves, discarding blocked final output. Ordinary
+timer or counter rotation waits for final queued frames to leave, even after
+the charge drops below low water. An actual parent Finish always follows
+[parent loss](#parent-loss) synchronously.
+
+## Worker shutdown {#shutdown}
+
+Each node uses one admission flag per worker to stop opening owned lines and
+suspend deferred close delivery. During worker quiescence cancel pending
+wakeups with `wloopDeferCancel()` and quiesce local idle tables. Keep the
+underlying inventories and budgets alive for drain.
+
+**MuxClient** closes every owned parent, including retired and zero-child
+parents. Discard blocked output without waiting for Resume. Finish attached
+borrowed children toward their owners, settle pending notifications and
+destroy the empty keepalive table. Previously detached borrowed queues can
+outlive this hook until their source owners send Finish. Keep worker-slot
+accounting alive through those drains. At final destruction require empty
+ownership and detached accounting, with no table left.
+
+**MuxServer** settles deferred closes and drains the worker-local idle table
+inventory of attached and detached owned children. Destroy the empty table.
+Borrowed parents and their outgoing charges remain valid until the sources
+close them. Require empty pending and detached inventories and budgets.
+Check that the aggregate live-child reservation count is zero after all
+worker drains.
+
+Worker Stop settles owed notifications and discards residual queues without
+generating protocol data or flow-control work. A neighbor can still flush
+synchronous final Payload before Finish. Recycle those bytes once Mux admission
+has closed. A late Open must never recreate a drained child inventory. Release
+stream and output storage while owner pools remain available. Follow the
+[shared drain rules](../part7-shutdown-and-signals.mdx#8-lines-during-drain)
+independently of the order in which neighboring hooks run.
+
+## Mux buffer edge cases {#mux-buffer-edge-cases}
+
+| Situation | Required behavior |
+| --- | --- |
+| Splice inventory exhausted at socket read | Checkout returns `NULL`. No wrapper was acquired. Attempt an ordinary read and keep splice eligible for later deliveries. |
+| Lazy pipe creation or sizing fails | Reject the candidate, keep earlier full-sized acquisitions and stop that refill. A shared one-second cooldown bounds retries. |
+| Socket-to-pipe splice returns zero or `EAGAIN` | Recycle the acquired empty wrapper. An ordinary nonblocking receive distinguishes EOF from no data yet and handles urgent-data boundaries. |
+| Destination pipe fills during assembly | Fall back to a complete ordinary result. Preserve bytes already moved and append each remaining byte once. |
+| Read from a private pipe with claimed bytes | Accumulate positive short reads and retry `EINTR`. EOF, `EAGAIN` or another error before the claimed range is complete is a fatal invariant failure. |
+| Coalesced frames followed by a partial body | Drain deliverable bytes and complete controls first. Apply both logical and combined retention limits to the remainder. |
+| A retained first frame cannot fit the configured budget | Attempt beneficial compaction and child shedding, then close only the affected parent if necessary. |
+| Child dies with output queued | The parent keeps the admitted frames and their charge until delivery or parent cleanup. |
+| Parent fails during delivery | Discard the carrier suffix. Independently accepted child data follows the [detached queue rules](#detached-queues). |
+
+See [socket reads and fallback](../reference/splice-buffers.mdx#mode-selection-and-pipe-backed-reads)
+for the shared inventory behavior.
+
+## Verification {#verification}
+
+Use [Part 6's selection rules](../part6-build-test-review.mdx#choosing-validation-and-regression-coverage).
+The following fixtures live under `tests/unittests/tunnels/mux/`. Check the
+affected roles in both directions.
+
+| Area | Evidence to keep |
+| --- | --- |
+| Framing and retention | The client and server frame encoding suites share `mux_parent_output_cases.h`. Check first-frame delivery, paused split frames and nested Resume with `caseFirstDataFrame` (server), `casePausedSplitFramesRetainWholeEntries` and `caseNestedResumeKeptFrame`. |
+| Splice batches and budgets | `mux_splice_batch_cases.h` and `mux_receive_limits_cases.h` cover atomic publication, Pause during handoff, nested input, Close, parent death, hard-limit equality and refusal. Verify zero body-materialization reads on feasible pipe split and merge paths. |
+| Charge ownership | Check settlement before callbacks and on refusal and destruction. Keep raw carrier charge separate from the attached-child aggregate. Verify byte preservation under beneficial compaction and independent ownership of committed output. |
+| Sibling notification | `caseDetachedLimitBeforeDeferredResume` checks both children survive the parent-loss callback, a rejected backlog stays discarded, and deferred delivery finishes each child once. `owned_line_finish_muxserver_test.c` covers the server's own child destruction and worker Stop. |
+| Source holds and admission | `muxcommon_child_flow_test.c` checks pressure composition. The server admission, concurrency and idle lifecycle fixtures cover slot settlement, refusal and reentry. |
+| Keepalive | `muxclient_health_cases.h` runs in `muxclient_capacity_dispatch_test.c`. Check the full first interval even with a premarked line or repeated Est, uninterrupted child work, no premature reply timeout, no catch-up burst, and deadline-driven retirement or idle closure without Resume or another child request. |
+| Parent controls | Check Ping/Pong output gating, shared FIFO order, whole-frame reentry, a timer entering an active output callback, and terminal queue settlement. |
+
+The frame suites are registered as `waterwall.muxclient_frame_encoding_test_unit`
+and `waterwall.muxserver_frame_encoding_test_unit` in
+`tests/cmake/native/mux.cmake`.

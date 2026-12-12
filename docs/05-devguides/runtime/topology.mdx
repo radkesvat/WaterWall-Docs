@@ -1,0 +1,225 @@
+---
+sidebar_position: 9
+title: "Chain topology and transport selection"
+description: "Declare valid edges, expand private branches, solve layers and choose the L4 payload kind for an individual line."
+---
+
+# Chain topology and transport selection
+
+Startup solves the layers each edge can carry and checks configured Layer 4
+neighbors. During `Init` each normal line still needs a compatible transport
+offer. A chain can pass startup and refuse a particular line.
+
+| Decision | Source |
+| --- | --- |
+| Declare placement, layers and flags | `ww/objects/node.h` and the node's `instance/node.c` |
+| Expand and validate the graph | `buildNodes()` and `validateTunnelChains()` in `ww/managers/node_manager.c` |
+| Validate masks and solve edge constraints | `ww/net/node_layer_solver.c` |
+| Insert a helper and resolve a callable branch | `ww/net/tunnel.c` and `ww/net/chain.c` |
+| Publish the transport offer | `ww/net/address_context.h` and the creator's Init path |
+
+## Layer groups and startup validation {#layer-groups--strict-topology-validation}
+
+The descriptor has three independent layer fields. A relative flag always
+refers to the **other** side of the tunnel.
+
+| Field | Allowed values and constraints |
+| --- | --- |
+| `layer_group` | The node's own capability. Use `kNodeLayerNone`, `kNodeLayer3`, `kNodeLayer4` or `kNodeLayerAnything`, with an optional qualifier on L4. No relative flags. |
+| `layer_group_prev_node` | Required layer on `prev`. Relative flags may refer to `next` via `kNodeLayerSameAsNext` or `kNodeLayerOppositeNext`. |
+| `layer_group_next_node` | Required layer on `next`. Relative flags may refer to `prev` via `kNodeLayerSameAsPrev` or `kNodeLayerOppositePrev`. |
+
+A forbidden neighbor (`can_have_prev` or `can_have_next` false) requires
+`kNodeLayerNone` on that side. A node with no neighbors requires
+`kNodeFlagNoChain`. With that flag alone it cannot have neighbors. Combined
+with a head or end flag, it can also take that position in a chain.
+For example, BlackHole may run alone or terminate a chain.
+
+### Resolve L3 and L4 constraints {#resolve-layers}
+
+`nodeLayerSolveChain()` builds a directed graph of callback edges. Each edge
+starts with the intersection of its participating node and side requirements,
+so the possibilities are L3, L4 or both. The solver propagates these relations
+until no edge can narrow further.
+
+- `SameAs` adds an equality only when the referenced side exists. If it is
+  absent, the [placement flags](../part5-tunnel-anatomy.mdx#node-flags)
+  determine whether the boundary is permitted.
+- `Opposite` requires both sides and an explicit base layer, for example
+  `kNodeLayerAnything | kNodeLayerOppositePrev` on `next`.
+- Dynamic callback targets can register relations using
+  `tunnelchainRegisterLayerRelation()`. Paired Bridge tunnels equate their two
+  `prev` edges and their two `next` edges. The relations survive
+  `tunnelchainCombine()`.
+
+An empty intersection rejects startup. The manager reports the conflict with
+`LOGF`, calls `startupFailureRecord(1)` and lets startup rollback reclaim the
+configuration. Preserve the affected nodes, sides and requirements in the
+diagnostic subject to [restricted configuration rules](./configuration.mdx#restricted-configuration-input).
+
+When a bridge has fixed sides, declare each side explicitly.
+
+| Node | `prev` | `next` |
+| --- | --- | --- |
+| ConnectionToPackets and StreamToPackets | L4 | L3 |
+| PacketsToConnection | L3 | L4 |
+| WireGuardClient | L3 | L4 datagrams |
+| WireGuardServer | L4 datagrams | L3 |
+
+In WireGuardServer connection mode, PacketsToConnection, user binding and
+UserController join the chain before final indexing. See
+[WireGuard ownership](../packets/wireguard.mdx).
+
+### Check configured L4 links {#configured-l4-links}
+
+Use `kNodeLayer4Stream` when Payload boundaries are arbitrary and
+`kNodeLayer4Datagram` when each Payload carries a complete datagram. The side's
+contract applies to both requests and replies. Bare `kNodeLayer4` allows either
+kind, including in external node descriptors.
+
+Qualifiers require a present L4 side. A dual-layer adapter can use
+`kNodeLayer3 | kNodeLayer4Datagram`. A qualified side can keep its coarse
+relation, for example `kNodeLayer3 | kNodeLayer4Stream | kNodeLayerSameAsPrev`
+on `next`. For a converter, keep `layer_group` coarse and declare the input
+and output kinds separately after parsing settings.
+
+After expansion, `validateConfiguredL4Links()` checks each configured L4
+`next` link. The source's `next` side and target's `prev` side must have at
+least one kind in common. This uses the configured endpoints even if a private
+resolver was inserted. An incompatible link reports the nodes, sides and kinds.
+`SameAs`, `Opposite` and registered relations still operate on L3/L4. Check
+framing and datagram sizes across the full path separately.
+
+### Decide whether to allocate and initialize packet lines {#packet-bootstrap}
+
+The solver sets `contains_packet_node` when a participating edge resolves to
+L3 alone, a node or side has a fixed L3 requirement, or an `Opposite` relation
+exists. The chain then allocates a persistent packet line per worker at
+finalization.
+
+NodeManager queues packet Init only for a head with `kNodeFlagChainHead`, no
+`prev`, and a `next` edge resolved to L3. A head with
+`kNodeFlagHandlesPacketHeadInit` receives Init itself and must forward it once.
+Otherwise dispatch starts at the next node. Check
+[packet bootstrap](../part4-packet-tunnels.mdx#packet-line-initialization)
+for separate startup responsibilities.
+
+## Expanding the chain before indexing {#topology-expansion}
+
+1. In `onChain`, add any helper whose placement is already known.
+2. Consume a solved snapshot in `onSolvedTopology` only if placement depends
+   on adjacent layers. The hook can run repeatedly. Return `true` exactly when
+   the topology changed and stop using the snapshot immediately. NodeManager
+   solves again before invoking another hook. Expansion must converge within
+   the chain limit.
+3. After an unchanged pass and the configured-link checks, `onIndex` may
+   consume the final layers and assign state offsets. Do not mutate topology
+   during indexing or later.
+4. Finalization accounts for every added tunnel, including its line-state
+   reservation, padding and [splice eligibility](../reference/splice-eligibility.mdx).
+
+### Inserting an internal helper before a tunnel {#inserting-an-internal-helper-before-a-tunnel}
+
+In `onChain`, use `tunnelInsertBefore(target, inserted, chain)`. Supply a
+mutable chain and two distinct tunnels that have yet to join a chain. The
+target must have a previous neighbor. The helper must have no neighbors.
+Debug assertions check these preconditions.
+
+A pending startup failure returns `false` without mutation. The helper registers
+`inserted` first. A chain-capacity or aggregate-size refusal records startup
+failure, returns `false` and leaves the links untouched. Return immediately
+on failure.
+
+On success the path becomes `previous -> inserted -> target`. The helper
+changes `previous->next` only if that link pointed to `target`. This preserves
+a branch owner's separate default route. Resolve the real branch entry with
+`tunnelGetBranchEntry(owner, target)`. It returns `NULL` if the target is
+unreachable.
+
+The caller handles optional helpers, deferral until a previous neighbor exists,
+configured-next validation, target insertion and onward traversal.
+`tunnelInsertBefore()` calls neither tunnel's `onChain`. Nested traversal
+can merge and destroy the supplied chain. Check startup failure and reacquire
+the chain with `tunnelGetChain()` before continuing.
+
+### Owning a private child {#private-child-lifetime}
+
+Keep private children out of the configured node map. `nodeConfigureChild()`
+adopts the template type string and allocates the child's name and optional
+next link. Duplicate the type first when using a registry template. On rollback
+or normal destruction, call `tunnelOwnedChildDestroy()` before releasing copied
+settings and clearing descriptor strings with `nodeClearChild()`. The latter
+accepts zeroed and partially configured descriptors.
+
+For example, TlsClient copies its nested `fragment` settings, configures the
+child with the owner's next link and inserts `TlsClient -> StreamFragmenter`
+during chaining. The child binds the configured next entry, including any
+private predecessors. It participates in normal layer solving, indexing,
+padding and lifecycle traversal. TlsClient still blocks splice. Do not drive
+the child's shutdown hooks twice or create another line for this composition.
+
+For private DNS branches, see [DomainResolver](../protocols/dns.mdx#domainresolver-dns-side-branches).
+
+## Choosing an L4 payload kind at Init {#choosing-an-l4-payload-kind}
+
+On a normal line, the source protocol records the ingress observation.
+The destination offer describes what the next stage can receive. Establish
+the offer before the first outward `Init` in either direction.
+
+| Role | Required action | Example |
+| --- | --- | --- |
+| Creator | Offer both kinds only when each delivery is a complete datagram and their concatenation is a usable byte stream. | `tcplistenerOnInboundConnected()` offers exact TCP. |
+| Transparent forwarder | Preserve the offer. While UDP is possible, queue each delivery separately, including empty ones. | `domainresolverTunnelUpStreamInit()` keeps the flexible application offer. |
+| Selector | Intersect the offer with the allowed kinds. Save the selected mode and publish the exact choice before calling the neighbor. | `encryptionclientTunnelUpStreamInit()` saves the record mode. |
+| Converter | Validate the incoming kind, publish the output kind and keep the borrowed line's ingress identity. | `udpovertcpclientTunnelUpStreamInit()` accepts UDP and publishes TCP. Its Payload handler adds the length prefix. |
+| Companion creator | Prepare each line's offer separately even when copying context or allocating for another worker. | `kcpclientSessionCreate()` selects TCP on the application and UDP on the carrier. |
+
+Read the offer with `addresscontextGetTransportOffer()`.
+`addresscontextSelectTransport()` prefers TCP in a tie. A zero result means
+no compatible choice. Use `addresscontextSetTransportOffer()` to publish
+a valid choice. A [pinned destination](./routing-context.mdx#destination-pins)
+requires an exact transport.
+
+An assertion can check a known producer's output. A consumer can legitimately
+receive an incompatible offer. Before starting I/O, refuse the line through
+the initialized side and call `tunnelLogTransportRefusal()` with the original
+address context and allowed mask. The network warning identifies the node,
+required transport and actual offer. It reports the first refusal immediately
+and samples repeats once per second across workers. For a narrower requirement
+such as an exact source protocol, use `tunnelLogTransportRequirement()`.
+Restricted mode hides configured identifiers.
+
+**Example.** `PacketsToStream -> EncryptionClient -> UdpConnector` passes
+startup because each neighboring pair shares a kind. By default,
+PacketsToStream offers both on the live line. EncryptionClient chooses TCP,
+so UdpConnector refuses that line. With `"protocol": "udp"` on PacketsToStream,
+EncryptionClient produces one record per datagram and UdpConnector can send it.
+See [context handoff](../part2-lines-and-callbacks.mdx#resolve-context-before-propagating-init).
+
+## Portable profile input hints {#portable-profile-input-hints}
+
+[HintConnectionIN](../../02-noderefs/HintConnectionIN.mdx) and
+[HintPacketIN](../../02-noderefs/HintPacketIN.mdx) require a successor and
+advertise L4 and L3 respectively on `next`. The client must replace the hint
+with a compatible concrete input. NodeManager rejects unresolved hints after
+link validation and before any constructor runs. The hint constructors also
+record startup failure and return `NULL`.
+
+## Bridge and reverse-node adjacency {#bridge-and-reverse-node-adjacency}
+
+Keep `ReverseServer -> Bridge` and `Bridge -> ReverseClient` directly adjacent.
+Even a transparent transform, logger or limiter between either pair violates
+this rule. Startup does not enforce it automatically.
+
+ReverseClient sends downstream Init to Bridge. Bridge turns it into upstream
+Init on the paired branch. Direct adjacency confines that reversal to the
+boundary so ordinary stream nodes outside it can follow
+[their ownership and Finish order](../part2-lines-and-callbacks.mdx#ownership-and-topology).
+
+## Verification {#verification}
+
+`tests/unittests/core/node_layer_validation_test.c` covers metadata shape,
+edge solving, L4 compatibility and splice eligibility. The integration cases
+`node_layer_bridge_l3_l4_conflict` and `node_layer_tundevice_tcpconnector_conflict`
+exercise startup refusal. For payload changes, also verify the actual offer
+and refusal path through Init.

@@ -1,0 +1,351 @@
+---
+sidebar_position: 1
+title: "TCP and UDP adapters"
+description: "Follow socket ownership separately from the lifetime of each accepted or borrowed line."
+---
+
+# TCP and UDP adapters
+
+Follow socket ownership separately from the lifetime of each accepted or borrowed line.
+
+**Source** [`tunnels/TcpListener/common/helpers.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/TcpListener/common/helpers.c) · [`tunnels/TcpConnector`](https://github.com/radkesvat/WaterWall/tree/main/tunnels/TcpConnector) · [`tunnels/UdpListener/common/dynamic_endpoint.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/UdpListener/common/dynamic_endpoint.c) · [`tunnels/UdpConnector`](https://github.com/radkesvat/WaterWall/tree/main/tunnels/UdpConnector)
+
+**Focused tests** [`tests/unittests/tunnels/tcp/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/tcp/) · [`tests/unittests/tunnels/udp/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/udp/) · [`tests/unittests/tunnels/tcpudp/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/tcpudp/)
+
+| Resource | Owner | Close boundary |
+| --- | --- | --- |
+| Accepted TCP line | TcpListener | Detach producers, settle local state and destroy the line. |
+| Outbound socket | TcpConnector | Send Finish toward the creator when owed. The connector borrows the line. |
+| Static listening socket | SocketManager | Keep endpoint metadata alive through worker drains. |
+| Dynamic UDP endpoint | UdpListener on its owner worker | Invalidate the handle before notifying the peer. |
+
+For descriptor lifetime and socket selection see [WIO and SocketManager](./sockets.mdx).
+
+## Transport pressure {#transport-pressure}
+
+TcpListener preserves a Pause received during accepted-line Init: it enables
+initial reads only if Init returns alive and the source is still unpaused.
+
+TCP adapters attach their FIFO to a shared byte/charge budget and transfer popped
+entries to an active WIO reservation through `TcpAdapterCommon`. A direct partial
+write requests Pause immediately, even below the queued-input threshold. When
+already blocked, admitted input requests Pause when either the logical-byte or
+independent capacity-charge watermark is reached, counting the FIFO and active WIO
+reservation together.
+The capacity watermark allows a small connecting payload in an ordinary read buffer
+without immediately pausing solely for that buffer's capacity. Both paths publish
+the latch before callback dispatch; resumed FIFO draining does not invent another
+Pause. Empty retained buffers still
+consume charge.
+
+FIFO exhaustion marks writes unblocked without consuming the Resume latch.
+`awqTakeResume()` separately clears that latch before dispatch. TcpConnector
+drains connecting output, forwards Est, then rechecks line life and current write
+pressure before taking Resume: Est can close the line or submit another partial
+write. Socket writes, write-callback installation/detachment, exact-line references,
+idle updates and overflow closure stay in each adapter. TcpListener owns its
+normal line and TcpConnector borrows the line. Both hand accepted writes to WIO
+and retire their line state on Finish. On Linux, healthy established ordinary
+sockets use [detached linger](#tcp-socket-close-lingering)
+by default. Fallback sockets require a confirmed peer write shutdown.
+Terminal flushing emits no Resume and leaves no budget pointer in WIO.
+
+UdpConnector rechecks both line life and read-pause state after its fallback
+receive-time Est callback. If Est pauses the line, the already-read datagram is
+recycled under the same drop policy as other paused receives; it is not delivered
+through Pause. Later datagrams may be delivered after Resume.
+
+UdpConnector's embedded DomainResolver owns the initialization backlog. Once
+UdpConnector accepts packets, its per-destination DNS queues share one line
+budget. Empty retained buffers consume charge. Socket writes send or drop
+each complete datagram.
+
+## TCP adapter write accounting {#tcp-adapter-write-accounting}
+
+`TcpAdapterCommon/adapter_write_queue.h` in `tunnels/Internals/TcpAdapterCommon/`
+owns the TCP adapters' FIFO, shared budget, active reservation and
+pressure-notification latches.
+Initialize `adapter_write_queue_t` at its final stable address on the owning
+event worker; never copy it while the FIFO or reservation borrows its budget.
+The helper has no socket I/O, line access or callbacks. Buffer recycling can
+still discard private splice bodies. Callers supply the owning worker's pool.
+
+The combined FIFO and active reservation enforce `kAwqMaxRetained` independently
+for logical bytes and canonical queue-capacity charge.
+`awqAdmit()` consumes and clears its buffer argument except for `kAwqWriteNow`,
+which leaves the exact buffer caller-owned with its cost reserved for WIO.
+Refusal recycles the input once. Direct empty input undergoes admission before
+release and recycling without a socket write; blocked empty input stays queued
+and charged. Neither path treats emptiness as permission to bypass admission.
+
+After transfer, WIO owns the buffer independently. `awqRefreshPending()` reduces
+logical bytes using WIO's pending-byte count, never by reading the transferred
+buffer. The original capacity charge remains until a completed write
+or terminal cleanup. `awqNextToWrite()` transfers FIFO accounting into that active
+reservation without admitting or charging it again; empty entries are recycled.
+Socket-write failure remains distinct from successful drain, including when WIO
+defers its close callback. It blocks direct admission so further input joins the
+bounded FIFO until terminal cleanup instead of replacing the active reservation.
+Pressure ordering belongs to the
+[adapter flow contract](../part2-lines-and-callbacks.mdx#flow-control-roles-and-admission).
+
+Terminal flushing uses `awqPopForFinish()` only after node-side callback
+detachment. Each popped entry releases its FIFO cost before transfer to WIO;
+this path creates no active reservation and never requests Resume. `awqDestroy()`
+recycles remaining FIFO ownership and settles active accounting, without touching
+the active buffer. WIO may finish flushing after line-state destruction and
+retains no pointer to the component or its budget. The adapter follows the
+[TCP close policy](#tcp-socket-close-lingering) even when reads are paused.
+
+## Adapter flushing {#adapters-flush-on-their-own}
+
+Adapters such as `TcpConnector` and `TcpListener` may flush queued bytes before
+they actually close the socket after receiving `Finish`. So a middle tunnel
+should: send its final protocol bytes, destroy local state, forward `Finish` —
+and then trust the adapter to flush. Do **not** keep protocol state alive just to
+"wait for the socket to drain."
+
+## TCP socket close lingering {#tcp-socket-close-lingering}
+
+On Linux, closing a TCP socket with unread or late input can send a reset and
+truncate output that the kernel already accepted. This can happen during an
+HTTP/2 download when the client sends late `WINDOW_UPDATE` frames, and it can
+also happen on a plain TCP tunnel. Bounded linger reduces this risk by sending
+FIN after the accepted writes and briefly discarding peer input. Each detached
+socket temporarily uses a file descriptor, kernel buffers and worker I/O.
+See [RFC 9293, TCP closing](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.6.1)
+and [RFC 9113, HTTP/2 WINDOW_UPDATE](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9).
+
+`TcpListener` and `TcpConnector` each read the JSON boolean
+`settings.linger-on-normal-close` once per node. The setting defaults to `true`
+and controls only that node's sockets. In `TcpConnector` it applies across all
+destinations. Apply this policy when the adapter receives `Finish` on a healthy,
+established socket and the owner worker can still admit a detached drain,
+including when reads were paused for flow control.
+
+| Exact line at the closing adapter | Omitted or `true` | `false` |
+| --- | --- | --- |
+| Ordinary connection | Bounded linger | Ordinary TCP close |
+| Confirmed fallback peer write shutdown, including a propagated marker | Bounded linger | Bounded linger |
+| Fallback with a full close or without positive half-close evidence | Ordinary TCP close | Ordinary TCP close |
+
+`TcpConnector` also accepts `settings.linger-max-discard-bytes`, an integer
+from `0` through `9223372036854775807`, once per node and across all its
+destinations. Omission selects `1048576` bytes (1 MiB); explicit `0` selects no
+byte cap. A positive value limits received bytes discarded during detached
+cleanup of an ordinary connection; it neither enables linger nor applies to
+fallback connections or an explicit
+`kLineCloseLingerPeerWriteShutdown` request. `TcpListener` supplies no byte cap.
+`TcpUdpConnector` passes the setting to its TCP child. For a destination-facing
+VPN connector, `1048576` selects a 1 MiB per-socket budget; transport-carrier
+connectors can retain time-only cleanup with `0`.
+
+Ordinary TCP close uses WIO, which can flush accepted writes. Bounded linger is
+available on Linux. Other platforms accept the setting and use ordinary close.
+A pending connect, socket EOF or error stays on its existing close path. After
+backend EOF, a still-live client-facing socket applies the table independently.
+
+### Fallback diagnostics and socket detachment {#linger-detachment}
+
+The Linux diagnostic for fallback is narrower than Linux linger support. On
+clean fallback EOF, `TcpConnector` can confirm that the peer shut down only its
+write side by inspecting the peer socket in the same network namespace. A FIN
+alone cannot distinguish this from a full peer close. The connector sets
+`kLineCloseLingerPeerWriteShutdown` on the exact line before propagating
+`Finish`. A node mapping that fallback connection to a companion line may
+propagate the marker. Clear it when the fallback branch is retired and the line
+is reused for another branch.
+
+The adapter detaches callbacks from line state and hands accepted writes to WIO
+before offering the socket to `Internals/TcpAdapterCommon`. On `Finish`,
+`TcpListener` destroys its owned line and `TcpConnector` retires its state on
+the borrowed line. The detached drain holds no line reference and discards late
+input locally without tunnel callbacks. It gives accepted writes up to
+`WIO_DEFAULT_CLOSE_TIMEOUT` (60 seconds) to flush. If the queue drains in time
+and the discard budget has not been exhausted, it calls `shutdown(SHUT_WR)`.
+The peer can see EOF before the descriptor is released. After write shutdown,
+the socket closes after 5 seconds without input or after 30 seconds total even
+if input continues. Peer EOF, socket errors and worker stop can end the drain
+early. Worker quiescence closes admission to new drains, and owner-worker stop
+disposes of existing drains through the idle table without waiting for their
+deadlines.
+
+A configured discard budget counts from socket detachment, including reads
+while accepted output is still flushing. Account for the received length before
+recycling its buffer. At or above the budget, stop reads. Close immediately if
+WIO has no pending output; otherwise preserve only the output drain and
+its original flush deadline. On completion, close directly without starting a
+post-write-shutdown linger period. Budget exhaustion must not extend or replace
+the flush deadline, resume reads, retain the retired line, or send callbacks into
+its destroyed tunnel state. Expiry and worker stop retain their forced-cleanup
+behavior.
+
+The budget is checked after a receive and can be exceeded by the read that
+reaches the threshold. It does not bound bytes already queued in the kernel or
+in flight. Allowing accepted writes to flush preserves an opportunity for final
+output delivery, not a delivery guarantee: an empty WIO queue does not prove
+peer receipt, and eventual close with unread input can still cause a reset.
+
+TCP adapters may start [detached socket linger](#tcp-socket-close-lingering)
+on Finish according to the node setting and fallback policy. The context holds
+the socket, the adapter's owner-worker idle table and its deadline state. Do not
+start it after adapter stop or loop quiescence. The idle-table item
+keeps an accepted socket in the adapter's shutdown inventory. Owner-worker stop
+expires that item and frees the socket without waiting for graceful deadlines;
+the socket close callback removes any remaining item and frees the context before
+the idle table is destroyed.
+
+## TCP adapter idle deadlines {#tcp-adapter-idle-deadlines}
+
+`TcpListener` starts each owned normal line with a `60000 ms` idle deadline.
+Listener-side payload activity extends it using the `600000 ms` active idle
+timeout; the idle-table refresh only extends an existing deadline. Explicit
+`initial-idle-timeout-ms` and `active-idle-timeout-ms` settings override these
+defaults. `TcpConnector` uses a `600000 ms` idle limit for its borrowed normal
+lines, refreshed on adapter activity. Keep both active defaults aligned so
+neither adapter introduces a shorter cleanup limit into a fallback path.
+Target closure still propagates Finish without waiting for these idle deadlines;
+socket output may drain under the adapter close contract.
+
+The listener preserves its source admission gate. Either TCP adapter can refuse
+new work when the owner loop closes or the first local idle timer cannot be
+installed. The listener retires the accepted socket before next Init. The
+connector settles the exact socket and notifies the borrowed line's owner.
+Activity and cleanup resolve the idle table.
+
+`TcpConnector` explicitly sets a separate `60000 ms` WIO connect timeout before
+starting each outbound TCP attempt, after address resolution. Both NIO and IOCP
+cancel that timer on successful connection. It bounds connection establishment,
+not first-payload silence, and immediate socket errors can still finish the line
+sooner. The node's deadline does not change the generic WIO connect default for
+other callers.
+
+The initial listener wait approximates NGINX's default, while ten minutes is a
+transport cleanup policy, not an NGINX maximum. Neither adapter tracks HTTP
+request stages. `TlsServer` owns its separate absolute handshake deadline and
+disarms it when entering fallback. Protocol-specific header/body/write deadlines
+and lingering-close behavior cannot be obtained by changing adapter idle limits
+alone. Fallback targets allowing longer inactivity require every applicable idle
+limit in the chain to accommodate it.
+
+## UDP send retirement {#udp-send-retirement}
+
+Incomplete pipe-backed datagram assembly retires only the affected socket. The
+socket owner runs the complete `udpSendBuffer()` assembly and retirement; the
+helper does not transfer ownership. WIO settles the input buffer before closing
+and marks the socket closed before the synchronous close callback, which may
+destroy associated lines or the WIO. Continuations retain their line and check
+its logical life and local association before using local state. They must not
+access a reclaimed WIO. Before notifying the first owner of a failed socket,
+UdpConnector removes the socket from selection, detaches every affected line's
+bindings, invalidates its DNS requests and releases its queued datagrams. This
+also closes send admission for still-live siblings. The worker notifies the
+remaining owners synchronously. A sibling that independently sends Finish during
+an earlier notification clears its pending notification. Source-initiated Finish
+releases that line's bindings and pending datagrams without reflecting Finish.
+Existing bindings on a healthy Draining socket remain usable, while new bindings
+are refused.
+
+The persistent SocketManager endpoint collection owns every static listening
+WIO and UDP side-data allocation exactly once, including shared sockets, listed
+ports, per-port ranges and redirect sockets. Its separately allocated endpoints
+keep WIO userdata and `udpsock_t.owner_slot = &endpoint->listen_io` stable when the
+pointer collection grows. Close each WIO on its owner loop while loop storage is
+alive. Successful earlier binds remain inventoried when a later setup fails;
+failed binds never publish a sharable endpoint. Initialize endpoint userdata and
+UDP side-data before enabling callbacks.
+
+Static UdpListener side-data survives through shutdown and carries an atomic
+retirement gate plus an immutable diagnostic FD snapshot. Socket-owner close
+clears its WIO and listener slot, then queues each worker's authoritative idle
+inventory drain. Queued ingress checks the gate; retired writes never refresh
+idle deadlines. Drain notifications never run inline inside an expiry callback.
+If a notification is refused/canceled, the finite idle deadlines (at
+most the current five-minute peer timeout) or normal worker shutdown drain settle
+the lines; no new retry queue, peer, replacement socket or foreign-pool access is
+introduced. UdpListener's natural expiry removes the peer key before upstream
+Finish.
+Worker drain removes the key before invoking the same cleanup. Endpoint metadata,
+scope strings and UDP side-data must outlive queued ingress, writes, cancellation,
+worker-local idle drains and the owned peer lines. Final manager destruction
+releases them only after worker settlement; the shutdown ordering is
+the lifetime proof, without a new endpoint reference count. Dynamic endpoints
+remove their value handles and owned normal lines together on socket close;
+quiescence disables the close callback before detaching userdata and leaves line
+drain to the endpoint owner. Persistent packet lines are never destroyed here.
+
+## Per-worker dynamic endpoint inventory {#per-worker-dynamic-endpoint-inventory}
+
+A dynamic UDP endpoint provider keeps an authoritative registry per owner WID.
+Each entry owns its WIO and, after first ingress, its provider-created normal
+line; consumers retain only a value handle, never a `line_t *`. `onQuiesceRequest`
+closes endpoint admission. `onWorkerQuiesce` detaches read callbacks and WIO
+userdata on the owner loop while all drain resources remain alive.
+
+`onWorkerStop` then closes every remaining registry entry through one idempotent
+path: remove it from the registry before callbacks, detach/close its WIO, clear
+the endpoint-to-line link, destroy local line state, send `Finish` away from the
+source, and make the provider-owned normal line logically dead. A stale or
+duplicate value handle is a no-op. The provider must not depend on a wrapper or
+neighbor visiting first, and its final destroy assertion verifies that every
+worker registry is empty.
+
+A dynamic endpoint has at most one live provider-owned line, so its socket close
+can notify that line synchronously after detaching the endpoint. If the neighbor
+sends Finish first, the provider clears the endpoint's line slot and destroys
+that exact line inline. An active endpoint can then accept a later line from the
+same pinned peer.
+
+Endpoint close may synchronously finish adjacent SOCKS UDP remote lines. The
+provider has already removed the endpoint and closed the only initialized
+direction on its client line. Socks5Server detaches all remotes and retains each
+line allocation before the first outward callback. A remote that independently
+receives Finish is destroyed immediately by Socks5Server and skipped by the
+remaining drain. If Socks5Server initiates the client close, it finishes the
+provider direction before notifying the detached remotes. TCP control close
+removes the UDP association before callbacks and closes the provider endpoint
+after settling the control line's outstanding notifications.
+
+Socks5Server remote registries compare the complete original SOCKS address kind,
+bytes and port. Each owned UDP remote holds an immutable key separately from its
+mutable routing context; the client map borrows that key. Publish the key, parent
+reference and map entry before next Init. Detach the exact key/line entry before
+callbacks or freeing the key, and roll back unpublished setup/insertion
+failures without sending Finish into a next side that never received Init.
+Unused line roles keep valid empty queues/maps and do not reserve their backing
+storage. Only control TCP lines allocate a handshake stream at initialization.
+
+## Shutdown-complete owners and adapters {#shutdown-complete-owners-and-adapters}
+
+Immediate `Finish` ownership is only half of the normal-line contract. Every
+autonomous creator must also be able to enumerate all of its live lines during
+worker shutdown. Publish each new line into exactly one owner-worker inventory
+before any reentrant `Init` or other callback can expose it, and remove the
+entry exactly once on every close path. Clear the slot or idle-table entry
+*before* invoking `Finish`: the callback can reenter, and a repeated stop must
+see an empty slot and do nothing.
+
+A source owner closes admission, enumerates its remaining lines, detaches
+producers and settles each line before returning. The creator covers the
+interval before a tail sees Init. For each still-attached line, a tail adapter
+detaches its socket and clears its state. It delivers any owed
+[owner-facing Finish](../part2-lines-and-callbacks.mdx#synchronous-normal-line-finish)
+once. Never reflect a close initiated by the owner.
+
+Source-owner draining runs on the owning event worker while the event loop,
+chain, tunnel states, tail adapters, and line pools are still alive. NodeManager
+visits tunnels in chain storage order, which is not guaranteed to be
+source-to-tail. A middle or tail worker hook therefore cannot require borrowed
+line sets to be empty based on neighbor ordering, and it must not build a
+duplicate inventory merely to compensate. Middle tunnels do inventory and drain
+normal lines they create internally. Final `onDestroy`, after all worker drains,
+may diagnose a residual borrowed registry. Persistent packet lines and
+documented terminal absorbers with no per-line resource are explicit exceptions
+rather than missing inventories.
+
+At final reclamation in Debug,
+`lineUnRefInternal()` asserts that every tunnel's line state is already zeroed
+(`debugAssertZeroBuf`). Destroy the node's local state before propagating the final
+owner-facing `Finish`. A positive reference lets an active frame observe a dead allocation;
+it does not permit dirty per-line state or a delayed exact-line Finish. Independently owned
+cleanup may outlive that line only after its line links and callback obligations are detached.

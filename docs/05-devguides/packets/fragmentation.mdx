@@ -1,0 +1,131 @@
+---
+sidebar_position: 4
+title: "IPv4 fragment handling"
+description: "Reassembly and preservation policy, stack boundaries, expiry and storage bounds."
+---
+
+# IPv4 fragment handling
+
+Apply the device policy at ingress. Validate each later consumer's actual
+input. PacketsToConnection (PTC) and ConnectionToPackets (CTP) both need a
+complete IPv4 datagram, even on a chain that can carry individual fragments.
+
+## Device ingress fragment policy {#device-ingress-fragment-policy}
+
+TunDevice and RawSocket accept an optional `fragment-policy`, either
+`reassemble` or `preserve-fragments`. Omission selects `reassemble`. An explicit
+invalid value, including `null`, rejects startup. The policy is immutable for
+the reader session and is passed to all TUN and capture backends. Write-only
+RawSocket instances have no ingress to assemble.
+
+Fragment policy does not impose a node-name or topology allowlist. Normal chain
+and layer validation remains in force. Reassembled ordinary packets may pass
+through transforms, branches, packet/stream bridges, egress devices or sinks.
+Each component remains responsible for its input and output contracts.
+
+| Boundary | Contract |
+| --- | --- |
+| Device ingress, `reassemble` | Publish complete IPv4 datagrams after bounded assembly. Ordinary unfragmented input bypasses assembly. |
+| Device ingress, `preserve-fragments` | Preserve fragment bytes/boundaries and fragment-aware worker selection. |
+| `PacketsToConnection`, upstream packet input | Must receive a complete IPv4 datagram before fake DNS, routing or lwIP input. |
+| `ConnectionToPackets`, downstream packet input | Must receive a complete IPv4 datagram before flow lookup, worker injection or lwIP input. |
+| Raw packet egress and packet/stream serialization | Enforce the boundary's packet-size and applicable transmit-MTU limits. Ingress reassembly does not provide output fragmentation. |
+| TunDevice write into the OS | Accept supported IPv4 packets up to 65,535 bytes independently of `device-mtu`, subject to structure, checksum, queue and native-backend checks. |
+
+### Packet-to-stack input {#stack-input}
+
+At either packet-to-stack input, MF or a nonzero fragment offset causes a bounded
+input drop. DF alone is allowed. Reject after structural normalization and before
+stack delivery. CTP also filters destination/protocol before rejecting fragments and
+never reads transport ports from rejected fragments. Rejection must recycle the
+input, settle any copied message and ingress gate exactly once, preserve the
+chain-owned packet line, and leave unrelated connections running. The first drop
+logs a warning. Subsequent drops increment the instance counter, with its total
+logged at destruction.
+
+Reassemble before these consumers, regardless of whether fragments originate
+from a device or another node. `preserve-fragments` is not rejected at startup
+merely because a stack is downstream. Each consumer checks the packet it receives.
+A device policy affects only that device's reads. In particular, a direct
+`ConnectionToPackets`/`PacketsToConnection` pair cannot exchange fragmented
+output without an intervening reassembly boundary. Both nodes may still emit
+IPv4 fragments on their packet output sides.
+
+## Reassembly eligibility and completion {#reassembly}
+
+Reassembly accepts the 20-byte IPv4-header subset, exact total length,
+valid header checksum, nonempty payload, aligned nonfinal fragments, and payload
+ends at most 65,515. The active direct TUN/PTC pair omits only the header checksum
+verification. TunDevice configures that trust on its fresh fragment table before
+publishing the reader, and the choice remains fixed across session generations.
+Other device fragment tables retain verification. Ordinary unfragmented/non-IPv4
+input bypasses assembly.
+One session owns all incomplete bytes. No incomplete datagram is published.
+Completion requires fragment zero, consistent final end and gap-free coverage.
+Fragment zero supplies the header including TOS, TTL, reserved and DF bits. MF
+and offset are cleared, total length and IPv4 checksum are rebuilt. Transport
+bytes and checksums are unchanged. The direct trusted Linux TUN/PTC pair skips
+whole-datagram transport checksum verification after reassembly. Other routes
+retain their downstream consumer's validation policy.
+Overlaps are dropped without overwriting accepted bytes. Conflicting ends and
+range exhaustion poison the identity. Raw overlapping zero with staged tails
+also poisons the identity.
+
+## Session storage and expiry {#fragment-storage}
+
+Each session has at most 256 entries, 16 disjoint ranges per entry, and 8,192
+accepted fragments per datagram (enough for a maximum IPv4 datagram composed of
+minimum-size fragments). Normalized storage is bounded to 4 MiB of actual sbuf
+allocation charge, including capacity, padding, header and explicit alignment
+overhead. This accommodates dozens of full datagrams while bounding sparse-tail
+attacks. Growth reserves old plus new allocations simultaneously and copies only
+accepted ranges. Raw mode retains at most 16 pre-zero tails per entry and 256
+in total, under a separate 32 MiB actual allocation-charge limit, allowing the full
+16-tail staging window even with 1 MiB device receive buffers plus overhead. Fixed entry and
+range arrays bound metadata separately. These limits exclude pool caches and RSS.
+
+Entries expire after 15 seconds without deadline refresh. Refusal/expiry keeps
+one fixed 15-second local poison interval. Retries do not extend it. Opportunistic
+sweeping can retain bounded expired storage while idle. Retirement releases all
+storage after reader quiescence (or external-thread join) and any required
+pool-owner reset. Poison survives restart until its
+local deadline. No downstream timer epoch or residue receipt controls this owner.
+IPv4 identification reuse still has the protocol's inherent delayed-fragment
+ambiguity.
+
+## Worker placement and output limits {#fragment-placement}
+
+Completed packets retain onward padding. With multiple queues, they stay on
+the receiving worker. A single reader applies the effective complete-packet
+classification, including the opaque mode. Queued session messages
+still reject stale generations.
+Once delivered, complete packets follow ordinary buffer ownership, including
+delays, duplication and drops. There is no late device-generation receipt. Raw
+mode preserves fragment bytes and boundaries and stages tails until fragment
+zero supplies the existing field-classification key, including SCTP support.
+The destination uses the common32 worker hash separately from the
+full64 consistency fingerprint. TCP, UDP and SCTP fragments use the leading
+fragment's port fields under the existing generic parser. SCTP (protocol 132)
+therefore retains port-based fragment association even though device receive
+classification treats its complete packets as opaque. Other protocols retain
+address/protocol fragment association in every mode, including spread. No
+mode-dependent opaque-prefix fragment association is added. This placement makes
+no downstream residue or post-publication generation guarantee.
+
+Assembly may produce complete datagrams up to 65,535 bytes. Packet/stream
+serialization and raw-egress size limits remain. An oversized packet may be
+dropped at those boundaries. TUN writes inject these packets into the OS without
+applying the interface transmit MTU as an incoming size limit. Transforms must
+handle the complete packets they receive within their own contracts. Fake DNS
+sees only complete UDP queries. Fragments from any source are dropped at the
+packet-to-stack input.
+
+See [receive placement](./packet-affinity.mdx#receive-placement) and
+[consumer fragment affinity](./packet-affinity.mdx#consumer-fragments)
+for the two worker choices. [Device shutdown](./shutdown.mdx#session-retirement)
+controls fragment storage retirement.
+
+**Focused tests**
+
+- `waterwall.device_frag_affinity_unit` covers device storage and release.
+- `waterwall.packetstoconnection_fragment_admission_unit` checks the stack boundary.

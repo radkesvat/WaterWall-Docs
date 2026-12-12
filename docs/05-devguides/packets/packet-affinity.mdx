@@ -1,0 +1,243 @@
+---
+sidebar_position: 3
+title: "Packet receive locality and worker ownership"
+description: "Choosing workers before and after a transform, preserving order and bounding the dispatcher."
+---
+
+# Packet receive locality and worker ownership
+
+A device chooses where packets enter the receive FIFO. A consumer chooses
+where stateful work happens on the decoded or rewritten tuple. Keep those
+decisions separate, even when they happen to select the same worker.
+
+Start at `ww/devices/device_flow_hash.h` for hashing, `ww/devices/device_flow_affinity.c`
+for receive selection and `ww/net/packet_affinity.h` for consumers.
+
+## Receive steering {#receive-steering}
+
+Ingress steering uses the same symmetric address/port/protocol hash as consumer
+affinity for unfragmented IPv4 TCP/UDP packets with both ports present. With all
+worker queues active, these packets begin processing on their receiving worker,
+and connections between the same hosts can use different queues. This steering
+preserves locality. It is not a consumer's proof of ownership after tuple changes.
+IPv4 header and declared-length bounds
+are checked before reading ports, including when IP options are present.
+
+Device receive selection uses the shared pure 32-bit worker hash, reduced with
+`hash32 % worker_count`. The full64 flow hash remains separate for carrier
+selection and fragment consistency. It is not truncated or reduced for workers.
+C software, Linux TUN eBPF and Linux capture cBPF use the same endpoint encoding
+and calculation for their shared supported IPv4 domain. Plain IPv6 TCP/UDP
+software selection retains its existing address folding and parsing bounds while
+using the common32 calculation. IPv6 kernel steering, extension-header walking
+and IPv6 opaque-prefix classification are not added.
+
+### Opaque IPv4 modes {#opaque-flow-mode}
+
+TunDevice and RawSocket accept the same `opaque-flow-mode` settings.
+
+| Requested value | Effective behavior for ordinary opaque IPv4 |
+| --- | --- |
+| Omitted or `prefix` | Hash addresses, protocol and the first four IP-payload bytes as source/destination 16-bit big-endian endpoint fields. |
+| `peer` | Hash only addresses and protocol. Ignore payload. |
+| `spread` | Retain the backend's per-packet spreading mechanism. |
+| `auto` | Resolve once before native construction/admission to `peer` at an immediate Ping decoder, otherwise `prefix`. |
+
+Only exact string values are accepted. Empty/unknown strings, `null` and all
+other types fail construction on every platform and on write-only RawSocket.
+Embedded NUL bytes in a matching setting name or string value also fail
+construction, including a malformed duplicate after a valid setting.
+Omission remains `prefix` beside a decoder. Requested and effective values are
+kept separately. Explicit values are unchanged. Auto checks only the device's
+physical publication neighbor after topology and packet binding are finalized.
+Upstream toward `next` requires exact type `PingServer` or `Ping6Server`. Downstream toward `prev`
+requires exact type `PingClient` or `Ping6Client`. Instance names, indirect Ping, wrappers,
+encoding directions and opposite RawSocket endpoints do not qualify. Auto never
+selects `spread`. Thus `TunDevice -> PingClient -> RawSocket` resolves to
+`prefix`/`peer`, and `RawSocket -> PingServer -> TunDevice` to `peer`/`prefix`.
+
+Resolve before TUN construction (which installs kernel steering), or before
+capture BringUp. Backends and reader sessions receive only effective
+`prefix`/`peer`/`spread`, fixed for the active generation and retained through
+single-queue fallback and restart. Queue count, GSO and fragment policy do not
+change mode resolution. Startup logs requested/effective modes, selection reason
+and effective queue count. No reader reevaluates topology or learns traffic keys.
+
+Opaque means Protocol other than TCP 6 and UDP 17. After validating the actual
+IPv4 header length and declared total length, prefix uses exactly the first four
+payload bytes, including when IP options are present. An opaque payload of zero
+through three bytes uses the common address/protocol fallback in prefix and peer
+modes. Spread still distributes those short opaque packets. Native TCP/UDP always
+uses ports when at least four transport bytes exist, and the fallback otherwise,
+independent of opaque mode. Do not validate TCP flags, UDP length or transport
+checksums merely to select a worker, or read trailing buffer bytes as a prefix.
+
+A stable prefix keeps a visible flow together. Fixed XOR may preserve stability,
+while changing masks and arbitrary encryption need not. Peer groups all opaque
+traffic sharing addresses and protocol, concentrating hidden flows on one worker.
+Ping6 can pass unrelated traffic through, so automatic peer also groups unrelated
+opaque traffic. Mixed traffic may need an explicit setting. These receive keys
+are locality choices. A stateful consumer still selects its owner after decoding
+or tuple rewriting.
+
+### Single-reader and multiqueue placement {#receive-placement}
+
+Only `spread` creates TUN's per-interface `BPF_MAP_TYPE_PERCPU_ARRAY` cursor. Each
+CPU advances a bounded 32-bit cursor using ordinary loads/stores, with a CPU-ID
+offset before queue reduction. Overlapping updates can lose a step. Exact global
+order and equal queue counts are not guaranteed. Unsupported cursor/steering
+setup uses the one-reader fallback. All complete packets continue on
+their receiving worker with multiple queues. A single reader applies the same
+effective policy before worker FIFO admission. Spread uses the session cursor.
+External-reader backends use this policy too. Same-key native and deterministic
+opaque packets stay in one destination FIFO even when other workers are delayed.
+
+For Linux capture's distribution rules, see [queue selection](./linux-capture.mdx#worker-owned-linux-capture-receive).
+
+All IPv4 fragments, including fragment zero, use the symmetric address-pair and
+protocol fallback, excluding ports and fragment IDs. TCP/UDP packets too short
+to contain both ports use that fallback too. Every fragment of
+one datagram therefore has one receive producer. Ordinary packets and fragmented
+datagrams of the same transport flow can have different readers and can reorder
+across those readers. The shared fragment table preserves assembly and processing
+affinity for preserved fragments. Completed packets follow the ordinary reader
+placement policy after reassembly. Spread also permits reordering across readers.
+Linux TUN kernel write-learned queue migration remains bypassed. Malformed headers and unsupported IP versions
+select queue zero and retain the existing downstream validation policy.
+
+## Symmetric 32-bit worker hash {#worker-hash}
+
+The worker calculation decodes each IPv4 address as a big-endian 32-bit word
+and each port/prefix as a big-endian 16-bit word, zero-extended to 32 bits.
+Arithmetic wraps at 32 bits and all shifts are logical.
+
+```text
+E(address, word) = address XOR (word * 0x9E3779B1)
+M(x):
+    x = x XOR (x >> 16)
+    x = x * 0x85EBCA6B
+    return x XOR (x >> 13)
+
+h = (M(E(src_address, src_word)) + M(E(dst_address, dst_word)))
+    XOR protocol XOR fragment_key
+h = h * 0x9E3779B1
+H32 = h XOR (h >> 16)
+worker = H32 % worker_count
+```
+
+Swapping both addresses and their corresponding words leaves the sum unchanged.
+Each mixing step is invertible over 32-bit values because the multipliers are odd
+and XOR with a logical right shift is reversible. With either encoded endpoint,
+protocol and fragment key fixed, adding that endpoint's mixed value and applying
+the final mix cannot erase changes in the other encoded endpoint. This does not
+make the flow key unique. Different address/word pairs can have the same encoding,
+different endpoint pairs can have the same sum, and worker-count reduction also
+allows collisions.
+
+Address/protocol fallback sets both endpoint words and `fragment_key` to zero.
+Device receive selection never includes fragment IDs. The generic software
+worker helper retains its existing fragment classification with
+`fragment_key = 0x10000 | IPv4_ID`. Preserved-fragment association instead uses
+fragment zero's existing whole-packet fields for its stored worker destination,
+separately from the full64 fingerprint.
+
+These H32 examples use `fragment_key = 0`.
+
+| Source | Destination | Protocol | H32 |
+| --- | --- | --- | --- |
+| `10.0.0.1:40000` | `10.0.0.2:443` | 6 | `0xC4D8D18A` |
+| `10.0.1.1:40000` | `10.0.1.2:443` | 6 | `0x2DD3FCF0` |
+| `10.0.0.1:10000` | `10.0.0.2:46539` | 6 | `0x79464F88` |
+| `10.0.0.1:42768` | `10.0.0.2:46539` | 6 | `0xAD16E4D0` |
+| `192.0.2.1:0` | `198.51.100.2:0` | 50 | `0x2D2BAE6D` |
+
+The mode-specific capture flow predicates use 61 instructions for prefix and
+64 for peer/spread, within the 64-instruction inline xt_bpf limit. Preserve the full64
+calculation and its carrier and fingerprint test vectors.
+
+## Consumer-owned packet worker affinity {#decoded-packet-worker-affinity}
+
+`packet_affinity.h` provides a fixed consumer continuation, bounded shared
+fragment storage and one FIFO per destination worker. Complete IPv4 TCP/UDP
+packet-line input selects the shared symmetric 32-bit worker hash. The consumer decides
+where that requirement begins. A transformed tuple may need a different owner
+from the worker that first received the packet.
+
+Single-reader native TCP/UDP receive locality must be preserved even when a
+consumer applies affinity later. Assigning ordered segments `1,2,3` to workers
+`0,1,0` can deliver `1,3,2` when worker 1 is delayed. The consumer FIFO cannot
+recover the earlier receive order because segment 2 has not reached it yet.
+ECH-SNI then treats the sequence gap as a capture failure and marks the current
+flow generation passthrough. Keeping each visible flow in one receive FIFO
+prevents this artificial gap. It does not repair network reordering. Opaque
+receive placement follows the effective device mode. Spread retains parallel
+distribution and its possible earlier reordering. The
+`testReaderSkewPreservesClientHello` ECH regression exercises this requirement
+through the real reader, consumer dispatcher and capture paths.
+
+### Choosing the processing boundary {#consumer-boundary}
+
+PacketsToConnection (PTC) invokes the dispatcher before its stack entry. IpManipulator installs an
+upstream entry boundary only for `first-sni`, `smuggle-sni`, `overlap-sni`,
+`synfin-sni`, `ech-sni-trick` or `smuggle-fin`. Downstream it dispatches after
+protocol/port restoration and before stateful processing. Plain ProtoSwap
+encoding and decoding stay on the arrival worker. Protocol/checksum conversion
+does not require a flow owner. PingClient/PingServer forward decoded native packets on their arrival worker.
+WireGuard wrappers marshal protocol work to worker 0 and publish decoded packets
+on that worker's persistent packet line. PTC then establishes its flow ownership. PacketsToStream and
+StreamToPackets map decoded packets to the receiving stream worker's packet
+line. StreamToPackets rechecks the authorized source generation before
+publication and retains return-carrier rendezvous selection. The next stateful
+consumer establishes its own ownership. TesterClient/TesterServer do so at
+packet input when `packet-ipv4.worker-affine-flow` is enabled, before accessing
+the selected worker's verification state. Stateless relay paths need no affinity,
+and opaque protocols without a native TCP/UDP tuple stay local. ConnectionToPackets (CTP) retains its
+existing connection-owner lookup and output
+routing rather than adding a generic input hash before the exact-owner lookup.
+
+A `flowAffinityTunnelCreate()` helper is available for an actual chain boundary.
+It is internal, has no JSON-registered node or user setting, and dispatches only
+its constructor-selected upstream or downstream payload direction. Opposite
+payload and lifecycle callbacks pass through. Before forwarding Finish, the
+helper closes that exact packet worker lane and discards its queued payload.
+Already-published task/cancel tokens still settle before destruction. It owns its
+metadata and dispatcher, not a neighbor or normal line. Its owner inserts it during mutable construction
+and destroys it after runtime settlement. PTC and IpManipulator use the dispatcher
+internally, preserving their exact processing boundaries and physical adjacency.
+
+### FIFO admission and cancellation {#consumer-fifo}
+
+Each context accepts at most 512 retained packets and 8 MiB of allocation charge
+across all destinations, counting queue records and the active packet through
+continuation return. Fragment staging has its separate existing bounds. Capacity
+refusal drops the new packet. All accepted local, foreign and reentrant producers
+join the same destination FIFO. A local arrival never bypasses older admitted
+work. An empty local queue can drain synchronously inside an admitted normal
+callback, inheriting its packet-batch scope. Otherwise one coalesced worker token
+yields after 256 packets or 256 KiB and requeues unfinished work. One packet can
+cross the remaining byte quantum. Each deferred drain opens a packet-batch scope
+so consumers retain ACK batching.
+
+A scheduled destination retains its worker packet line. Records own their sbufs
+and carry their checksum requests. Worker-message refusal or cancellation drops
+that destination's accepted FIFO. Cancellation uses detached destruction and no
+worker pool or owner-only tunnel state. Context mutex and queue storage remain
+live until producers, callbacks and messages settle. Context destruction then
+releases staged fragments and synchronization storage.
+
+### Preserved fragments {#consumer-fragments}
+
+Preserved TCP/UDP fragments use the leading fragment's ports to select the same
+worker as complete packets in that flow. Later fragments arriving first are held
+within the existing shared fragment limits, not hashed independently by IP ID.
+The helper preserves fragment bytes and boundaries. Pending fragment checksum
+requests are completed before storage. It never moves normal lines. Other
+protocols and one-worker execution continue directly. FIFO order is admission
+order at this boundary. The dispatcher cannot reconstruct global packet arrival
+order across independently running readers.
+
+**Focused tests**
+
+- `waterwall.device_flow_affinity_unit` covers the receive modes, including `testSingleReaderOpaqueModes`.
+- `waterwall.packet_affinity_unit` checks consumer ownership, ordering and queue settlement.
+- `waterwall.ipmanipulator_echsni_delay_unit` covers delayed receive and consumer ordering.

@@ -1,0 +1,199 @@
+---
+sidebar_position: 10
+title: "Rate limits and user shaping"
+description: "Check the producer, direction and transport before selecting a pressure, quota or drop policy."
+---
+
+# Rate limits and user shaping
+
+Check the producer, direction and transport before selecting a pressure, quota or drop policy.
+
+**Source** [`tunnels/SoftIpLimiter/`](https://github.com/radkesvat/WaterWall/tree/main/tunnels/SoftIpLimiter/) · [`tunnels/SpeedLimit/`](https://github.com/radkesvat/WaterWall/tree/main/tunnels/SpeedLimit/) · [`tunnels/Internals/UserController/common/bandwidth.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/Internals/UserController/common/bandwidth.c)
+
+**Focused tests** [`tests/unittests/tunnels/softiplimiter/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/softiplimiter/) · [`tests/unittests/tunnels/speedlimit/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/speedlimit/) · [`tests/unittests/tunnels/usercontroller/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/usercontroller/)
+
+## SoftIpLimiter identity and SpeedLimit shaping {#softiplimiter-identity-and-speedlimit-shaping}
+
+SoftIpLimiter materializes each complete delivery through `sbufEnsureOrdinary()`
+only while identity admission is undecided. Empty deliveries contribute no identity
+bytes and are recycled before buffering. Its BufferStream stays ordinary and
+replays the original identity bytes and coalesced tail intact. The committed phase
+is published before next Init; nested input retains its private pipe in the
+shared next-Init gate's bounded FIFO behind initial replay. Established and
+passthrough payloads in both directions are opaque. Temporary inspection never sets permanent
+ordinary-read preferences.
+Both admitted and passthrough startup replay an outstanding early upstream Pause
+after next Init and before the initial bytes. Resume or a newer notification
+during Init clears stale replay. Keep the FIFO guard through that callback;
+Pause does not gate the identity bytes or their coalesced tail.
+
+Each admitted line records its IP row's generation. Pruning and recreating the
+same identity/IP pair creates a new generation; an old line must neither refresh
+nor release the replacement row. Concurrent lines admitted to the same live row
+share its generation and reference count. A live row retains its newest sampled
+activity time even when workers deliver admissions or touches out of order.
+Generation allocation and table changes stay under the instance write lock.
+
+### Preserve the unsent suffix {#speedlimit-storage}
+
+SpeedLimit retains ordinary and splice entries in its directional FIFOs.
+In pause mode a worker packet line waits for credit for the whole IP packet.
+Drop a packet that exceeds the bucket capacity or cannot enter the bounded
+queue. Partial grants apply only to normal streams. They pop the source, extract
+exactly the permitted range through `sbufMoveRangeTo()`, and reinsert its remainder
+before any callback. Splice splits use an independent destination pipe with complete
+ordinary fallback on pipe creation or transfer pressure. Ordinary ranges preserve
+onward pool padding. Each FIFO has explicit logical-byte and queue-capacity-charge
+budgets, including charge for empty entries. Failed admission recycles the rejected
+buffer and settles both queues before closing the borrowed normal line through
+its owner. Queue pop/extraction/reinsertion invokes no callbacks; remaining ownership
+and accounting are published before a slice is transferred. Reinserting a split
+remainder reuses the popped slot and no greater byte/charge cost, with no callback
+in between; use the ordinary push wrapper. Initial admission can still fail. Check both budgets after
+[final delivery and cleanup](#speedlimit-independent-drains).
+
+## SpeedLimit independent drains {#speedlimit-independent-drains}
+
+SpeedLimit combines its directional queue hold with external consumer pressure.
+It publishes each reason before notification and sends Resume only when both have
+cleared, without a temporary Resume followed by Pause. Consumer Pause stops that
+direction's timer/backlog output; a due timer leaves the bounded queue intact and
+does not poll while blocked. Consumer Resume rearms queued work, including an
+empty-queue local-release tick, before any outward notification. Timer admission
+refusal, including a refused reset of an existing timer, settles local buffers/timers
+and closes a normal line through its owner. On a worker packet line, discard
+the affected direction's undrainable queue and release its local hold. The other
+direction and the chain-owned line remain available. Check the reset result
+even when a timer already exists.
+SpeedLimit uses the original line in both directions. On normal lines, pause
+mode selects TCP from the destination offer at Init. Drop mode keeps the offer
+and preserves individual deliveries.
+
+Per-worker and instance-wide credit only share rate accounting. Each line's
+queue, timer and Finish notifications belong to that line. On a normal line,
+a drain refusal releases both queues, finishes the borrower, then finishes the creator.
+
+In stream pause mode, an orderly Finish cancels the timers and discards output addressed to the
+sender before the first final Payload callback. The node hands the surviving neighbor its accepted
+buffers in FIFO order during the same callback, even if its token bucket is empty or the receiver
+requested Pause. If that neighbor closes during a handoff, release the remaining buffers and stop
+there. Otherwise send Finish once.
+A source can close inside an earlier Payload callback, so the receiver can observe Finish before
+that callback returns. A short-lived line reference and the local closing phase protect this path.
+No timer or companion line outlives Finish.
+
+## UserController shared user shaping {#usercontroller-shared-user-shaping}
+
+Bandwidth-enabled UserController explicitly controls its producers. For streams,
+its local queue hold and external consumer Pause are independent reasons: neither releases the other. Datagram backlog
+does not create a producer hold or send Pause/Resume solely for local shaping: UDP producers may otherwise discard
+arrivals before the controller's bounded queue fills. Datagram queue overflow drops the newly refused input; explicit
+external consumer Pause/Resume still applies and is propagated. The direction carrying queued
+upstream bytes controls the producer toward prev; downstream bytes control the producer toward next. Mapping those
+bytes to upload/download depends separately on the saved Init origin. A consumer Pause suspends that direction's drain
+and removes its eligible fair turn. Resume establishes progress before notifying the producer, because notification may
+reenter Payload or Finish. Anonymous and unlimited immediate forwarding remain transparent; a retained FIFO still has
+priority after a finite-to-unlimited transition. The controller borrows the same line in either Init direction
+and records the payload mode and upload/download mapping at Init.
+
+### Orderly close {#orderly-close}
+
+1. Cancel scheduled work and release the queue pointing at the finished sender.
+   Both directions share a budget. The surviving side may need that space.
+2. On the borrowed stream, offer the prepared prefix and then queued bytes
+   in FIFO order. Skip rate credit, fair-turn waits and consumer Pause. Prepare
+   each managed slice of at most 16 KiB before checking eligibility and
+   charging the original user's quota with the saved direction and multiplier.
+   Release retained costs on handoff. Unsent bytes consume no quota.
+3. Deliver the slice that reaches or crosses quota once. Discard any remainder
+   on quota exhaustion, preparation refusal or receiver close. If the receiver
+   remains open, finish it once. A source may close inside an earlier Payload
+   callback, so the receiver can see Finish before that callback returns.
+4. Release connection and IP reservations exactly once. No shaping timer or
+   fair turn survives close.
+
+Datagram Finish discards queued datagrams. For a local close, use the saved
+Init direction to finish the borrowing side before the creator.
+
+### Shared credit and ticket ownership {#shared-credit}
+
+A user's independent directional bucket and fair-turn queue belong to one AuthenticationClient runtime and are shared
+across controllers and workers. Waiter identity is a non-reused runtime ticket, not a raw user pointer or numeric ID alone.
+No user, collection or budget lock covers a neighboring callback. Ready queues receive bounded FIFO turns; paused,
+canceled, empty or removed tickets do not block eligible work. Refill uses fresh monotonic samples across workers; burst
+capacity is `max(1, ceil(R / 10))` bytes at actual logical rate `R` bytes/s, with zero unlimited and no unsigned-64 rate
+clamp. The one-byte minimum permits integer-byte progress at very low rates. Whole datagrams can hold a turn while earning
+credit, so FIFO fairness does not promise equal latency.
+Bandwidth preview and delivery commit use separate samples for pacing and expiry. Buckets, grants and retries use
+fresh monotonic milliseconds. Installed client expiry projections retain their local monotonic interpretation,
+including an explicit projection without a client clock. A standalone user without that projection compares absolute
+and first-use-duration expiry against fresh wall time under the same locks; wall-clock corrections never refill buckets.
+Preview does not charge. Commit rechecks shared enabled/expiry/traffic eligibility and charges only delivered bytes
+through the same directional fractional-remainder primitive as ordinary scaled traffic accounting. Live reservation
+gauges remain separate from stored gauge predicates.
+
+An oversized head datagram must earn complete credit before release. Credit earned before its activation is limited to
+ordinary capacity; abandoning its turn cannot donate an oversized burst to another ticket.
+
+Managed positive arrival observes first use before retention, independently of charged traffic. Delivery first previews
+eligibility without consuming credit, prepares exact output and reserves all retained costs, then revalidates and commits
+bandwidth plus multiplied quota under shared locks. Successful commit is immediately followed by ownership handoff,
+without intervening fallible preparation or scheduling. Streams may split; datagrams stay whole. A quota-exhausting final
+chunk is handed off once before closure. Queued, canceled or discarded data consumes no quota or multiplier remainder.
+An already exhausted user cannot commit more. Public traffic-accounting APIs retain their ordinary accounting behavior.
+
+### Choose a payload mode {#payload-mode}
+
+The creator binds a pure owner-worker payload-mode resolver before preparation, or a manual instance configures
+`payload-mode` as `stream`, `datagram` or `dest_context->protocol`; conflicting or missing sources reject startup.
+On a normal line, the destination option selects stream for exact TCP or a
+valid flexible offer, and datagram for exact UDP. A fixed or creator-supplied
+mode requires the offer to include the corresponding transport. A missing,
+invalid or incompatible offer rejects the line, including an unmanaged one.
+Publish the exact choice during Init before forwarding or admitting payload.
+Either Init direction evaluates and saves the mode before admission or forwarding. Late promotion uses that saved mode,
+independently of later routing metadata changes. SOCKS/Trojan/VLESS classify their initialized exact-line role, HTTP uses stream, and WireGuardServer's private UserController classifies PTC-owned inner TCP as stream and inner UDP as datagram. Carriers are outside account enforcement.
+
+## UserController retained payload and delivery {#usercontroller-retained-payload-and-delivery}
+
+UserController's stream and datagram FIFOs retain original ordinary or splice buffers. Stream grants use logical
+`sbufGetLength()` and exact `sbufMoveRangeTo()` splits, preserving independent private pipes and ordinary fallback.
+Datagrams are never split; zero-length entries retain their FIFO position and transfer once without rate or quota cost.
+Reject datagrams above 65,535 bytes without charging, while preserving any smaller producer bound.
+
+| Scope | Logical bytes | Allocation charge | Direction tickets |
+| --- | ---: | ---: | ---: |
+| One line, both directions | 1 MiB | 2 MiB | 2 |
+| One user in one AuthenticationClient | 4 MiB | 8 MiB | 1,024 |
+| All users of that client | 64 MiB | 128 MiB | 16,384 |
+
+These limits bound retained resources independently of the configured rates.
+Queues and tickets allocate lazily. Owner-local budget primitives remain owner-local; synchronized
+user/client reservations account shared costs and roll back admission refusal without lock inversion.
+
+Detached/prepared output remains part of retained costs until handoff or discard. Reserve split destinations and required
+continuations before the shared bandwidth/quota commit. A preview grants no ownership of credit; a concurrent worker or
+refresh may invalidate it. No fallible work intervenes between a successful commit and the neighboring Payload callback.
+Stream retention refusal discards the refused buffer and closes that line; datagram overflow drops only the new whole
+entry and preserves accepted FIFO contents. Required timer/continuation refusal closes either mode. Every still-owned
+buffer returns to its line pool, and transferred buffers are never recycled locally.
+
+Reservation identity includes its runtime ticket. Removal and recreation of the same numeric user ID must not let late
+release subtract from the replacement account. Client aggregate cost stays reserved while old buffers remain retained,
+and the owner releases it once. See [shutdown settlement](#usercontroller-shaping-settlement).
+
+## UserController shaping settlement {#usercontroller-shaping-settlement}
+
+During shutdown, quiescence closes shaping admission and detaches timers, continuations and fair turns
+on their owner workers while the AuthenticationClient tables and locks remain available. Line creators
+then drain their normal lines. The controller discards any remaining buffers and prepared slices,
+settles user and client queue charges, and releases its reservations. Final destruction requires empty
+inventories and budgets.
+
+A canceled line continuation is notification only: it may run synchronously, on a foreign thread, or after logical death.
+It must not access owner-only queues, restart a timer or emit callbacks. Owner-worker inventory settlement releases that
+work. Retained reservations reference their unique old runtime, so a removed/recreated numeric user ID cannot receive
+its releases. Same-ID refresh instead moves bucket credit, refill fractions, timestamps and ticket metadata with runtime.
+Config changes settle the old rate to the change time before applying the new capacity; unchanged refresh adds no burst.
+Existing managed lines keep cached drains during ordinary client outage or credential rejection; new-login admission
+retains its separate AuthenticationClient gate. Required local timer/continuation failure closes only the affected line.

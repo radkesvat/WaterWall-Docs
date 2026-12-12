@@ -8,40 +8,110 @@ description: "The sbuf_t buffer model, worker buffer pools, left-padding budgets
 Documentation version: 199
 -->
 
+import Anchor from '@docusaurus/Link'
+
 # Part 3: Buffers, Padding & Shift Buffers
 
-If your change frames payloads, prepends a header, rewrites bytes in place, or
-allocates working memory, you must understand `sbuf_t`, the buffer pools, and the
-chain-wide left-padding contract. Getting this wrong produces tunnels that work in
-one chain layout and corrupt memory in another.
+Before changing a Payload callback, establish three facts. Who owns the
+`sbuf_t` now? Which bytes can you read from memory? How many bytes may this
+node prepend? The answers depend on the callback, the buffer representation
+and the chain's padding contract.
 
-Source of truth: `ww/bufio/shiftbuffer.h`, `ww/bufio/buffer_pool.h`, and the
-`required_padding_left` field in `ww/objects/node.h`.
+Read `ww/bufio/shiftbuffer.h`, `ww/bufio/buffer_pool.h` and the setting for
+`required_padding_left` in each relevant `instance/node.c`. For shared
+helpers and protocol-specific limits, follow the applicable references below.
 
-## Reading path
+## Reading path {#reading-path}
 
-- Inspect bytes: [geometry](#the-sbuf_t-anatomy), [resident views](#key-accessors), and [memory quantities](#choosing-the-right-buffer-quantity).
-- Modify bytes: [read/write effects](#reading-and-writing), [append](#appending-ordinary-payloads), and [operation ownership](#operation-contracts).
-- Frame output: [padding allowance](#the-padding-contract-required_padding_left) and [checked prepend example](#a-complete-prepend-example).
-- Allocate or retain input: [pools](#buffer-pools), [ownership](#buffer-ownership), and [container selection](#choosing-a-container-or-reader).
-- Decode a stream: [split-header and coalesced-frame walkthrough](#decoding-across-payload-deliveries).
-- Change a specialized path: [splice representation](./reference/splice-buffers.mdx), [protocol buffering](./reference/protocol-buffers.mdx), or [device/lwIP storage](./reference/device-buffer-storage.mdx).
+| Task | Start here |
+| --- | --- |
+| Forward a buffer, retain it or close a line | [Ownership](#buffer-ownership) and [scheduled tasks](#buffers-transferred-to-scheduled-line-tasks) |
+| Inspect bytes safely | [Geometry](#the-sbuf_t-anatomy), [resident views](#key-accessors) and [buffer quantities](#choosing-the-right-buffer-quantity) |
+| Read, overwrite or append | [Front access](#reading-and-writing), [appending](#appending-ordinary-payloads) and [operation contracts](#operation-contracts) |
+| Allocate working storage | [Pools](#buffer-pools) and [variable lengths](#sizing-destination-buffers-for-untrusted-or-variable-payloads) |
+| Frame output | [Padding allowance](#the-padding-contract-required_padding_left) and [checked prepend example](#a-complete-prepend-example) |
+| Decode a byte stream | [Container selection](#choosing-a-container-or-reader) and [split-frame walkthrough](#decoding-across-payload-deliveries) |
+| Change a helper or protocol | [Buffer references](#specialized-buffer-representations) and [node contracts](#protocol-buffering-reference) |
 
-The linked references are the canonical contracts for their helpers and nodes.
-Read the relevant reference before changing that code; the indexes at the end of
-this part provide direct links to each topic.
+## Buffer ownership {#buffer-ownership}
 
-## The `sbuf_t` Anatomy
+A Payload handler receives an owned buffer. Follow that buffer through every
+return path, including refusals and callbacks that close the line.
 
-WaterWall payloads are carried in `sbuf_t` ("shift buffer"), a padded, shiftable
-byte buffer. Its header is exactly 32 bytes and the allocation's data area is
-32-byte aligned:
+| Action | Ownership after the action |
+| --- | --- |
+| Forward with `tunnelNextUpStreamPayload()` or another Payload dispatch helper | Ownership passes to the recipient. Never inspect, reuse or free that buffer afterward. |
+| Keep the buffer locally | Release it through the owning worker's pool or transfer it later. If an error requires closing the line, recycle any locally owned input first. |
+| Submit to a queue or reader | Check the [helper's refusal contract](./reference/buffer-containers.mdx). Some consume the input on every result. |
+| Call a helper that can replace storage | Use its returned pointer. Discard aliases to the previous allocation. A checked conversion refusal can leave the original caller-owned. |
+
+Before a callback that can destroy a line, capture the owner worker's pool if
+you might need it to release a **different, still-owned** buffer on return.
+If `lineCallWithRef()` or `lineCallWithRefWithBuf()` returns false, recycle
+that local buffer through the captured pool. Never look up the pool through
+the dead line or access its retired state. For a live line, also check any
+association that the callback could have retired. See
+[Part 2 on reentrant calls](./part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks).
+
+Honor `WW_MUST_USE` on replacement helpers, including `sbufReserveSpace()`,
+`sbufEnsureOrdinary()`, `sbufTryEnsureOrdinary()`, `sbufEnsureHeadroom()`,
+`sbufConcat()`, `sbufAppendMerge()`, `sbufMoveRangeTo()` and splice frame
+movement. Cursor shifts preserve the allocation and their return values are
+optional. For queued contexts, clear a moved payload with the
+[ContextQueue helpers](./reference/buffer-containers.mdx#context-queue).
+
+### Buffers transferred to scheduled line tasks {#buffers-transferred-to-scheduled-line-tasks}
+
+`lineScheduleTaskWithBuf()` and `lineScheduleDelayedTaskWithBuf()` take
+ownership on **every** result, including synchronous `RejectedSettled`.
+The submitter must never inspect or release the submitted buffer again.
+
+- If the task runs, its callback owns the buffer.
+- Otherwise the scheduler calls the optional cancellation callback while it
+  still holds the physical line reference. Cancellation receives no buffer
+  and has no cleanup rights over it.
+- After notification, the scheduler recycles the buffer through the line's
+  pool on its owner worker, including owner-bound teardown, or destroys it
+  on a foreign or unbound thread. Line death, rejection, quiescence and
+  teardown all settle the buffer once even without a cancellation callback.
+
+See the [submission and lifetime preconditions](./runtime/line-tasks.mdx#scheduled-line-tasks).
+
+### Final FIFO ownership across independent lines {#independent-final-fifo}
+
+An owed terminal Finish cannot wait on the same normal line. A protocol that
+continues draining must own its accepted FIFO in an independent surviving leg or
+session before the original line detaches. Publish the detached association and
+transfer every queue, active reservation, provider item and relevant budget once.
+Leave the old slot empty before callbacks can reenter. Never keep a pointer into
+retired line state as the survivor's queue or completion record.
+
+A [whole-queue move](./reference/buffer-budgets.mdx#moving-a-queue) carries
+logical bytes, queue charge and the budget binding. Settle popped reservations
+separately. Keep the required pool and budget alive. A retained splice wrapper
+still holds its pipe. Preserve FIFO order, admission and materialization bounds
+across the handoff.
+
+HttpServer keeps HTTP/2 providers and credit on the wire when its service dies.
+VmessServer keeps response cipher/pump buffers there. TLS instead hands accepted
+final records off synchronously and cancels its shaping timer. Cancellation,
+receiver death, timeout and worker Stop must recycle each untransferred item and
+release its charge exactly once. See [Finish semantics](./part2-lines-and-callbacks.mdx#synchronous-normal-line-finish)
+and [protocol buffering](./reference/protocol-buffers.mdx).
+
+## The `sbuf_t` layout {#the-sbuf_t-anatomy}
+
+A shift buffer has a 32-byte header and a 32-byte-aligned storage base.
+An ordinary buffer stores its entire payload in memory. A
+[splice buffer](./reference/splice-buffers.mdx#splice-payloads-ksbufflagsplice)
+can store a prefix in memory and the body in a private pipe. Both use the same
+header.
 
 ```c
 struct sbuf_s
 {
-    uint8_t *data;             // current payload start within head[]
-    size_t   len;              // current payload length, in bytes
+    uint8_t *data;             // moving position within head[]
+    size_t   len;              // logical payload length, including any pipe body
     size_t   capacity;         // ordinary: storage capacity; splice: logical geometry
     uint16_t initial_headroom; // original aligned reservation, constant for this allocation
     uint16_t flags;
@@ -49,46 +119,31 @@ struct sbuf_s
 };
 ```
 
-`head[]` is the fixed storage base, while `data` moves inside that allocation.
-Lengths, capacities and byte-count APIs use `size_t`; allocation and logical
-capacity remain bounded by `UINT32_MAX` and the target's allocation-size limit.
-For ordinary buffers, the cursor moves inside a fixed allocation. The flag
-`kSbufFlagSplice` gives the payload a different representation, described below.
+`head[]` stays fixed while `data` moves. Lengths, capacities and byte-count
+APIs use `size_t`. Allocation and logical capacity must fit `UINT32_MAX`
+and the target's allocation-size limit.
 
-Fresh and reset ordinary buffers start at `head + initial_headroom`, with the
-initial reservation rounded to 32 bytes. Moving `data` can change the current
-payload's alignment; allocation alignment alone does not justify aligned loads
-or stores through `sbufGetRawPtr()` or
-`sbufGetMutablePtr()`. Check the actual address, including any copy offset.
+### Ordinary storage {#ordinary-storage}
 
-The storage diagram and accessor descriptions here apply to ordinary buffers:
+Creating or resetting an ordinary buffer places `data` at
+`head + initial_headroom` and sets length to zero. The initial reservation
+is rounded up to 32 bytes. Reset preserves capacity and initial headroom.
+Moving the cursor can change payload alignment. Before any aligned access,
+check the actual address, including any copy offset.
 
 ```text
-   |<-- current headroom -->|<----- payload (len) ----->|<-- writeable tail -->|
+   |<-- current headroom -->|<----- payload (len) ----->|<-- writable tail -->|
    +------------------------+--------------------------+----------------------+
 head                      data                     data+len       head+capacity
 ```
 
-- **`data`** moves left when you prepend (shift left) and right when you consume
-  from the front.
-- **`len`** is how many payload bytes are valid starting at `data`.
-- **Initial headroom** (`sbufGetInitialHeadroom`) is the original aligned
-  reservation stored in `initial_headroom`. It remains constant for the
-  allocation's lifetime, even after cursor movement.
-- **Current headroom** (`sbufGetHeadroom` = the byte offset from `head` to `data`)
-  is how many bytes you can still prepend by shifting left.
-- **Writable capacity** (`sbufGetWritableCapacity` = `capacity - headroom`)
-  is how much you can address forward from the cursor, including current payload.
-- **Tailroom** (`sbufGetTailroom` = `capacity - headroom - len`) is the
-  spare room available to append bytes without growing an ordinary buffer.
-  It requires valid ordinary geometry; it is not available for splice buffers.
+Prepending moves `data` left and increases `len`. Consuming front bytes moves
+it right and reduces `len`. Current headroom can exceed the initial reservation.
+For example, start with 64 bytes of headroom and sufficient payload. Prepend 12
+bytes and 52 remain. Consume 20 bytes from the front and current headroom becomes
+72. The initial reservation stays 64 throughout.
 
-Current headroom can exceed the initial reservation after consumption. For
-example, with sufficient payload and initial headroom 64, prepending 12 bytes
-leaves current headroom 52; consuming 20 front bytes then makes it 72. Initial
-headroom remains 64 throughout.
-
-### Key Accessors
+### Key accessors {#key-accessors}
 
 | Call | Returns |
 | --- | --- |
@@ -96,20 +151,20 @@ headroom remains 64 throughout.
 | `sbufGetResidentView(b)` | borrowed `sbuf_read_view_t` containing the current `data` pointer and immediately readable `length` |
 | `sbufGetResidentPrefixLength(b)` | immediately readable byte count, without obtaining a pointer |
 | `sbufGetRawPtr(b)` | borrowed `const uint8_t *` to the payload start (`data`) |
-| `sbufGetMutablePtr(b)` | borrowed `uint8_t *` to the payload start; requires mutable `sbuf_t *` |
+| `sbufGetMutablePtr(b)` | borrowed `uint8_t *` to the payload start. Requires mutable `sbuf_t *` |
 | `sbufGetHeadroom(b)` | `size_t` byte offset from `head` to `data`, available to prepend |
-| `sbufGetWritableCapacity(b)` | bytes addressable from the cursor (`capacity - sbufGetHeadroom(b)`) |
+| `sbufGetWritableCapacity(b)` | `capacity - sbufGetHeadroom(b)`, including current payload. Only ordinary buffers guarantee this much addressable storage |
 | `sbufGetTailroom(b)` | spare append space in an ordinary buffer (`capacity - sbufGetHeadroom(b) - len`) |
-| `sbufGetTotalCapacity(b)` | ordinary storage capacity including headroom, excluding the sbuf header and allocator overhead; constant for that allocation |
+| `sbufGetTotalCapacity(b)` | ordinary storage capacity including headroom, excluding the sbuf header and allocator overhead. Constant for that allocation |
 | `sbufGetInitialHeadroom(b)` | `uint16_t` original aligned `initial_headroom` value |
 
 Read-only accessors and copy/duplicate source parameters accept const buffers.
-The raw pointer supports byte indexing without discarding const; use the mutable
+The raw pointer supports byte indexing without discarding const. Use the mutable
 accessor only when the buffer is owned for mutation. Neither accessor proves
 that a splice body's logical bytes are resident. Const access does not extend
 ownership or lifetime, and queued buffers must still be popped before mutation.
 
-`sbufGetResidentView()` pairs the current pointer with its resident bound:
+Inspect only the bytes exposed by `sbufGetResidentView()`.
 
 ```c
 sbuf_read_view_t view = sbufGetResidentView(buf);
@@ -126,25 +181,45 @@ for (size_t i = 0; i < view.length; ++i)
 | Splice body with no prefix | Metadata boundary | Zero, even with positive logical length |
 | Empty buffer | Current `data`, possibly an ordinary one-past position | Zero |
 
-The view is a borrowed snapshot. Reacquire it after mutation and discard it before
-storage replacement, destruction, recycling, or ownership transfer. It does not
-extend lifetime, synchronize threads, or certify alignment. Never dereference an
-empty view. The accessor performs no allocation, copying, materialization,
-consumption, syscalls, callbacks, or ownership transfer; it does not expose private
-pipe metadata as payload. Both resident accessors live in `shiftbuffer.h` and work
-without platform splice support. They require valid geometry; corrupt state is a
-programmer error, not an empty-view result.
+The view borrows the current bytes. Reacquire it after mutation and discard
+it before storage replacement, destruction, recycling or transfer. It grants
+no lifetime extension, synchronization or alignment guarantee. Never
+dereference an empty view.
 
-A zero-length view is not EOF and does not prove that more network input is
-needed: logical bytes may already reside in a private pipe. Use staged gathering,
-range helpers, or explicit materialization when parsing requires those bytes.
-Raw accessors remain valid for exposed splice prefixes, but supply no readable
-length by themselves.
+Both resident accessors work without platform splice support and require
+valid geometry. Corrupt geometry is a programmer error. They make no
+allocations, copies, syscalls, callbacks or ownership changes. They neither
+consume bytes nor expose private pipe metadata as payload.
 
-Create and reset set `data` to `head + initial_headroom` and length to zero.
-Reset preserves an ordinary buffer's capacity and initial headroom.
+An empty view alone cannot establish EOF or the need for more input. Logical
+bytes may already be in the pipe. Use a staged reader, a range helper or
+explicit materialization to read those bytes.
+
+### Choosing the right buffer quantity {#choosing-the-right-buffer-quantity}
+
+Use the measure that matches the decision. All sizes below are in bytes.
+Count entries and kernel resources separately.
+
+| Quantity | Ordinary buffer | Splice buffer | Use |
+| --- | --- | --- | --- |
+| Logical length (`sbufGetLength()`) | Active payload | Real prefix plus private-pipe body | Protocol length and logical-byte accounting |
+| Resident length (`sbufGetResidentPrefixLength()`) | Complete active payload | Real prefix only, possibly zero with a nonempty body | Bound inspection through the borrowed view |
+| Current headroom (`sbufGetHeadroom()`) | Space before the cursor | Remaining real prepend storage before the prefix | Check actual prepend room, separately from the node's allowance |
+| Tailroom (`sbufGetTailroom()`) | Spare storage after payload | Not supported | Check in-place ordinary append room |
+| Total capacity (`sbufGetTotalCapacity()`) | Storage including headroom, excluding header/allocator overhead | Logical geometry, independent of residency | Geometry calculations within the representation contract |
+| Allocation charge (`sbufGetAllocationCharge()`) | Header + storage capacity + alignment overhead | Header + original headroom + fixed control storage + alignment overhead | Account for the sbuf's own userspace allocation |
+| Queue charge (`sbufGetQueueCharge()`) | Header + capacity + alignment overhead | Same formula using logical capacity | Shared queue limits, excluding kernel pipe storage |
+| Kernel pipe capacity | Not applicable | Capacity of the private pipe, independent of bytes currently stored | Splice inventory/resource limits |
+
+<Anchor id="payload-length-versus-retained-allocation-charge" />An ordinary
+one-byte payload can retain a large allocation. A splice buffer can have
+different queue and allocation charges. See the [worked charge comparison](./reference/buffer-budgets.mdx#payload-length-versus-retained-allocation-charge)
+and [inventory limits](./reference/splice-buffers.mdx#inventory-limits).
+
+### Copying and growing buffers {#copy-and-growth}
+
 `sbufDuplicate()` and `sbufDuplicateTo()` preserve the source's current headroom
-by rebasing `data` into the destination's own `head[]`; copying the absolute
+by rebasing `data` into the destination's own `head[]`. Copying the absolute
 pointer would keep referring to the source. `sbufDuplicate()` also preserves the
 source's initial headroom, while `sbufDuplicateTo()` leaves the destination's
 initial headroom unchanged.
@@ -162,68 +237,57 @@ targets, it subtracts `uintptr_t` addresses so an offset above `PTRDIFF_MAX`
 remains representable on a 32-bit target. Direct `data - head` pointer subtraction
 does not provide that guarantee.
 
-### Cursor Shifts
+### Cursor shifts {#cursor-shifts}
 
-Both cursor helpers return `uint8_t *` pointing to the updated `data`:
+Both helpers return a `uint8_t *` pointing to the updated `data`.
 
 | Call | Effect and precondition |
 | --- | --- |
-| `sbufShiftLeft(b, bytes)` | Prepend `bytes`: subtract from `data`, add to `len`; requires `bytes <= sbufGetHeadroom(b)`. |
-| `sbufShiftRight(b, bytes)` | Consume resident front bytes: add to `data`, subtract from `len`; requires `bytes <= len` and, on splice input, `bytes` within the resident prefix. |
+| `sbufShiftLeft(b, bytes)` | Prepend by subtracting `bytes` from `data` and adding to `len`. Requires `bytes <= sbufGetHeadroom(b)`. |
+| `sbufShiftRight(b, bytes)` | Consume resident front bytes by adding to `data` and subtracting from `len`. Requires `bytes <= len` and, on splice input, `bytes` within the resident prefix. |
 
 A zero-byte shift returns the existing `data`. Complete ordinary consumption
-can return a valid one-past position; an empty buffer's result must not be
-dereferenced. The returned pointers are borrowed: they do not extend buffer
-lifetime and must not be used after replacement, destruction, recycling or
-ownership transfer. Another shift can change the current payload start without
-freeing the allocation.
+can return a valid one-past position. An empty buffer's result must not be
+dereferenced. The pointers borrow buffer storage. Discard them before
+replacement, destruction, recycling or ownership transfer. Another shift can
+change the current payload start without freeing the allocation.
 
 Neither helper allocates, replaces storage, transfers ownership, invokes
 callbacks or returns an error sentinel. The result may be ignored when no raw
 pointer is needed. Returning a pointer establishes neither alignment nor that
-`len` bytes are resident; splice bodies still require their dedicated helpers.
+`len` bytes are resident. Splice bodies still require their dedicated helpers.
 
-Prepending extends length before filling the exposed region. Keep that interval
-private: initialize every new byte synchronously before inspection, queue
-publication, callbacks, or ownership handoff. This requires a guaranteed complete
-fill; a producer that can fail or return a short result must commit only its actual
-successful output instead.
+A prepend increases length before the exposed bytes are ready. Initialize every
+new byte synchronously before inspection, queue publication, callbacks or
+ownership handoff. For a producer that can fail or return a short result,
+[reserve space and commit the actual byte count](#reserve-produce-commit).
 
-PingClient and PingServer reserve 10 left bytes for the eight-byte ICMP
-header and two-byte trailer. After preflight, encode shifts the cursor left,
-moves the existing IPv4 header to the new start, and moves the native payload
-two bytes left to make room for the trailer. The used end stays fixed, so
-encode works with zero tailroom.
-Decode moves the payload two bytes right, moves the IPv4 header to its restored
-start, and then advances the cursor by ten bytes.
+Left padding provides no tail space. PingClient and PingServer fit an
+eight-byte ICMP header and a two-byte trailer into ten bytes of advertised
+left padding. Encoding shifts the cursor left, moves the IPv4 header to the
+new start, then moves the body two bytes left. Decoding moves the body
+right first, restores the header and advances the cursor ten bytes.
+The used end stays fixed. Use overlap-safe moves and unaligned-safe access.
+See the [paired Ping and Ping6 rules](./part4-packet-tunnels.mdx#paired-tunnel-direction-the-pingclient--pingserver-rule)
+for mode-dependent reservations and checksum coverage.
 
-Direct Ping6 reserves nine left bytes for Echo plus the final protocol
-trailer. Ping6 `ipv6-in-ipv4` reserves 49, including a 40-byte IPv6 base header. Set the mode-specific per-instance `required_padding_left` in construction,
-before chain insertion accumulates it. Left padding grants no tail space: for
-framing size F = 9 or 49, encoding first moves the actual IPv4 header left F,
-then body left one; decoding first moves body right one, then header right F,
-before advancing F. The allocation's used end stays fixed. Use overlap-safe moves and unaligned-safe field/checksum access.
-The trailer lies inside the declared IP packet and visible checksum coverage.
-Native TCP/UDP address normalization and carrier-only repair follow the
-[paired-Ping contract](./part4-packet-tunnels.mdx#paired-tunnel-direction-the-pingclient--pingserver-rule).
+### Reading and writing {#reading-and-writing}
 
-### Reading and Writing
-
-These helpers read or overwrite bytes at the **current front**. They do not
-append, consume bytes, move the cursor, or publish a new payload length:
+Each helper reads or writes at the **current front**. The caller must
+establish that the entire requested range is resident.
 
 | Helper | Caller establishes | Effect on cursor and length |
 | --- | --- | --- |
-| `sbufRead(b, dest, n)` | `n` resident payload bytes and a writable, nonoverlapping destination | Neither changes; copies from the current front |
-| `sbufWrite(b, src, n)`, `sbufWriteLarge(b, src, n)` | `n` writable resident bytes and a readable, nonoverlapping source | Neither changes; overwrites at the current front |
-| `sbufWriteZeros(b, n)` | `n` writable resident bytes | Neither changes; fills bytes with zero |
+| `sbufRead(b, dest, n)` | `n` resident payload bytes and a writable, nonoverlapping destination | Copies from the front without changing cursor or length |
+| `sbufWrite(b, src, n)`, `sbufWriteLarge(b, src, n)` | `n` writable resident bytes and a readable, nonoverlapping source | Overwrites without changing cursor or length |
+| `sbufWriteZeros(b, n)` | `n` writable resident bytes | Zeroes bytes without changing cursor or length |
 | `sbufWriteBuf(to, from, n)` | Distinct ordinary buffers, enough source payload and destination writable capacity | Neither buffer's cursor or length changes |
-| Integer reads/writes | Enough resident bytes; aligned variants also require actual cursor alignment | Neither changes; values use native byte order |
+| Integer reads/writes | Enough resident bytes. Aligned variants also require actual cursor alignment | Native byte order, unchanged cursor and length |
 
 The raw read/write helpers do not check these bounds. The destination-capacity
 assertion in `sbufWriteBuf()` is not source validation or a Release runtime check.
 Validate external lengths before access. Generic pointer access does not make a
-splice body resident; only an exposed real prefix can be accessed that way.
+splice body resident. Only an exposed real prefix can be accessed that way.
 
 Unaligned integer helpers remove the alignment requirement, not the byte-order
 requirement. Encode network fields explicitly or use `htons()`/`ntohs()` and the
@@ -231,7 +295,7 @@ appropriate unaligned helper. Consecutive writes without cursor movement overwri
 the same front bytes. For ordinary tail growth, use the [append helpers](#appending-ordinary-payloads).
 
 ```c
-// Independent operations, each after establishing its bounds:
+// The front two bytes are already resident, writable payload.
 sbufWriteUnAlignedUI16(b, htons(port)); // network-order field at the front
 uint16_t wire_port;
 sbufReadUnAlignedUI16(b, &wire_port);   // reads without consuming
@@ -239,12 +303,11 @@ uint16_t port_value = ntohs(wire_port);
 sbufShiftRight(b, sizeof(wire_port));   // explicitly consume that resident field
 ```
 
-Writing into spare ordinary storage does not make it payload: publish the
-successfully initialized length with `sbufSetLength()`. Conversely,
-`sbufSetLength()` initializes no bytes. Use the reserve/produce/commit example
+After writing into spare ordinary storage, publish the initialized length
+with `sbufSetLength()`. The setter initializes no bytes. Use the reserve/produce/commit example
 below for producers that can fail or return short results.
 
-`sbufReduceLength()` changes only length; it does not consume front bytes or
+`sbufReduceLength()` changes only length. It does not consume front bytes or
 perform pipe I/O. Splice body accounting uses `sbufSpliceConsumeBody()` after
 successful pipe I/O so logical capacity is reduced together with length.
 
@@ -252,38 +315,28 @@ successful pipe I/O so logical capacity is reduced together with length.
 buffer with the source's full original aligned left padding. The caller owns
 both the result and the remaining source, including when the source becomes empty.
 
-### Appending Ordinary Payloads
+### Appending ordinary payloads {#appending-ordinary-payloads}
 
-The append helpers combine tailroom validation, destination calculation, and
-length update without allocating or replacing storage:
+Choose one of two ways to append into a valid, exclusively mutable ordinary
+buffer. Each has a checked form.
 
-```c
-uint8_t *sbufAppendSpaceInPlace(sbuf_t *buf, size_t bytes);
-uint8_t *sbufTryAppendSpaceInPlace(sbuf_t *buf, size_t bytes);
-void sbufAppendBytesInPlace(sbuf_t *restrict buf,
-                            const void *restrict source, size_t bytes);
-bool sbufTryAppendBytesInPlace(sbuf_t *restrict buf,
-                              const void *restrict source, size_t bytes);
-```
+| Need | Sufficient tailroom is a precondition | Tailroom can run out |
+| --- | --- | --- |
+| Fill new space completely and synchronously | `sbufAppendSpaceInPlace` | `sbufTryAppendSpaceInPlace` |
+| Copy existing bytes into the tail | `sbufAppendBytesInPlace` | `sbufTryAppendBytesInPlace` |
 
-Every form requires a non-null, exclusively mutable ordinary buffer with valid
-geometry, including for zero bytes. Splice input and corrupt geometry are
-programmer errors; `Try` does not turn them into ordinary refusal. Non-`Try`
-forms require sufficient tailroom and assert it in Debug. The checked forms
-validate tailroom in every build and refuse before any write or mutation. Room
-is checked before adding to length or forming the requested end pointer, so an
-oversized request cannot wrap into apparent success.
+The checked forms validate room before mutation, length arithmetic or pointer
+formation. The strict forms assert sufficient tailroom in Debug. All four
+require valid ordinary geometry, even for zero bytes. Splice input and corrupt
+geometry are programmer errors. The helpers preserve allocation, cursor,
+capacity, both headroom values, prior payload, flags and ownership. They
+never recenter, compact, allocate, perform pipe I/O or invoke callbacks. The
+tail has no special alignment guarantee.
 
-All four preserve the allocation address, cursor, capacity, current and initial
-headroom, previous payload, and flags, including checksum intent. They perform
-no allocation, recentering, compaction, callbacks, pipe I/O, recycling, or ownership
-transfer. Append starts have no extra alignment guarantee.
-
-`Space` returns the old payload end and immediately extends length by `bytes`.
-The exposed bytes remain uninitialized. Use it only for a guaranteed complete,
-synchronous fill before any inspection, queue publication, callback, or ownership
-handoff. For example, encoding a `uint32_t value` after establishing room for a
-four-byte footer:
+**Fill the entire new region.** The space forms return the old payload end
+and extend length immediately. Initialize every exposed byte before inspection,
+publication, callbacks or transfer. The following example assumes a `uint32_t value`
+and sufficient room for a four-byte footer.
 
 ```c
 assert(sbufGetTailroom(buf) >= 4);
@@ -296,18 +349,17 @@ footer[3] = (uint8_t) value;
 ```
 
 A zero-byte space append changes nothing and returns the current tail, which
-may be a valid one-past pointer; do not dereference it. The checked form returns
-`NULL` only for insufficient tailroom. Positive results must be fully initialized;
-obtaining space alone does not certify readable payload. Returned pointers are
+may be a valid one-past pointer. Do not dereference it. The checked form returns
+`NULL` only for insufficient tailroom. Positive results must be fully initialized.
+Obtaining space alone does not certify readable payload. Returned pointers are
 borrowed and must be discarded before replacement, recycling, destruction, or
 ownership transfer.
 
-`Bytes` validates room, copies exactly `bytes` with `memoryCopy`, then extends
-length. A positive copy requires a non-null readable source range that does not
-alias the destination allocation; self-appending is outside the contract. A
-zero-byte copy succeeds, accepts a null source, and skips the copy primitive.
-The source stays unchanged and caller-owned; its flags are not copied. Use the
-checked copy when tailroom shortage is an expected outcome:
+**Copy an existing range.** The bytes forms use `memoryCopy` before extending
+length. A positive copy requires a non-null readable source outside the
+destination allocation. The source remains unchanged and caller-owned.
+Its flags stay with the source. A zero-byte copy succeeds even with a null
+source and skips the copy primitive.
 
 ```c
 if (sbufTryAppendBytesInPlace(buf, encoded, encoded_length))
@@ -321,13 +373,16 @@ else
 }
 ```
 
-Keep short or failing producers on a reserve/produce/commit sequence. Native
-receives, TLS/BIO reservations, compression, and deferred I/O must publish only
-actual successful output; they cannot use space append to precommit a maximum.
-`sbufReserveSpace()` takes the required **total payload capacity from the cursor**,
-not an increment or spare-tail count. Establish representable geometry, retain
-its returned buffer, and reacquire pointers after growth. For an already validated
-positive receive request within the OS interface's limit:
+### Producers that can return short results {#reserve-produce-commit}
+
+Native receives, TLS/BIO reservations, compression and deferred I/O can
+produce fewer bytes than requested. Reserve storage, perform the operation
+and publish only the successful byte count. `sbufReserveSpace()` takes the
+**total payload capacity from the cursor**. Include existing bytes in the
+request and reacquire all pointers after growth.
+
+The example assumes an ordinary buffer and a positive TCP receive size within
+the operating system's limit.
 
 ```c
 const size_t old_length = sbufGetLength(buf);
@@ -352,35 +407,34 @@ else
 }
 ```
 
-Neither append family implicitly grows storage. A `Try` prefix describes a
-helper's refusal behavior, not a universal allocation guarantee:
+Neither append family grows storage. Other checked operations such as
 `bufferpoolTryGetBestFit()` and `sbufTryEnsureOrdinary()` can allocate after
-accepting geometry. Actual heap allocation failure remains fatal.
+accepting the geometry. Heap allocation failure is fatal.
 
-### Operation Contracts
+### Operation contracts {#operation-contracts}
 
 The table separates expected refusal from programmer preconditions, storage
 replacement, and ownership. Valid representation and locally checkable
-preconditions use Debug assertions; they are not extra runtime failure modes.
+preconditions use Debug assertions. They are not extra runtime failure modes.
 
 | Operation | Expected refusal | Allocation or replacement | Length and ownership effect |
 | --- | --- | --- | --- |
-| `sbufRead`, `sbufWrite`, `sbufWriteBuf` | Caller establishes readable/writable ranges | Neither | Copies at the front; no cursor/length change or ownership transfer |
-| `sbufAppendSpaceInPlace` | None when tailroom precondition holds | Neither | Extends length; caller immediately initializes; ownership retained |
-| `sbufTryAppendSpaceInPlace` | `NULL` for insufficient tailroom | Neither | Same on success; fields and storage unchanged on refusal |
-| `sbufAppendBytesInPlace` | None when tailroom precondition holds | Neither | Copies, then extends length; source and destination remain owned |
-| `sbufTryAppendBytesInPlace` | `false` for insufficient tailroom | Neither | Same on success; fields and storage unchanged on refusal |
-| `sbufGetResidentView` | None for a valid buffer | Neither | Observes resident bytes; borrowed lifetime |
-| `sbufShiftLeft` | Caller establishes headroom | Neither | Extends front; caller immediately initializes exposed bytes |
-| `sbufShiftRight` | Caller establishes enough resident front bytes | Neither | Consumes front bytes; allocation remains owned |
-| `sbufReduceLength` | Caller establishes enough payload; splice body needs its dedicated helper | Neither | Removes logical tail bytes without moving the cursor; ownership retained |
-| `sbufMoveTo` | Distinct ordinary buffers, enough source bytes and destination tailroom | Neither | Consumes source front and appends to destination; both allocations remain owned, even if source becomes empty |
-| `sbufSlice` | Ordinary source with enough bytes; representable output geometry | Allocates a new result | Consumes source front; caller owns both source and result |
-| `sbufDuplicate`, `sbufDuplicateByPool` | Ordinary source and representable copy geometry | Allocates or checks out a destination | Source unchanged; caller owns the independent copy |
-| `sbufDuplicateTo` | `false` if destination cannot represent the complete copy | Neither | Destination changes only on success; source retained |
-| `sbufReserveSpace` | Representable geometry is a caller obligation | May replace and free old buffer | Existing payload and length preserved; only returned buffer remains owned |
-| `sbufConcat` | Caller supplies distinct ordinary inputs and bounded total geometry | May replace destination | Appends source; source retained |
-| `sbufAppendMerge` | Valid distinct ordinary inputs and geometry required | May replace first input | Consumes both inputs; only returned buffer remains owned |
+| `sbufRead`, `sbufWrite`, `sbufWriteBuf` | Caller establishes readable/writable ranges | Neither | Copies at the front, preserving cursor, length and ownership |
+| `sbufAppendSpaceInPlace` | None when tailroom precondition holds | Neither | Extends length. Caller initializes immediately and retains ownership |
+| `sbufTryAppendSpaceInPlace` | `NULL` for insufficient tailroom | Neither | Same on success. Refusal leaves fields and storage unchanged |
+| `sbufAppendBytesInPlace` | None when tailroom precondition holds | Neither | Copies, then extends length. Source and destination remain owned |
+| `sbufTryAppendBytesInPlace` | `false` for insufficient tailroom | Neither | Same on success. Refusal leaves fields and storage unchanged |
+| `sbufGetResidentView` | None for a valid buffer | Neither | Observes resident bytes. Borrowed lifetime |
+| `sbufShiftLeft` | Caller establishes headroom | Neither | Extends front. Caller immediately initializes exposed bytes |
+| `sbufShiftRight` | Caller establishes enough resident front bytes | Neither | Consumes front bytes. Allocation remains owned |
+| `sbufReduceLength` | Caller establishes enough payload. Splice body needs its dedicated helper | Neither | Removes logical tail bytes without moving the cursor. Ownership retained |
+| `sbufMoveTo` | Distinct ordinary buffers, enough source bytes and destination tailroom | Neither | Consumes source front and appends to destination. Both allocations remain owned, even if source becomes empty |
+| `sbufSlice` | Ordinary source with enough bytes and representable output geometry | Allocates a new result | Consumes source front. Caller owns both source and result |
+| `sbufDuplicate`, `sbufDuplicateByPool` | Ordinary source and representable copy geometry | Allocates or checks out a destination | Source unchanged. Caller owns the independent copy |
+| `sbufDuplicateTo` | `false` if destination cannot represent the complete copy | Neither | Destination changes only on success. Source retained |
+| `sbufReserveSpace` | Representable geometry is a caller obligation | May replace and free old buffer | Existing payload and length preserved. Only returned buffer remains owned |
+| `sbufConcat` | Caller supplies distinct ordinary inputs and bounded total geometry | May replace destination | Appends source. Source retained |
+| `sbufAppendMerge` | Valid distinct ordinary inputs and geometry required | May replace first input | Consumes both inputs. Only returned buffer remains owned |
 
 `sbufConcatNoCheck()` retains its ordinary, distinct-buffer, sufficient-tailroom
 preconditions and copies through `sbufAppendBytesInPlace()` without growth.
@@ -388,71 +442,34 @@ preconditions and copies through `sbufAppendBytesInPlace()` without growth.
 operation transfers the source's checksum intent. Always execute mutating helpers
 outside `assert()` so Release builds perform the operation.
 
-### Choosing the Right Buffer Quantity
+### Packet checksum repair requests {#packet-checksum-repair-requests}
 
-Use the quantity that matches the decision being made. All sizes below are bytes;
-entry counts and kernel-resource limits are separate dimensions.
+`sbufSetRecalculateChecksum(buf, requested)` and
+`sbufGetRecalculateChecksum(buf)` access `kSbufFlagRecalculateChecksum`
+in `sbuf_t.flags`. A set bit requests full repair and requires ordinary packet
+storage. A clear bit says nothing about checksum validity. Keep this request
+independent of TUN-private assurance, hardware offload and GSO metadata.
 
-| Quantity | Ordinary buffer | Splice buffer | Use |
-| --- | --- | --- | --- |
-| Logical length: `sbufGetLength()` | Active payload | Real prefix plus private-pipe body | Protocol length and logical-byte accounting |
-| Resident length: `sbufGetResidentPrefixLength()` | Complete active payload | Real prefix only; may be zero with a nonempty body | Bound inspection through the borrowed view |
-| Current headroom: `sbufGetHeadroom()` | Space before the cursor | Remaining real prepend storage before the prefix | Check actual prepend room, separately from the node's allowance |
-| Tailroom: `sbufGetTailroom()` | Spare storage after payload | Not supported | Check in-place ordinary append room |
-| Total capacity: `sbufGetTotalCapacity()` | Storage including headroom, excluding header/allocator overhead | Logical geometry; not a resident bound | Geometry calculations within the representation contract |
-| Allocation charge: `sbufGetAllocationCharge()` | Header + storage capacity + alignment overhead | Header + original headroom + fixed control storage + alignment overhead | Account for the sbuf's own userspace allocation |
-| Queue charge: `sbufGetQueueCharge()` | Header + capacity + alignment overhead | Same formula using logical capacity | Canonical queue-budget policy; not physical pipe memory |
-| Kernel pipe capacity | Not applicable | Capacity of the private pipe, independent of bytes currently stored | Splice inventory/resource limits |
+| Operation | Request after the operation |
+| --- | --- |
+| Creation, reset or ordinary pool reuse | Clear |
+| Whole-payload `sbufDuplicateTo()`, `sbufDuplicate()` or `sbufDuplicateByPool()` | Each copy receives the exact bit, including clear. Refusal leaves destination bytes, geometry and flags unchanged. |
+| `sbufReserveSpace()` or concatenation | The destination keeps its own bit across growth. Concatenation ignores the source bit. |
+| Front writes, append, cursor shifts, length changes and byte copies | Preserve the destination bit. Writers infer no checksum consequences. |
+| New partial moves, slices and range extractions | Start unmarked. The source keeps its own bit. |
+| Splice wrappers and materialization | Unmarked |
+| Complete repair | Clear the request. An incremental fix to a transform's own edit preserves any prior request. |
 
-An ordinary one-byte payload can retain a whole large pool allocation. A splice
-buffer can have positive logical length and zero resident length. Neither queue
-charge nor allocation charge measures total process RSS. See [retained
-accounting](#payload-length-versus-retained-allocation-charge) and the
-[splice inventory contract](./reference/splice-buffers.mdx#splice-payloads-ksbufflagsplice)
-for the respective limits.
+Complete repair before losing a packet boundary or assign intent explicitly
+to each constructed, segmented, fragmented or synthetic result. A terminal
+consumer may take the bit before repair if it discards the packet on refusal.
+Forwarding transfers bytes and intent together, including on an unchanged
+pass-through. See [packet repair boundaries](./part4-packet-tunnels.mdx#packet-checksum-repair-boundaries).
 
-### Packet checksum repair requests
-
-`kSbufFlagRecalculateChecksum` uses the existing `sbuf_t.flags` storage without
-changing the 32-byte header. `sbufSetRecalculateChecksum(buf, requested)` changes
-only this bit; `sbufGetRecalculateChecksum(buf)` reads it. Requesting repair
-requires an ordinary resident buffer and asserts against a splice wrapper.
-
-True means this packet has an outstanding request for the existing checksum
-repair operation. False means no repair requested; it does not certify checksum
-validity. Deliberately invalid checksums remain possible. The bit is independent
-of TUN-private checksum assurance, hardware offload and GSO metadata.
-
-Fresh allocations, reset and ordinary pool reuse clear the request. Whole-payload
-`sbufDuplicateTo()`, `sbufDuplicate()` and `sbufDuplicateByPool()` copy it exactly,
-including clearing a previously marked destination when the source is unmarked.
-A failed duplicate leaves destination bytes, geometry and flags unchanged.
-Each clone owns its own request; consuming one does not change another.
-`sbufReserveSpace()` preserves the request across replacement or no growth; use
-only its returned pointer after it may replace the allocation.
-
-Byte-copy helpers, including `sbufWriteBuf()` and the append-byte helpers, do not
-transfer intent. All in-place append helpers preserve the destination flags. New
-partial moves, slices and range extractions start unmarked and do not consume the source's
-request. Concatenation preserves the destination bit through growth without ORing
-source bits. Cursor/length changes preserve the bit mechanically; mutable access
-and byte writers do not infer checksum consequences. Packet-aware callers must
-complete repair before losing a packet boundary, or explicitly assign intent to
-complete constructed packets. Segmentation, fragmentation and synthetic output
-choose intent for each result according to their checksum generation semantics.
-Splice wrappers stay unmarked; materialization never creates packet intent.
-
-Forwarding transfers bytes and intent together. After forwarding or recycling,
-the sender must not inspect or change either. A successful complete repair clears
-the bit; an incremental correction covering only a transform's own edit preserves
-an earlier request. A terminal consumer may take it before repair because refusal
-discards the packet. A transform that declines and forwards unchanged preserves
-both bytes and request. See [packet boundaries in Part 4](./part4-packet-tunnels.mdx#packet-checksum-repair-boundaries).
-
-## The Padding Contract: `required_padding_left`
+## The padding contract for `required_padding_left` {#the-padding-contract-required_padding_left}
 
 A tunnel may only rely on left padding it **advertised** through its instance's
-`node->required_padding_left`. The `node.c` declaration supplies the default:
+`node->required_padding_left`. Declare the default in `node.c`.
 
 ```c
 .required_padding_left = kMyProtocolHeaderSize,
@@ -462,14 +479,14 @@ A constructor with mode-dependent framing resolves that instance's value before
 `tunnelchainInsertAt()` accumulates chain padding. Never defer this choice to
 `onPrepare` or borrow another node's reservation.
 
-Keep three quantities separate:
+The effective allowance depends on three distinct quantities.
 
 1. **Initial reservation.** Chain insertion sums every node's
-   `required_padding_left`; finalization passes that sum to
+   `required_padding_left`. Finalization passes that sum to
    `globalstateUpdateAllocationPadding()`. Worker pools round it to 32 bytes and
    retain the maximum required by the chains finalized into those pools. A fresh
    runtime buffer can therefore have more headroom than this chain alone needs.
-2. **Current headroom.** Each prepend subtracts from it; resident front consumption
+2. **Current headroom.** Each prepend subtracts from it. Resident front consumption
    adds to it. Read `sbufGetHeadroom(buf)` at the point of use. Remaining space is
    not a sum based only on which nodes are nearer the producing adapter.
 3. **This node's allowance.** `required_padding_left` declares what this node may
@@ -482,26 +499,72 @@ the second sees 56 bytes of current headroom but may spend only its advertised
 16. Its prepend leaves 40 for subsequent work. An additional chain can raise the
 initial reservation without changing any of these nodes' allowances.
 
-This is why a framing tunnel that "works on my machine" can corrupt memory once a
-user puts a different node in front of it. Advertise what you prepend.
+Check both the actual headroom and this instance's allowance before every
+prepend. If a protocol needs more left padding, raise the declared allowance
+during construction or write the header and body into fresh storage that
+preserves the next nodes' reservations.
 
-Rules:
+## Prepending a header with `sbufShiftLeft` {#prepending-a-header-sbufshiftleft}
 
-- Use `sbufShiftLeft()` only when `sbufGetHeadroom()` is at least the header
-  size you need.
-- Keep every prepend within this tunnel's advertised `required_padding_left`.
-- If you must prepend more than your budget, either raise
-  `required_padding_left` to match, or build a fresh buffer (see below) instead of
-  shifting.
+Given an encoded header that fits both bounds, move the cursor and fill the
+exposed space. `sbufShiftLeft()` asserts physical headroom in Debug. When
+external input determines the length, enforce both bounds in every build
+before calling the helper.
 
-## Buffer Pools
+```c
+// Reserve room and move the cursor back by header_len bytes.
+assert(sbufGetHeadroom(buf) >= header_len);
+uint8_t *header = sbufShiftLeft(buf, header_len); // data -= header_len; len += header_len
 
-Generic object-pool item sizes and their getter/constructor arguments use
-`size_t`, including the mutex-protected wrapper. Item size remains bounded by
-`UINT32_MAX`; constructors reject larger requests before allocating metadata or
-installing master callbacks. Cache widths and counts retain their bounded
-`uint32_t` representation. This is separate from buffer-tier sizes and the
-16-bit headroom reservation.
+// Now write the header at the new front.
+sbufByteCopy(header, wire_header, header_len);
+```
+
+The returned pointer replaces a subsequent `sbufGetMutablePtr(buf)` when the
+caller needs the new front. Byte copying requires no aligned cursor. Aligned
+integer writers still require the alignment described above. Fill the entire
+exposed header synchronously before any observer or ownership handoff. Length has
+already been extended during this private initialization interval.
+
+## A complete prepend example {#a-complete-prepend-example}
+
+This encoding helper adds a two-byte big-endian length for a protocol whose frames
+contain 1 through 65,535 body bytes. Its node advertises
+`.required_padding_left = 2` in `node.c`. The caller exclusively owns a valid
+ordinary buffer or splice wrapper with at least two bytes of current headroom.
+The body remains opaque, so a splice body need not be materialized.
+
+```c
+static bool prependLength16(sbuf_t *buf)
+{
+    const size_t payload_len = sbufGetLength(buf);
+    if (payload_len == 0 || payload_len > UINT16_MAX)
+    {
+        return false; // No mutation or ownership transfer.
+    }
+
+    assert(sbufGetHeadroom(buf) >= 2);
+    uint8_t *header = sbufShiftLeft(buf, 2);
+    header[0] = (uint8_t) (payload_len >> 8);
+    header[1] = (uint8_t) payload_len;
+    return true;
+}
+```
+
+A three-byte body receives `00 03` and a 65,535-byte body receives `ff ff`. A 65,536-byte
+body is refused before any narrowing or mutation. Bytewise encoding works at an
+unaligned cursor and is independent of host byte order. The full exposed prefix
+is initialized synchronously before it can be observed.
+
+The caller still owns `buf` on both results. On false it applies its protocol's
+refusal policy and releases the buffer if discarding it. Splitting a datagram is
+not an equivalent recovery. On true it can transfer the buffer with
+`tunnelNextUpStreamPayload(t, l, buf)` and return immediately. If it continues
+working after forwarding, it must protect and recheck the line as described in
+[Part 2](./part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks).
+Never place the call to this mutating helper inside `assert()`.
+
+## Buffer pools {#buffer-pools}
 
 Use the worker-local pool for ordinary runtime buffers. In a callback running on
 a line's worker, the line gives access to that worker's pool and its configured
@@ -532,213 +595,15 @@ Pool metadata and ordinary buffer allocation follow the
 unrepresentable geometry. Bounded splice-inventory exhaustion is separate from heap
 exhaustion and keeps its documented ordinary-buffer fallback.
 
-Each buffer pool has large, medium and small ordinary caches backed by three
-shared ordinary masters. `bufferpoolCreate()` takes those masters in that order,
-then the ordinary cache width, large/medium/small payload capacities, the splice
-payload limit and the waiting-budget basis. Each ordinary tier must have positive
-payload capacity. Custom pools can use equal or differently ordered capacities
-and reserve different headroom per tier. New ordinary buffers have zero payload
-length. The splice payload limit and waiting-budget basis must each be in
-`[1, INT_MAX]` and stay fixed after construction. Splice caches use the shared
-bounded inventory without a separate wrapper master or constructor argument.
+A best-fit checkout selects the smallest eligible ordinary tier or allocates
+dedicated storage. For tier sizes, cache ownership, construction and recycling,
+read [Buffer pools and receive sizing](./reference/buffer-pools.mdx).
 
-Device backends use `devicePoolCreate()` to inherit sizes and limits from an
-explicit, exclusively accessible worker pool and apply a backend-specific minimum
-to the small tier. Construction preserves
-zero initial padding; `devicePoolUpdatePadding()` copies all four finalized
-padding values during BringUp, before publishing I/O producers. Neither helper
-obtains a worker pool from thread-local identity. Private TUN reader pools use the packet
-MTU as their minimum; Linux worker readers use their owner worker pools and a
-shared fragment table with detached allocations. Darwin receives its family
-prefix into separate storage.
-The worker GSO output allowance and its exact-sized fallback remain a separate
-calculation.
+<Anchor id="ordinary-tcp-and-udp-receive-sizing" />[TCP and UDP read sizes](./reference/buffer-pools.mdx#ordinary-tcp-and-udp-receive-sizing)
+depend on the socket and platform. Neither an allocation tier nor a TCP
+receive boundary sets a protocol frame limit.
 
-Worker and device pools select ordinary cache width with
-`PROPER_BUFFER_POOL_WIDTH()`. Ordinary masters use twice that width as their
-constructor argument. Splice caches have a fixed eight-entry limit; their global
-master is sized for the maximum permitted inventory; the configured profile and
-detected RAM ceiling affect its global budget, not local cache width.
-
-The master's mutex transfers ownership and visibility of cached item slots.
-Its atomic `len` uses relaxed loads/stores: reads outside the mutex are advisory
-empty/full probes, and slot access always holds the mutex. `checked_out` has a
-different role: terminal returns can finish outside that mutex, so their release
-decrements pair with acquire reads before teardown frees pool-family resources.
-Observing zero does not close checkout admission; the owner must prevent new
-checkouts and satisfy the existing lifecycle requirements before destruction.
-
-Master constructors double their argument, giving
-these actual entry capacities:
-
-| Profile | Ordinary local width | Each ordinary master |
-| --- | --- | --- |
-| S1 / `minimal` | 1 | 4 |
-| S2 | 4 | 16 |
-| M1 / `client` | 8 | 32 |
-| M2 / `client-larger` | 32 | 128 |
-| L1 | 64 | 256 |
-| L2 / `server` | 128 | 512 |
-
-Ordinary local pointer arrays hold twice their selected width. Recycling shrinks
-an ordinary tier once its cached count exceeds `floor(4 * width / 3)`, transferring
-up to one width of entries to its master; a full ordinary master destroys overflow.
-These are idle cache bounds, not limits on active allocations.
-
-Payload capacities, excluding reserved left padding, are:
-
-| Tier | Capacity | Use |
-| --- | --- | --- |
-| Small | 4 KiB | Initial ordinary TCP reads, small payloads and control messages |
-| Medium | 32 KiB in S1/S2; 64 KiB in M1/M2/L1/L2 | Promoted ordinary TCP reads, framing, retained queues including paused Mux children, and best-fit UDP reads |
-| Large | 64 KiB in S1/S2; 128 KiB in M1/M2/L1/L2 | Ordinary event-loop read buffers and larger working payloads |
-| Splice storage | 32 bytes of control storage | Explicit splice wrappers; logical body size is independent of allocation size |
-| Splice payload limit | 1 MiB in every profile | Socket read limit and required new-pipe capacity |
-
-S1 and S2 share buffer sizes but retain different profile-based local and master
-cache capacities; S1 caches fewer allocations. Higher profiles retain 64 KiB
-medium and 128 KiB large buffers. Their independent splice target remains 1 MiB.
-The built-in worker profiles require `0 < small <= medium <= large` at compile
-time. With these profiles, ordinary TCP reads start small and grow after full
-receives, as described below. Linux NIO UDP reads select an
-ordinary tier through best-fit allocation when a positive size hint is available.
-Medium buffers also serve nodes and retained queues. Mux selects the smallest
-fitting ordinary tier; a full 1 MiB frame requires dedicated ordinary storage in
-every profile. The wire payload maximum remains 1 MiB.
-
-`bufferpoolGetBestFit()` selects the smallest ordinary tier that satisfies both
-payload and padding requirements, comparing actual sizes across small, medium,
-and large. If no tier fits, it creates a dedicated padded buffer that is destroyed
-on return. `bufferpoolTryGetBestFit()` accepts a 64-bit computed length and returns
-`NULL` for unrepresentable geometry before using the same allocation path. Neither
-helper shrinks an existing buffer. Splice allocation stays explicit.
-
-A successful best-fit allocation already satisfies the requested payload capacity
-and left padding; callers need no undersized-success recovery branch. Use
-`bufferpoolGetBestFit()` when caller-established bounds guarantee representable
-geometry, including padding and alignment; otherwise preserve
-`bufferpoolTryGetBestFit()`'s geometry refusal. These guarantees describe the
-returned buffer at allocation time. Incoming or subsequently shifted buffers
-still need the applicable capacity and prepend checks.
-
-`sbufCreateWithPadding()` makes a separate ordinary `sbuf_t` and follows the same
-fatal heap-allocation policy as pool refill. Validate computed geometry with
-`sbufTryComputeCapacity()` before creating storage when an unrepresentable request
-must be refused locally. Destroy this direct buffer with
-`sbufDestroy()` after its last user has stopped.
-
-The 128 KiB tier is not a maximum payload or total-memory limit. Smaller pooled
-allocations do not cap process memory, kernel pipe memory, frame sizes, or
-dedicated ordinary allocations. Frequent large materializations can incur
-allocation/free work; these sizes make no throughput guarantee.
-
-Materialization callers must request the complete logical payload plus required
-headroom, including real prefixes, residual padding and any destination bytes
-already present. Low-level conversion helpers do not grow caller storage. For
-example, 600 KiB requires dedicated ordinary storage with a 128 KiB large tier;
-a pipe with 1 MiB capacity holding only 20 KiB needs storage for its logical bytes,
-not its kernel capacity. Dedicated buffers above all tiers are destroyed on
-recycling, while consumed splice wrappers return to their separate splice cache.
-
-Each tier refills at most four buffers at a time, further bounded by half the
-local cache capacity and its available slots. Pools whose previous refill batch
-was smaller than four retain that smaller batch. Cache capacities and shrink
-thresholds are independent of this refill limit.
-
-Fresh `sbuf_t` allocations with more than 2 KiB of physical buffer storage,
-including reserved left padding and alignment rounding but excluding the header,
-are prefaulted in `shiftbuffer.c`. Release builds write volatile zero bytes at
-4096-byte strides and at the final byte, covering trailing unaligned pages.
-Debug builds retain their existing full-storage diagnostic fill, which already
-touches every page. The supported minimum page size is assumed to be 4096 bytes;
-no OS page-size query is performed.
-
-This applies to newly allocated pool buffers, dedicated buffers and replacement
-allocations during growth. Pool checkout and recycling do not repeat the writes.
-Splice wrappers use only their physical padding and control-storage size, never
-their logical pipe payload size. Length, padding and ownership rules are unchanged;
-callers must still initialize payload bytes before use. Prefaulting pays possible
-first-write page faults during allocation, may populate unused capacity, and does
-not pin memory or guarantee a throughput improvement.
-
-`bufferpoolGetSpliceBufferStorageSize()` and `bufferpoolGetSpliceBufferPadding()` expose
-the splice geometry. `bufferpoolUpdateAllocationPaddings()` accepts separate
-large, medium, small, and splice padding arguments. Global chain-padding updates cover
-all four tiers, and device pools inherit each tier's padding value from their
-worker pool. Finalize padding before creating the splice inventory or populating
-local caches; splice padding cannot change after inventory initialization.
-
-The existing `lineGetBufferPool()`, `getWorkerBufferPool()`, and
-`getCurrentWorkerBufferPool()` accessors expose every tier through the same pool, including
-`bufferpoolGetMediumBuffer()` and `bufferpoolGetSpliceBuffer()`. `lineReuseBuffer()` and `reuseBuffer()` use the same
-recycling path as `bufferpoolReuseBuffer()`, subject to their existing worker
-ownership requirements. Ordinary recycling clears flags and length. Splice
-recycling preserves its representation/ownership flags and pipe, clears payload,
-and restores `capacity = initial_headroom + SPLICE_BUFFER_STORAGE_SIZE` and
-`data = head + initial_headroom`. Discard the pipe body before resetting these
-fields; resetting geometry does not drain the pipe.
-
-`bufferpoolGetSpliceBuffer(pool)` returns a complete buffer from the local cache,
-shared master or bounded lazy growth. A refusal returns `NULL` with `ENOBUFS`; unsupported
-builds use `ENOSYS`. Handle this before accessing the buffer, normally by choosing
-ordinary storage. Bypass uses the same bounded global inventory without local caching.
-Only checkout/refill may grow the inventory; returning a healthy buffer never
-creates, resizes or closes its pipe.
-
-If you need a buffer bigger than the current one for an append, use
-`sbufReserveSpace()` (it reallocates and copies only when necessary) rather than
-hand-rolling growth.
-
-`sbufCreateSplice(pad_left)` directly allocates an empty buffer with exactly
-32 bytes of payload capacity, plus left padding rounded up to a 32-byte
-boundary. Its payload capacity stays at 32 bytes regardless of the CPU cache
-line size. The buffer starts with zero length and only `kSbufFlagSplice` set;
-`sbufDestroy()` physically frees this unmanaged allocation. Inventory entries
-are acquired through the pool APIs and preserve their flags while cached.
-
-### Ordinary TCP and UDP receive sizing
-
-Buffered reads require a loop with a buffer pool. An ordinary TCP read starts
-with the smallest pooled buffer that has the large tier's reserved left padding
-or more. A full read promotes the next read to the next larger eligible capacity,
-up to the current pool's large capacity.
-
-The WIO keeps its receive size across short reads and read stop/start. Adopting
-a new descriptor resets it. NIO and IOCP update the size before invoking the read
-callback, so a callback can restart reading with the promoted size. Loop wakeups
-request a buffer separately for the eventfd counter or wake byte.
-
-NIO calls `recv()` with the selected buffer's full writable payload capacity,
-without first querying `FIONREAD`. A receive may return fewer bytes than the
-capacity; remaining stream bytes stay queued for later reads. Its actual return
-value determines the published length, and zero confirms TCP EOF. Buffer capacity
-does not define TCP application message boundaries.
-
-Splice-enabled TCP receives retain their independent splice limit and use a large
-ordinary buffer when pipe allocation fails or a splice attempt makes no progress.
-Neither successful splice reads nor these fallbacks advance the ordinary tier.
-Disabling splice resumes the saved ordinary tier; read stop/start and splice mode
-changes do not reset it.
-
-On Linux, UDP uses `FIONREAD` as an allocation hint for the full size of the next
-datagram, not the sum of queued packets. `bufferpoolGetBestFit()` requests that
-complete size. It can select a larger tier or dedicated storage if the datagram
-exceeds a custom pool's large tier. Each receive still delivers one datagram.
-The socket has one serialized reader between the query and receive.
-
-UDP best-fit reads request at least the large tier's reserved left padding, so
-a smaller tier with insufficient padding is ineligible. A failed or zero size
-query falls back to a large-buffer receive. Zero never skips the receive: it
-may represent an empty UDP datagram or transient readiness. The actual receive
-result determines the published length, and Linux UDP truncation detection
-still drops incomplete datagrams.
-
-TunDevice uses its separate raw-IP/GSO reader and buffer sizing. Other socket
-types retain their own allocation policy; UDP best-fit sizing is Linux NIO only.
-
-### Sizing Destination Buffers for Untrusted or Variable Payloads
-
-When sizing a destination buffer from an untrusted or variable payload length:
+### Sizing destination buffers for untrusted or variable payloads {#sizing-destination-buffers-for-untrusted-or-variable-payloads}
 
 - Validate the input length and any size arithmetic. Request the full payload
   capacity and required onward headroom with `bufferpoolGetBestFit()` for
@@ -757,255 +622,47 @@ When sizing a destination buffer from an untrusted or variable payload length:
 
 `sbufEnsureHeadroom(pool, buf, need)` consumes an exclusively owned buffer
 and returns the sole owned result. Sufficient headroom returns the original
-unchanged; otherwise replacement preserves the complete logical payload and
+unchanged. Otherwise replacement preserves the complete logical payload and
 reserves at least `max(need, large_pool_padding)`. Ordinary input remains ordinary.
 Splice input attempts a sufficiently padded splice destination, with ordinary
 fallback on checkout or transfer refusal, including partial transfer progress.
-It promises byte preservation, not a particular resident/pipe split or copying
-arbitrary metadata flags. The caller supplies representable replacement geometry
-and the owner-worker pool; there are no callbacks. Node padding declarations and
+The helper preserves the bytes. Do not rely on the same resident/pipe split
+or the transfer of arbitrary metadata flags. The caller supplies representable replacement geometry
+and the owner-worker pool. There are no callbacks. Node padding declarations and
 actual prepend bounds remain the caller's obligations. Trojan UDP checks its
-actual header length before requesting maximum-header replacement padding;
+actual header length before requesting maximum-header replacement padding.
 VLESS UDP requests its fixed two-byte prefix.
 
-## Buffer Ownership
-
-Buffer helpers returning the sole owned replacement are marked `WW_MUST_USE`,
-including `sbufReserveSpace()`, `sbufEnsureOrdinary()`,
-`sbufTryEnsureOrdinary()`, `sbufEnsureHeadroom()`, `sbufConcat()`,
-`sbufAppendMerge()`, `sbufMoveRangeTo()` and splice frame movement. Consume their
-returned result according to each ownership contract; the previous allocation
-may have been freed or recycled. Checked conversion still leaves the source
-owned by the caller on refusal. Cursor shifts do not replace storage, so their
-returned pointers remain optional.
-
-Buffer lifetime bugs are as common as line lifetime bugs. The rules:
-
-- **A callback takes ownership of the buffer you pass it.** After
-  `tunnelNextUpStreamPayload(t, line, buf)` (or the downstream form), `buf` is no
-  longer yours. Do not read it, reuse it, or free it.
-- **If you keep a buffer, you own it.** You are responsible for eventually
-  recycling it with `bufferpoolReuseBuffer` / `lineReuseBuffer`, or handing it to
-  a callback.
-- **On an error path that still owns a buffer**, return it to the pool (or the
-  line) before you close. Do not leak it, and do not touch it after the line dies.
-- **If a re-entrant callback killed the line** (a `false` from
-  `lineCallWithRef()` / `lineCallWithRefWithBuf()`), only recycle buffers you still hold; do not touch the dead
-  line's state to do it.
-
-ContextQueue owns enqueued contexts until pop or destruction. `contextqueuePop()`
-returns `NULL` when empty; otherwise ownership transfers to the caller.
-`contextqueuePush()` terminates on deque insertion failure.
-
-After transferring or recycling a context's payload, `contextDropPayload()`
-clears its payload pointer in every build configuration. It does not free the
-buffer. `contextReusePayload()` and `bufferStreamPushContextPayload()` perform
-this bookkeeping so later context destruction cannot recycle the payload again.
-
-### Final FIFO ownership across independent lines {#independent-final-fifo}
-
-An owed terminal Finish cannot wait on the same normal line. A protocol that
-continues draining must own its accepted FIFO in an independent surviving leg or
-session before the original line detaches. Publish the detached association and
-transfer every queue, active reservation, provider item and relevant budget once;
-leave the old slot empty before callbacks can reenter. Never keep a pointer into
-retired line state as the survivor's queue or completion record.
-
-Capture the correct owner-worker buffer pool before a callback that can kill the
-line. Recycle any still-owned local remainder with that saved pool, without
-calling `lineReuseBuffer()` on a dead line. A moved queue retains its logical-byte
-and allocation-charge totals and budget binding; initialize the old queue empty
-and unbound. A previously popped reservation keeps its original budget until it
-is separately settled or its ownership is transferred while that budget stays
-alive. Moving a queue alone does not move that reservation. Retaining a splice wrapper still retains its kernel
-resource. Preserve ordinary/splice admission, materialization bounds and FIFO
-order across a leg boundary; an extra line is not a new unbounded buffer budget.
-
-HttpServer keeps HTTP/2 providers and credit on the wire when its service dies;
-VmessServer keeps response cipher/pump buffers there. TLS instead hands accepted
-final records off synchronously and cancels its shaping timer. Cancellation,
-receiver death, timeout and worker Stop must recycle each untransferred item and
-release its charge exactly once. See [Finish semantics](./part2-lines-and-callbacks.mdx#synchronous-normal-line-finish)
-and [protocol buffering](./reference/protocol-buffers.mdx).
-
-### Payload length versus retained allocation charge
-
-`sbufGetLength()` measures buffer contents. That is the correct unit for ordinary
-queue byte counts, protocol thresholds, FIFO delivery statistics, and
-backpressure decisions, and `buffer_queue_t.total_len` intentionally keeps those
-logical payload semantics.
-
-Do not treat that content length as a memory charge when a security or resource
-limit specifically promises to bound allocations retained by a live queue. An
-empty or one-byte `sbuf_t` can still retain its full capacity, left padding,
-header, and allocator alignment overhead. Memory-sensitive code that needs such
-a hard bound must keep a separate storage/resource charge. Mux's child, parent,
-detached and outgoing queues use their
-[queue-capacity policy](./reference/protocol-buffers.mdx#queue-capacity-budgets); it deliberately
-does not bound physical kernel resources. It must not replace logical length in
-BufferQueue or in the incoming-child FlowResume threshold.
-
-Use `bufferqueueGetCharge()` for an individual BufferQueue instead of maintaining
-a duplicate counter beside it. A whole-queue ownership transfer carries the budget binding and both cached
-totals; initialize the relinquished source as empty and unbound. Reserved pop
-keeps continued active retention charged. TCP adapters share one budget between
-the queue and active WIO reservation, retaining original capacity charge until
-completion or terminal callback detachment. Partial writes release logical bytes.
-Mux's children, parser and detached associations retain their existing policies.
-
-`sbufGetAllocationCharge(const sbuf_t *buf)` is the canonical O(1) charge for an
-allocated buffer's own userspace storage. For ordinary buffers it returns
-`sizeof(sbuf_t) + sbufGetTotalCapacity(buf) + kSbufAllocationAlignment`; capacity
-already includes left padding. For splice wrappers it returns the header plus
-original left padding, `SPLICE_BUFFER_STORAGE_SIZE`, and alignment overhead.
-Splice capacity and length are logical, so they cannot measure wrapper storage.
-The helper works before pipe initialization, makes no allocation or syscall, and
-reads no payload bytes. Cursor movement, consumption, and prepending leave the
-charge unchanged unless storage is replaced. It excludes kernel pipe memory,
-allocator bookkeeping beyond explicit
-alignment overhead, and pool/queue storage. The separate queue-charge helpers use sbuf capacity for both representations. This does not change `sbufGetAllocationCharge()` or
-BufferQueue's logical-byte accounting.
-
-`bufferpoolQueryBestFit()` predicts ordinary storage without allocating, consuming
-a cache entry, or making a reservation. It shares tier selection with
-`bufferpoolGetBestFit()` and reports aligned payload capacity, left padding,
-allocation charge, and whether a configured pool tier fits. Unrepresentable
-geometry returns false without changing the output. Predictions remain valid
-while pool geometry is unchanged. Mux uses this query for ordinary compaction
-and batch fallback reservations; compaction still requires a smaller pooled tier.
-
-Device receive dispatch has separate allocation, batch and offload allowances;
-see [Device receive dispatch storage](./reference/device-buffer-storage.mdx#device-receive-dispatch-storage)
-when changing reader admission or packet handoff.
-
-### Buffers transferred to scheduled line tasks
-
-Calling `lineScheduleTaskWithBuf()` or
-`lineScheduleDelayedTaskWithBuf()` transfers the buffer on **every** result,
-including synchronous `RejectedSettled`. The caller must never recycle, destroy,
-or inspect it after the call. If the task executes, the task callback receives
-ownership. Otherwise the scheduler settles the buffer after optional
-cancellation notification: it returns the buffer to the line's pool only while
-cleanup runs in that owner event-worker context, including owner-bound teardown,
-and destroys it on a foreign or unbound cleanup thread.
-
-The cancellation callback does not receive or own the buffer. It runs before
-internal buffer release, while the scheduler's physical line reference remains
-held, and must not attempt to infer buffer lifetime from the cancellation
-reason. A null cancellation callback suppresses only notification; line death,
-submission refusal, quiescence, and teardown still release the buffer exactly
-once. This makes memory safety independent of task progress.
-
-In debug builds, `BUFFER_WONT_BE_REUSED(x)` swaps a buffer for a fresh duplicate
-and destroys the original, so any stale pointer to the old buffer is caught
-quickly. If you see it in reference tunnels, it marks "this buffer must not be
-touched again after this point."
-
-## Prepending a Header: `sbufShiftLeft`
-
-The initial headroom reservation lets a tunnel prepend a protocol header
-**without reallocating or memmoving** the payload. You move the cursor left and
-write into the exposed space. Given an encoded `wire_header` of `header_len`
-bytes:
-
-```c
-// Reserve room and move the cursor back by header_len bytes.
-assert(sbufGetHeadroom(buf) >= header_len);
-uint8_t *header = sbufShiftLeft(buf, header_len); // data -= header_len; len += header_len
-
-// Now write the header at the new front.
-sbufByteCopy(header, wire_header, header_len);
-```
-
-The returned pointer replaces a subsequent `sbufGetMutablePtr(buf)` when the
-caller needs the new front. Byte copying requires no aligned cursor; aligned
-integer writers still require the alignment described above. Fill the entire
-exposed header synchronously before any observer or ownership handoff; length has
-already been extended during this private initialization interval.
-
-`sbufShiftLeft` asserts that enough current headroom exists:
-
-```c
-static inline uint8_t *sbufShiftLeft(sbuf_t *const b, const size_t bytes)
-{
-    assert(sbufGetHeadroom(b) >= bytes);
-    b->data -= bytes;
-    b->len += bytes;
-    return b->data;
-}
-```
-
-If the assertion fires, actual headroom is insufficient. Check both the incoming
-buffer's onward-padding contract and this node's advertised allowance; exceeding
-the allowance can also be wrong when extra physical headroom hides the mistake.
-
-## A Complete Prepend Example
-
-This encoding helper adds a two-byte big-endian length for a protocol whose frames
-contain 1 through 65,535 body bytes. Its node advertises
-`.required_padding_left = 2` in `node.c`. The caller exclusively owns a valid
-ordinary buffer or splice wrapper with at least two bytes of current headroom.
-The body remains opaque, so a splice body need not be materialized.
-
-```c
-static bool prependLength16(sbuf_t *buf)
-{
-    const size_t payload_len = sbufGetLength(buf);
-    if (payload_len == 0 || payload_len > UINT16_MAX)
-    {
-        return false; // No mutation or ownership transfer.
-    }
-
-    assert(sbufGetHeadroom(buf) >= 2);
-    uint8_t *header = sbufShiftLeft(buf, 2);
-    header[0] = (uint8_t) (payload_len >> 8);
-    header[1] = (uint8_t) payload_len;
-    return true;
-}
-```
-
-A three-byte body receives `00 03`; 65,535 bytes receives `ff ff`. A 65,536-byte
-body is refused before any narrowing or mutation. Bytewise encoding works at an
-unaligned cursor and is independent of host byte order. The full exposed prefix
-is initialized synchronously before it can be observed.
-
-The caller still owns `buf` on both results. On false it applies its protocol's
-refusal policy and releases the buffer if discarding it; splitting a datagram is
-not an equivalent recovery. On true it can transfer the buffer with
-`tunnelNextUpStreamPayload(t, l, buf)` and return immediately. If it continues
-working after forwarding, it must protect and recheck the line as described in
-[Part 2](./part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks).
-Never place the call to this mutating helper inside `assert()`.
-
-## Choosing a Container or Reader
+## Choosing a container or reader {#choosing-a-container-or-reader}
 
 Choose by representation, retained boundaries and parsing obligation. These
 helpers do not choose the node's protocol limits or callback direction.
 
 | Need | Helper and canonical contract | Representation and ownership |
 | --- | --- | --- |
-| Retain separate buffers in FIFO order | [BufferQueue](./reference/buffer-containers.mdx#bufferqueue-splice-ownership) | Ordinary or splice; successful push transfers ownership, failed try-push retains it; pop transfers it back |
-| Inspect/search a byte stream across storage entries | [BufferStream](./reference/buffer-containers.mdx#bufferstream-representation-inspection-and-extraction-contracts) | Ordinary only; push owns input and may coalesce; storage boundaries are not records |
-| Gather variable protocol metadata before extracting a body | [Staged buffer reader](./reference/buffer-containers.mdx#staged-buffer-reader) | Ordinary or splice; successful try-push owns input, refusal retains caller ownership |
-| Control fixed-header extraction and custom pressure policy directly | [Splice stream](./reference/buffer-containers.mdx#fixed-header-splice-stream) | Ordinary or splice; caller coordinates draining and admission |
-| Serialize fixed-header frames or incremental bodies, including nested input | [Frame reader](./reference/buffer-containers.mdx#fixed-header-frame-reader) | Ordinary or splice; admission owns input on every result |
-| Share byte/queue-charge limits across queues and active work | [Buffer budget and reservations](./reference/buffer-containers.mdx#bufferqueue-splice-ownership) | Owns accounting, not buffers; budget address and owner worker remain stable |
+| Retain separate buffers in FIFO order | [BufferQueue](./reference/buffer-containers.mdx#bufferqueue-splice-ownership) | Ordinary or splice. Push transfers ownership on success. A failed try-push leaves the caller in control. Pop transfers it back |
+| Inspect/search a byte stream across storage entries | [BufferStream](./reference/buffer-containers.mdx#bufferstream-representation-inspection-and-extraction-contracts) | Ordinary only. Push takes ownership and can coalesce entries. Storage boundaries are not records |
+| Gather variable protocol metadata before extracting a body | [Staged buffer reader](./reference/buffer-containers.mdx#staged-buffer-reader) | Ordinary or splice. Successful try-push takes ownership. The caller retains refused input. |
+| Control fixed-header extraction and custom pressure policy directly | [Splice stream](./reference/buffer-containers.mdx#fixed-header-splice-stream) | Ordinary or splice. The caller coordinates draining and admission |
+| Serialize fixed-header frames or incremental bodies, including nested input | [Frame reader](./reference/buffer-containers.mdx#fixed-header-frame-reader) | Ordinary or splice. Admission consumes input on every result |
+| Share byte/queue-charge limits across queues and active work | [Buffer budget and reservations](./reference/buffer-budgets.mdx#active-reservations) | Tracks accounting. The budget address and owner worker must remain stable. |
 
 Use complete-frame extraction where one output must remain one datagram. Use
 incremental-body extraction only where the protocol permits delivery before the
 whole frame arrives. The source map in [Part 1](./doc1.mdx#reuse-existing-containers-and-helpers)
 lists the corresponding headers.
 
-## Decoding Across Payload Deliveries
+## Decoding across Payload deliveries {#decoding-across-payload-deliveries}
 
-A stream callback is not a frame boundary. For the example wire format above,
-suppose `abc` and `de` arrive in three deliveries (hexadecimal bytes):
+A single delivery can complete several frames or only part of a header.
+Consider two bodies, `abc` and `de`, each with the example length prefix.
+The table shows the three deliveries in hexadecimal.
 
 | Delivery | Reader action | Output |
 | --- | --- | --- |
-| `00` | Retain the first header byte; the two-byte header is incomplete | None |
+| `00` | Retain the first header byte. The two-byte header is incomplete | None |
 | `03 61 62` | Gather `00 03`, validate length 3, retain two body bytes | None |
-| `63 00 02 64 65` | Complete the first body; then parse the next complete header and body in the same drain | `abc`, then `de` |
+| `63 00 02 64 65` | Complete the first body. Then parse the next complete header and body in the same drain | `abc`, then `de` |
 
 Use `splice_frame_reader_t` to own this accumulation. Initialize it at its final
 location in line state during Init, with a two-byte header, explicit finite
@@ -1013,13 +670,13 @@ nested-byte and retained-charge limits, and the finalized splice-output
 capability. The borrowed owner-worker pool must outlive reader destruction.
 
 1. Pass each input to `spliceframereaderAdmit()`. It consumes the buffer on
-   **every** result. `Queued` or `Empty` returns without starting another drain;
-   only `Drain` starts parsing. A byte, charge or push refusal requires the node's
+   **every** result. Return on `kSpliceFrameQueued` or `kSpliceFrameEmpty`.
+   Only `kSpliceFrameDrain` starts parsing. A byte, charge or push refusal requires the node's
    close path to destroy the reader and its older input. Do not recycle or retry
    the submitted buffer.
 2. During a drain, `spliceframereaderPeekHeader()` returns `NULL` until the header
    is complete. Decode its two bytes into a local value and reject zero for this
-   protocol. Header pointers are borrowed until reader mutation; do not retain
+   protocol. Header pointers are borrowed until reader mutation. Do not retain
    one across extraction or callbacks.
 3. If `spliceframereaderBodyReady(reader, length)` is false, end this drain and
    keep the incomplete frame for the next delivery. If true,
@@ -1033,211 +690,59 @@ capability. The borrowed owner-worker pool must outlive reader destruction.
    destroyed state or calling `EndDrain()`. A reader stored elsewhere needs its
    own allocation-lifetime proof.
 5. On a normal stop for incomplete input, call `spliceframereaderEndDrain()` while
-   the reader is live. It settles retained charge and clears the drain guard;
-   false requires closure and reader destruction. Finish also destroys retained
+   the reader is live. It settles retained charge and clears the drain guard.
+   False requires closure and reader destruction. Finish also destroys retained
    input. Release the temporary line reference on each path.
 
 This sequence preserves nested-input FIFO order and needs no extra payload to
 flush a complete second frame. It also works when body bytes are in a private
-pipe; resident length alone cannot decide body readiness. The concrete
+pipe. Resident length alone cannot decide body readiness. The concrete
 `tunnels/UdpOverTcpClient/downstream/payload.c` loop demonstrates this ownership
-and lifetime pattern. Its protocol-specific limits remain defined by that node.
-
-## Common Buffer Mistakes
-
-- Prepending without advertising padding, then relying on left capacity that only
-  exists in one chain layout.
-- Misusing `sbufShiftLeft` when left capacity is insufficient (the assert is your
-  friend in debug; release builds corrupt memory).
-- Reusing or reading a buffer after passing it to a forwarding callback.
-- Leaking a buffer on an error/close path.
-- Using a different worker's pool than the line's own.
-- Treating `sbufGetWritableCapacity` as "spare room beyond the payload" — it
-  is room from the cursor, so subtract the current length first.
-
-## Specialized buffer representations
-
-Use [Splice buffers and socket I/O](./reference/splice-buffers.mdx) for pipe ownership, materialization and adapter I/O. Shared queues and readers have their own [container reference](./reference/buffer-containers.mdx). These contracts remain required when working on those representations or helpers.
-
-### Splice payloads: kSbufFlagSplice {#splice-payloads-ksbufflagsplice}
-
-See [Splice payloads: kSbufFlagSplice](./reference/splice-buffers.mdx#splice-payloads-ksbufflagsplice).
-
-### Mode selection and pipe-backed reads {#mode-selection-and-pipe-backed-reads}
-
-See [Mode selection and pipe-backed reads](./reference/splice-buffers.mdx#mode-selection-and-pipe-backed-reads).
-
-### Independent private bodies {#independent-private-bodies}
-
-See [Independent private bodies](./reference/splice-buffers.mdx#independent-private-bodies).
-
-### Conversion and partial reads {#conversion-and-partial-reads}
-
-See [Conversion and partial reads](./reference/splice-buffers.mdx#conversion-and-partial-reads).
-
-### Recycling, discard, and physical destruction {#recycling-discard-and-physical-destruction}
-
-See [Recycling, discard, and physical destruction](./reference/splice-buffers.mdx#recycling-discard-and-physical-destruction).
-
-### Writing splice payloads {#writing-splice-payloads}
-
-See [Writing splice payloads](./reference/splice-buffers.mdx#writing-splice-payloads).
-
-### UDP datagram sending {#udp-datagram-sending}
-
-See [UDP datagram sending](./reference/splice-buffers.mdx#udp-datagram-sending).
-
-### BufferQueue ownership and budgets {#bufferqueue-splice-ownership}
-
-See [BufferQueue ownership and budgets](./reference/buffer-containers.mdx#bufferqueue-splice-ownership).
-
-### Staged buffer reader {#staged-buffer-reader}
-
-See [Staged buffer reader](./reference/buffer-containers.mdx#staged-buffer-reader).
-
-### BufferStream representation, inspection, and extraction contracts {#bufferstream-representation-inspection-and-extraction-contracts}
-
-See [BufferStream representation, inspection, and extraction contracts](./reference/buffer-containers.mdx#bufferstream-representation-inspection-and-extraction-contracts).
-
-### Fixed-header splice stream {#fixed-header-splice-stream}
-
-See [Fixed-header splice stream](./reference/buffer-containers.mdx#fixed-header-splice-stream).
-
-### Fixed-header frame reader {#fixed-header-frame-reader}
-
-See [Fixed-header frame reader](./reference/buffer-containers.mdx#fixed-header-frame-reader).
-
-## Protocol buffering reference
-
-Read the applicable [protocol buffering contracts](./reference/protocol-buffers.mdx) when changing a node's framing, retention or admission. These specialize the common ownership and padding rules above.
-
-### TCP adapter write accounting {#tcp-adapter-write-accounting}
-
-See [TCP adapter write accounting](./reference/protocol-buffers.mdx#tcp-adapter-write-accounting).
-
-### Deferred next-Init input {#deferred-next-init-input}
-
-See [Deferred next-Init input](./reference/protocol-buffers.mdx#deferred-next-init-input).
-
-### SoftIpLimiter identity and SpeedLimit shaping {#softiplimiter-identity-and-speedlimit-shaping}
-
-See [SoftIpLimiter identity and SpeedLimit shaping](./reference/protocol-buffers.mdx#softiplimiter-identity-and-speedlimit-shaping).
-
-### DomainResolver DNS transport retention {#domainresolver-dns-transport-retention}
-
-See [DomainResolver DNS transport retention](./reference/protocol-buffers.mdx#domainresolver-dns-transport-retention).
-
-### UserController retained payload and delivery {#usercontroller-retained-payload-and-delivery}
-
-See [UserController retained payload and delivery](./reference/protocol-buffers.mdx#usercontroller-retained-payload-and-delivery).
-
-### HeaderServer and KeepAlive framing {#headerserver-and-keepalive-framing}
-
-See [HeaderServer and KeepAlive framing](./reference/protocol-buffers.mdx#headerserver-and-keepalive-framing).
-
-### Protocol storage and admitted batches {#protocol-storage-and-admitted-batches}
-
-See [Protocol storage and admitted batches](./reference/protocol-buffers.mdx#protocol-storage-and-admitted-batches).
-
-### Raw QUIC carrier and retention {#raw-quic-carrier-and-retention}
-
-See [Raw QUIC carrier and retention](./reference/protocol-buffers.mdx#raw-quic-carrier-and-retention).
-
-### ConnectionStripe framing and receive windows {#connectionstripe-framing-and-receive-windows}
-
-See [ConnectionStripe framing and receive windows](./reference/protocol-buffers.mdx#connectionstripe-framing-and-receive-windows).
-
-### HalfDuplex setup and direct forwarding {#halfduplex-setup-and-direct-forwarding}
-
-See [HalfDuplex setup and direct forwarding](./reference/protocol-buffers.mdx#halfduplex-setup-and-direct-forwarding).
-
-### Reverse activation prefix {#reverse-activation-prefix}
-
-See [Reverse activation prefix](./reference/protocol-buffers.mdx#reverse-activation-prefix).
-
-### Client first-payload requests {#client-first-payload-requests}
-
-See [Client first-payload requests](./reference/protocol-buffers.mdx#client-first-payload-requests).
-
-### TrojanClient variable headers and opaque TCP {#trojanclient-variable-headers-and-opaque-tcp}
-
-See [TrojanClient variable headers and opaque TCP](./reference/protocol-buffers.mdx#trojanclient-variable-headers-and-opaque-tcp).
-
-### VlessClient response transition and UDP framing {#vlessclient-response-transition-and-udp-framing}
-
-See [VlessClient response transition and UDP framing](./reference/protocol-buffers.mdx#vlessclient-response-transition-and-udp-framing).
-
-### TrojanServer request inspection and retained wire bytes {#trojanserver-request-inspection-and-retained-wire-bytes}
-
-See [TrojanServer request inspection and retained wire bytes](./reference/protocol-buffers.mdx#trojanserver-request-inspection-and-retained-wire-bytes).
-
-### Shared fallback replay ownership {#shared-fallback-replay-ownership}
-
-See [Shared fallback replay ownership](./reference/protocol-buffers.mdx#shared-fallback-replay-ownership).
-
-### VlessServer request inspection and replay {#vlessserver-request-inspection-and-replay}
-
-See [VlessServer request inspection and replay](./reference/protocol-buffers.mdx#vlessserver-request-inspection-and-replay).
-
-### VmessCommon and VmessClient ordinary records {#vmesscommon-and-vmessclient-ordinary-records}
-
-See [VmessCommon and VmessClient ordinary records](./reference/protocol-buffers.mdx#vmesscommon-and-vmessclient-ordinary-records).
-
-### VmessServer ordinary records and bounded retention {#vmessserver-ordinary-records-and-bounded-retention}
-
-See [VmessServer ordinary records and bounded retention](./reference/protocol-buffers.mdx#vmessserver-ordinary-records-and-bounded-retention).
-
-### MUX parent streams and decoded child queues {#mux-parent-streams-and-decoded-child-queues}
-
-See [MUX parent streams and decoded child queues](./reference/protocol-buffers.mdx#mux-parent-streams-and-decoded-child-queues).
-
-### Queue-capacity budgets {#queue-capacity-budgets}
-
-See [Queue-capacity budgets](./reference/protocol-buffers.mdx#queue-capacity-budgets).
-
-### Mux allocation and data flow {#mux-allocation-and-data-flow}
-
-See [Mux allocation and data flow](./reference/protocol-buffers.mdx#mux-allocation-and-data-flow).
-
-### Mux buffer edge cases {#mux-buffer-edge-cases}
-
-See [Mux buffer edge cases](./reference/protocol-buffers.mdx#mux-buffer-edge-cases).
-
-### MUX outgoing parent queues {#mux-outgoing-parent-queues}
-
-See [MUX outgoing parent queues](./reference/protocol-buffers.mdx#mux-outgoing-parent-queues).
-
-### Stream delivery headroom and datagram framing {#stream-delivery-headroom-and-datagram-framing}
-
-See [Stream delivery headroom and datagram framing](./reference/protocol-buffers.mdx#stream-delivery-headroom-and-datagram-framing).
-
-### HTTP receive framing and retention {#http-receive-framing-and-retention}
-
-See [HTTP receive framing and retention](./reference/protocol-buffers.mdx#http-receive-framing-and-retention).
-
-### IPv4 stream codec and batch admission {#ipv4-stream-codec-and-batch-admission}
-
-See [IPv4 stream codec and batch admission](./reference/protocol-buffers.mdx#ipv4-stream-codec-and-batch-admission).
-
-### Encryption and Obfuscator record cores {#encryption-and-obfuscator-record-cores}
-
-See [Encryption and Obfuscator record cores](./reference/protocol-buffers.mdx#encryption-and-obfuscator-record-cores).
-
-### ENet native receive allocations {#enet-native-receive-allocations}
-
-See [ENet native receive allocations](./reference/protocol-buffers.mdx#enet-native-receive-allocations).
-
-### KCP node envelope and retained buffers {#kcp-node-envelope-and-retained-buffers}
-
-See [KCP node envelope and retained buffers](./reference/protocol-buffers.mdx#kcp-node-envelope-and-retained-buffers).
-
-### HttpProxyClient framing and retention {#httpproxyclient-framing-and-retention}
-
-See [HttpProxyClient framing and retention](./reference/protocol-buffers.mdx#httpproxyclient-framing-and-retention).
-
-## lwIP engine and shared buffer storage
-
-See [Device and lwIP buffer storage](./reference/device-buffer-storage.mdx#lwip-engine-and-shared-buffer-storage) for shared allocation budgets, retained pbufs, bridge handoff and TUN/RawSocket writer ownership. Read it together with Parts 4 and 7 when working on these paths.
+and lifetime pattern. UdpOverTcp accepts empty datagrams, while this worked
+example requires a nonempty body.
+
+## Common buffer mistakes {#common-buffer-mistakes}
+
+During review, trace a split header, a coalesced delivery, a refusal and a
+callback that closes the line. Check which bytes were resident, when the
+cursor changed, who owns each remaining buffer, and which pool can release it.
+Test a prepend with only the advertised headroom and an append with no spare
+tailroom. Extra padding or capacity can hide a faulty assumption.
+
+## Specialized buffer representations {#specialized-buffer-representations}
+
+| Area | Reference sections |
+| --- | --- |
+| Pipes | <Anchor id="splice-payloads-ksbufflagsplice" />[Representation](./reference/splice-buffers.mdx#splice-payloads-ksbufflagsplice), <Anchor id="independent-private-bodies" />[private bodies](./reference/splice-buffers.mdx#independent-private-bodies), <Anchor id="conversion-and-partial-reads" />[conversion](./reference/splice-buffers.mdx#conversion-and-partial-reads), <Anchor id="recycling-discard-and-physical-destruction" />[recycling](./reference/splice-buffers.mdx#recycling-discard-and-physical-destruction) |
+| Socket I/O | <Anchor id="mode-selection-and-pipe-backed-reads" />[Read modes](./reference/splice-buffers.mdx#mode-selection-and-pipe-backed-reads), <Anchor id="writing-splice-payloads" />[TCP writes](./reference/splice-buffers.mdx#writing-splice-payloads), <Anchor id="udp-datagram-sending" />[UDP datagrams](./reference/splice-buffers.mdx#udp-datagram-sending) |
+| Queues and streams | <Anchor id="bufferqueue-splice-ownership" />[BufferQueue](./reference/buffer-containers.mdx#bufferqueue-splice-ownership), <Anchor id="bufferstream-representation-inspection-and-extraction-contracts" />[BufferStream](./reference/buffer-containers.mdx#bufferstream-representation-inspection-and-extraction-contracts), <Anchor id="fixed-header-splice-stream" />[splice stream](./reference/buffer-containers.mdx#fixed-header-splice-stream) |
+| Decoders | <Anchor id="staged-buffer-reader" />[Staged reader](./reference/buffer-containers.mdx#staged-buffer-reader), <Anchor id="fixed-header-frame-reader" />[fixed-header frame reader](./reference/buffer-containers.mdx#fixed-header-frame-reader) |
+
+## Protocol buffering reference {#protocol-buffering-reference}
+
+Consult the relevant [protocol contracts](./reference/protocol-buffers.mdx)
+before changing admission, storage or framing.
+
+| Area | Reference sections |
+| --- | --- |
+| Admission | <Anchor id="protocol-storage-and-admitted-batches" />[Default backlog](./reference/protocol-buffers.mdx#default-backlog), [admitted batches](./reference/protocol-buffers.mdx#admitted-batches), <Anchor id="deferred-next-init-input" />[deferred Init](./protocols/headers.mdx#deferred-next-init-input), <Anchor id="tcp-adapter-write-accounting" />[TCP accounting](./protocols/adapters.mdx#tcp-adapter-write-accounting), <Anchor id="stream-delivery-headroom-and-datagram-framing" />[delivery headroom](./protocols/stream-codecs.mdx#stream-delivery-headroom-and-datagram-framing) |
+| Identity and rate limits | <Anchor id="softiplimiter-identity-and-speedlimit-shaping" />[SoftIpLimiter and SpeedLimit](./protocols/limits.mdx#softiplimiter-identity-and-speedlimit-shaping), <Anchor id="usercontroller-retained-payload-and-delivery" />[UserController](./protocols/limits.mdx#usercontroller-retained-payload-and-delivery) |
+| HTTP and TLS | <Anchor id="http-receive-framing-and-retention" />[HTTP](./protocols/http.mdx#http-receive-framing-and-retention), <Anchor id="httpproxyclient-framing-and-retention" />[HttpProxyClient](./protocols/http-proxy.mdx#httpproxyclient-framing-and-retention), [TLS record reservation](./protocols/tls.mdx#record-output-reservation) |
+| Routing and startup | <Anchor id="domainresolver-dns-transport-retention" />[DNS](./protocols/dns.mdx#domainresolver-dns-transport-retention), <Anchor id="client-first-payload-requests" />[first payload](./protocols/proxy-startup.mdx#client-first-payload-requests), <Anchor id="shared-fallback-replay-ownership" />[fallback replay](./protocols/fallback.mdx#shared-fallback-replay-ownership) |
+| Framing | <Anchor id="headerserver-and-keepalive-framing" />[HeaderServer](./protocols/headers.mdx#headerserver-and-keepalive-framing), [KeepAlive](./protocols/keepalive.mdx#framing), <Anchor id="ipv4-stream-codec-and-batch-admission" />[IPv4 stream codec](./protocols/stream-codecs.mdx#ipv4-stream-codec-and-batch-admission), <Anchor id="encryption-and-obfuscator-record-cores" />[Encryption and Obfuscator](./protocols/stream-codecs.mdx#encryption-and-obfuscator-record-cores) |
+| Transports | <Anchor id="raw-quic-carrier-and-retention" />[QUIC](./protocols/quic.mdx#raw-quic-carrier-and-retention), <Anchor id="enet-native-receive-allocations" />[ENet](./protocols/enet.mdx#enet-native-receive-allocations), <Anchor id="kcp-node-envelope-and-retained-buffers" />[KCP](./protocols/kcp.mdx#kcp-node-envelope-and-retained-buffers), <Anchor id="connectionstripe-framing-and-receive-windows" />[ConnectionStripe](./protocols/connection-stripe.mdx#connectionstripe-framing-and-receive-windows) |
+| Paired streams | <Anchor id="halfduplex-setup-and-direct-forwarding" />[HalfDuplex](./protocols/paired-streams.mdx#halfduplex-setup-and-direct-forwarding), <Anchor id="reverse-activation-prefix" />[Reverse](./protocols/paired-streams.mdx#reverse-activation-prefix) |
+| Mux | <Anchor id="mux-parent-streams-and-decoded-child-queues" />[Receive queues](./protocols/mux.mdx#mux-parent-streams-and-decoded-child-queues), <Anchor id="mux-outgoing-parent-queues" />[output queues](./protocols/mux.mdx#mux-outgoing-parent-queues), <Anchor id="queue-capacity-budgets" />[limits](./protocols/mux.mdx#queue-capacity-budgets), <Anchor id="mux-allocation-and-data-flow" />[allocation](./protocols/mux.mdx#mux-allocation-and-data-flow), <Anchor id="mux-buffer-edge-cases" />[edge cases](./protocols/mux.mdx#mux-buffer-edge-cases) |
+| Trojan | <Anchor id="trojanclient-variable-headers-and-opaque-tcp" />[Client headers](./protocols/trojan.mdx#trojanclient-variable-headers-and-opaque-tcp), <Anchor id="trojanserver-request-inspection-and-retained-wire-bytes" />[server requests](./protocols/trojan.mdx#trojanserver-request-inspection-and-retained-wire-bytes) |
+| VLESS | <Anchor id="vlessclient-response-transition-and-udp-framing" />[Client response](./protocols/vless.mdx#vlessclient-response-transition-and-udp-framing), <Anchor id="vlessserver-request-inspection-and-replay" />[server replay](./protocols/vless.mdx#vlessserver-request-inspection-and-replay) |
+| VMess | <Anchor id="vmesscommon-and-vmessclient-ordinary-records" />[Shared and client records](./protocols/vmess.mdx#vmesscommon-and-vmessclient-ordinary-records), <Anchor id="vmessserver-ordinary-records-and-bounded-retention" />[server records](./protocols/vmess.mdx#vmessserver-ordinary-records-and-bounded-retention) |
+
+## lwIP engine and shared buffer storage {#lwip-engine-and-shared-buffer-storage}
+
+See [device and lwIP storage](./reference/device-buffer-storage.mdx)
+for shared allocation budgets, retained pbufs, bridge handoff and TUN or
+RawSocket writer ownership. Read those contracts with
+[Part 4](./part4-packet-tunnels.mdx) and [Part 7](./part7-shutdown-and-signals.mdx).
 
 ---
 

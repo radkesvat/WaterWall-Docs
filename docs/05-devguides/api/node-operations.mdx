@@ -11,21 +11,20 @@ Sync note: Keep synchronized with the Persian node API implementation guide.
 
 # Implementing node API operations
 
-A node exposes an API by registering named operations. APIServer authenticates
-and authorizes the envelope, resolves the target, and dispatches the decoded
-body to its registered handler. The target owns its body schema and behavior.
-Adding an operation does not add a tunnel-chain link or require a new APIClient
-node.
+## Registered external node operations {#registered-external-node-operations}
 
-Read [Part 1](../doc1.mdx) for the runtime and worker model,
-[Part 5's API boundary contracts](../part5-tunnel-anatomy.mdx#apiserver-and-public-operation-boundaries)
-for bounded handlers, and
-[Part 7's API lifecycle contracts](../part7-shutdown-and-signals.mdx#registered-api-admission-and-detached-jobs)
-for shutdown. This page connects those contracts to the implementation entry
-points; it does not replace them. Client-facing bytes are defined by the
-[API protocol](./protocol.mdx).
+A node exposes a named operation by registering a descriptor. APIServer
+authenticates each envelope, resolves the target, checks the exact permission
+and dispatches the decoded body. The target owns that body's schema and behavior.
+Registration requires no new chain link or APIClient node. The registry lives
+outside the public node and tunnel layouts and the external-node ABI.
 
-## Source map
+Use the [API protocol](./protocol.mdx) for client-facing bytes, the
+[worker model](../runtime/workers.mdx) to choose an execution context, and
+[gateway sessions and dispatch](./gateway.mdx) for the transport, budget and
+shutdown contracts.
+
+## Source map {#source-map}
 
 Paths below are relative to the WaterWall source repository.
 
@@ -35,17 +34,15 @@ Paths below are relative to the WaterWall source repository.
 | `ww/api/dispatcher.h` and `dispatcher.c` | Reserved detached jobs, selected-worker execution, and owner-worker completion. |
 | `ww/managers/node_manager.c` | Public target resolution, startup freeze, and global admission closure. |
 | `tunnels/APIServer/` | Envelope parsing, operator authentication/permissions, framing, limits, and session delivery. |
-| `tunnels/AuthenticationClient/instance/api.c` | Existing status operation confined to worker 0. |
-| `tunnels/AuthenticationServer/instance/api.c`, `api/`, and `common/` | Existing calling-worker operations with separate parsing, snapshots/transactions, and rendering. |
+| `tunnels/AuthenticationClient/instance/api.c` | Status operation confined to worker 0. |
+| `tunnels/AuthenticationServer/instance/api.c`, `api/`, and `common/` | Calling-worker operations with separate parsing, snapshots/transactions, and rendering. |
 
-Use the real implementations as examples and check them against the contracts.
-The historical `TunnelApi` callback does not automatically register a public
-operation.
+Check each example against its callers. A `TunnelApi` callback alone does not
+register a public operation.
 
-## Register an immutable operation table
+## Register an immutable operation table {#register-an-immutable-operation-table}
 
-The following descriptor shape illustrates registration; `exampleStatus` is the
-node's own handler:
+This example registers the node's own `exampleStatus` handler during construction.
 
 ```c
 static const node_api_operation_t operations[] = {
@@ -60,12 +57,15 @@ static const node_api_operation_t operations[] = {
     },
 };
 
-bool registered = nodeApiRegister(t, operations, sizeof(operations) / sizeof(operations[0]));
+if (! nodeApiRegister(t, operations, sizeof(operations) / sizeof(operations[0])))
+{
+    goto fail;  // Release the partially constructed node.
+}
 ```
 
-Register during startup after constructing the state the handler needs, and
-handle registration failure through the node's existing construction cleanup.
-Existing authentication nodes register in `instance/create.c`. Operation names
+Register during startup after constructing the state the handler needs.
+Handle refusal through the node's construction cleanup. Authentication nodes
+register in `instance/create.c`. Operation names
 must be unique within the table, nonempty, and at most 64 bytes; request and
 response content types are nonempty and at most 128 bytes. Handler, encoding,
 and execution policy must be valid. A node cannot register a second table over
@@ -74,15 +74,17 @@ an existing registration.
 The registry borrows the descriptors and their strings. Keep them immutable and
 alive until `nodeApiUnregister(t)`, including during startup rollback. Static
 tables are convenient. NodeManager prepares configurations and freezes the
-registry before starting normal operation; registration is not a runtime update
-mechanism. Unregister before freeing the target after its callbacks have settled.
+registry before starting normal operation.
+Unregister after callbacks settle and before freeing the target or unloading
+its library. Cover normal destruction, startup rollback and rejection of the
+callback table.
 
 `read_only` is descriptive metadata; the dispatcher does not use it to enforce
 permissions, rollback or retry safety. Every public
 operation still needs an exact APIServer configuration/node/operation permission.
 Mark mutations writable and document their permission separately where needed.
 
-## Choose the event worker
+## Choose the event worker {#choose-the-event-worker}
 
 | Execution policy | Use |
 | --- | --- |
@@ -93,13 +95,14 @@ AuthenticationServer uses calling-worker execution and explicit locks.
 AuthenticationClient status selects worker 0 and follows its existing local
 state ownership. A handler always runs synchronously on the chosen event worker,
 even though dispatch and completion use queued jobs. It must return a complete
-result; the handler signature provides no asynchronous completion callback.
+result. The signature has no asynchronous completion callback. Never block
+on network I/O or wait for another worker.
 
 Use checked worker helpers, such as `getCurrentWorkerBufferPool()`, in that
 established context. Do not use a raw worker ID to borrow another worker's pool.
-See [Choosing a Worker-Context Helper](../doc1.mdx#choosing-a-worker-context-helper).
+See [Choosing a Worker-Context Helper](../runtime/workers.mdx#choosing-a-worker-context-helper).
 
-## Handler inputs, context, and result ownership
+## Handler inputs, context, and result ownership {#handler-inputs-context-and-result-ownership}
 
 ```c
 api_result_t exampleStatus(tunnel_t *target, sbuf_t *message,
@@ -137,7 +140,7 @@ UTF-8 with no NUL; choose `kNodeApiEncodingBase64` for arbitrary binary bytes.
 Return raw body bytes in either case: the gateway performs envelope escaping or
 base64 encoding. Do not return an already framed gateway response.
 
-## Bound parsing and work before touching shared state
+## Bound parsing and work before touching shared state {#bound-parsing-and-work-before-touching-shared-state}
 
 The gateway validates only its outer envelope. Define and document the node's
 own accepted fields, types, numeric representation, body size, nesting, and
@@ -147,63 +150,46 @@ unbounded tree without emitting host-configuration diagnostics for network input
 Use `configLexicalCheckEncodingQuiet()` for runtime encoding checks. Configuration,
 startup and import paths retain diagnostic parsing. Preserve exact input bytes where the operation requires them.
 
-Calculate allocation charges and overlapping lifetimes before allocating:
-parsed trees, owned preparation, snapshots, temporary scratch, index growth
-where applicable, and the actual result-pool allocation. A small logical body
-can occupy a larger pool tier; `bufferpoolQueryBestFit()` supplies its real
-charge. Checked arithmetic and bounded scans keep external sizes from becoming
+Before allocating, calculate peak charges across parsed trees, prepared values,
+snapshots, temporary scratch, index growth and the actual result-pool allocation.
+A small logical body can occupy a larger pool tier. `bufferpoolQueryBestFit()`
+supplies its real charge. Checked arithmetic and bounded scans keep external sizes from becoming
 overflow or unbounded work. The dispatcher accounts separately for its detached
 request storage and request buffer.
 
 Check deadlines around bounded phases and before an irreversible mutation.
 The dispatcher checks admission and deadline before invoking a handler and
 checks deadline again at delivery, but it cannot preempt a synchronous handler.
-A declared timeout is therefore not permission to block the event worker
-indefinitely or ignore working allowances. Expected budget/geometry/I/O
-refusals remain ordinary errors; heap OOM follows the project's fatal policy.
+Bound the work even when a timeout is configured. Budget, geometry and I/O
+refusals remain ordinary errors. Heap OOM follows the
+[fatal allocation policy](../part5-tunnel-anatomy.mdx#heap-allocation-failure).
 
 For shared reads, copy only permitted owned values under the established lock
 order and render after unlocking. The AuthenticationServer read APIs use
 nonblocking acquisition and return `busy` on contention. Public views must not
 serialize credential-bearing persistence objects and then try to redact them.
 
-For writes, define a finite precommit boundary: validate and prepare, acquire
-the required locks, check conflicts and uniqueness, and admit/render the success
-acknowledgement before publishing state. The existing authentication mutations
-then perform a nonfailing commit and return that exact transaction's ACK. They
-do not take a fresh snapshot, return a postcommit deadline failure, or roll back
-because the client disconnected. Their detailed account/index/revision rules
-remain in [Part 5](../part5-tunnel-anatomy.mdx#apiserver-and-public-operation-boundaries)
-and the [AuthenticationServer reference](../../02-noderefs/AuthenticationServer.mdx#management-api).
+For writes, validate and prepare, acquire the required locks, check conflicts
+and uniqueness, then reserve and render the success acknowledgement before
+publishing state. [AuthenticationServer transactions](../protocols/account-operations.mdx#commit)
+use a nonfailing commit and return that exact acknowledgement. They cannot
+take a fresh snapshot, return a postcommit deadline failure or roll back
+because the client disconnected. Document the guarantees of each operation in
+the [node reference](../../02-noderefs/AuthenticationServer.mdx#management-api).
 
-## Reuse dispatch and shutdown ownership
+## Reuse dispatch and shutdown ownership {#reuse-dispatch-and-shutdown-ownership}
 
-An ordinary node-operation implementation does not need its own job queue.
-APIServer uses `nodeApiJobCreate()` to copy request/principal bytes and reserve
-working/result capacity. Jobs carry stable session/request tokens instead of a
-line or an owner-local session pointer. `nodeApiJobSubmit()` always queues,
-including same-worker execution; submission refusal can settle cleanup inline.
+Use the [gateway's detached jobs](./gateway.mdx#dispatch) for dispatch and
+completion. The handler only owns its request and result buffers during the
+call. Session lookup, reply delivery and job cancellation belong to the gateway.
+Keep target state and descriptors alive through
+[quiescence and drain](./gateway.mdx#registered-api-admission-and-detached-jobs).
 
-Completion runs on the connection owner's event worker. Only that worker
-resolves a still-live session and sends its result. A timed-out or disconnected
-session can abandon a job while its handler is running; the job stays charged
-until execution settles. Cancellation can release synchronized job ownership
-but cannot access owner-only session state or send replacement callbacks.
+A timeout or abandoned completion can conceal a committed mutation. Document
+[recovery after uncertain replies](./protocol.mdx#writes-and-uncertain-replies).
+The outer request ID only correlates the reply.
 
-NodeManager closes global API admission before target quiesce hooks. Queued
-jobs check admission before execution; jobs rejected after closure cannot
-mutate. Already-admitted bounded handlers finish before their selected worker
-quiesces. Registry, target, pool, and domain storage must outlive every reachable
-job and completion. Preserve the full
-[Part 7 shutdown sequence](../part7-shutdown-and-signals.mdx#registered-api-admission-and-detached-jobs)
-instead of adding a separate operation-specific shutdown mechanism.
-
-Delivery is separate from commitment. A gateway timeout or abandoned completion
-can conceal a successful mutation. Document operation-specific recovery and
-never infer a rollback from missing delivery; outer request IDs are correlation
-labels, not replay records.
-
-## Organize and verify the operation
+## Organize and verify the operation {#organize-and-verify-the-operation}
 
 Keep node-specific handlers and registration in `instance/api.c`. An operation
 shared by several nodes may keep its implementation and registration in a common

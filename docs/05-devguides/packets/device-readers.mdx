@@ -1,0 +1,219 @@
+---
+sidebar_position: 1
+title: "Device readers and queue sizing"
+description: "Device handles, TUN receive and dispatch, native queue sizing, and retry after capacity refusal."
+---
+
+# Device readers and queue sizing
+
+Start with [packet-side Init](../part4-packet-tunnels.mdx#packet-line-initialization).
+For receive policy see [worker selection](./packet-affinity.mdx), [fragments](./fragmentation.mdx)
+and [checksum and segmentation offload](./checksum-and-offload.mdx).
+[Linux capture](./linux-capture.mdx) and [native writers](./device-writers.mdx)
+have independent ownership rules.
+
+## Device implementation boundaries {#device-implementation-boundaries}
+
+Raw and capture handles are opaque. Production callers use the public lifecycle,
+write, and status APIs. Backend layouts belong to private headers. A status load
+requires a live handle and supplies no lifetime reference. Capture's status
+accessor preserves the relaxed `up` publication used during startup and stop.
+Receive callbacks consume buffers on the selected event worker. A successful raw
+write transfers buffer ownership to the queue. Refusal leaves it with the caller.
+Stop requests do not join threads or authorize destruction.
+
+### Source map {#source-map}
+
+Start in `ww/devices/tun/`, `ww/devices/capture/` and their shared parent directory.
+
+Linux TUN keeps lifecycle/open/rollback coordination in `tun_linux.c`, worker
+receive and GSO adaptation in `tun_linux_reader.c`, native writes in
+`tun_linux_io.c`, fixed multiqueue setup in `tun_linux_queues.c`, and
+interface/route/DNS configuration in `tun_linux_config.c`. Capture keeps lifecycle coordination in
+`capture_linux.c`, reader and residual drain work in `capture_linux_io.c`,
+Netlink parsing/transactions/verdicts in `capture_linux_nfqueue.c`, and firewall
+identities, command supervision and reconciliation in `capture_linux_rules.c`.
+Linux capture worker-steering predicates live in `capture_linux_steering.c`.
+They use flow ports to select a receive queue, not to exclude TCP ports from
+capture.
+These are private implementation boundaries, not interchangeable device backends.
+
+`device_fragment_policy.h` defines only the policy enum. Pure packet hashing is
+provided by `device_flow_hash.h`. Worker reduction and posting remain in
+`device_flow_affinity.h`. Checksum provenance and validity helpers live in
+`device_packet_checksum.h`. Their callers retain their distinct trust and repair
+policies. Hash values, fragment keys and packet-admission rules do not depend on
+this source organization.
+
+### TUN packet alignment {#tun-alignment}
+
+TunDevice makes a best-effort attempt to place the first byte of each received IP
+packet on a 32-byte boundary, independently of GSO and trusted-checksum mode.
+Ordinary reads and Wintun copies use the aligned start of a padded buffer. Linux
+receives virtio metadata before that start, in reserved headroom. Darwin receives
+the utun family word separately with `readv()`. These layouts preserve the
+onward chain's padding without inserting bytes into the IP packet.
+
+This placement preference is not a negotiated capability or an input requirement
+for other nodes. A path that cannot preserve it may still deliver a valid packet.
+Consumers must not infer alignment from the source node or checksum trust flags.
+Check the actual address before using aligned accesses. Other packet carriers,
+header removal and cursor shifts can change alignment, and an aligned IP header
+does not imply an aligned TCP/UDP payload. Existing alignment checks and copy
+fallbacks remain necessary where their own operations require them.
+
+## Worker-owned TUN receive {#worker-owned-tun-receive}
+
+Linux and Windows TUN receive runs on ordinary event workers, without a dedicated
+application reader thread. Each native receive source has exactly one owner.
+Linux installs a nonblocking readiness watcher through a worker message queued
+behind packet Init. Poller creation/registration refusal propagates through
+`wioAdd()` without publishing an active watcher. Windows uses a one-shot Wintun read-event wait whose foreign
+callback only posts a coalesced notification to worker 0. Windows workers copy
+and release ring packets before forwarding ordinary buffers. An empty ring
+rearms the native wait. A budget-limited drain queues a continuation. Windows
+callbacks admit at most 128 received records or 256 KiB, counting discarded
+records too. Linux callbacks attempt at most 256 reads and stop after 256 KiB.
+A single native record can exceed the remaining byte quantum.
+
+### Multiqueue startup {#multiqueue-startup}
+
+TunDevice's boolean `multi-queue` setting defaults to `true`. In that mode a
+newly created Linux device attempts one queue per event worker. All queues and
+fixed eBPF steering must be established before interface activation. Unsupported
+multiqueue/steering or refused extra-queue setup leaves one queue owned by worker
+0. Extra descriptors are closed before publication. Existing legacy interfaces
+keep the single-queue attachment path. Queue count and steering stay fixed through
+a run. There is no automatic live queue migration. Queue mode is independent of
+checksum/GSO framing, and startup logs both choices. With `multi-queue: false`,
+Linux skips `IFF_MULTI_QUEUE`, eBPF steering and extra queue attachment, and uses
+one queue owned by worker 0. The configured processing worker count remains
+unchanged. Complete native TCP/UDP flows retain per-flow receive locality across
+those workers, while opaque IPv4 follows the resolved `opaque-flow-mode`. Consumers still establish any
+required ownership at their own processing boundary. Native writes use the same resulting
+queue set. Invalid types, including `null`, are rejected at node construction.
+Other platforms accept the boolean and retain their existing receive arrangement.
+
+The [receive steering policy](./packet-affinity.mdx#receive-steering)
+covers visible TCP/UDP, opaque IPv4 and fragments. [Windows, macOS and BSD
+dispatch](../reference/device-buffer-storage.mdx#external-reader-admission)
+uses the same complete-packet policy with a different overflow rule.
+
+### Linux grouping and capacity retry {#capacity-retry}
+
+All Linux TUN readers share one set of destination FIFOs and a budget of 512
+packet slots and 8 MiB of buffer allocation charge. Within one receive callback,
+the reader groups consecutive ordinary packets for the same worker into one FIFO
+message, up to 32 packets. It reads each native record separately. A destination
+change, a fragment result, or a checksum/GSO work item ends the current group.
+The reader flushes a partial group when it reaches its read limit or the device
+has no more data ready. A single packet can therefore leave in the same callback.
+Even a staged or discarded fragment with no output ends a group. Released
+fragments keep their selected worker and precede the packet that released them.
+After each bounded drain, an inactive lifecycle or closed reader generation
+removes native read interest. Owner quiescence detaches the watcher.
+Nonblocking `deviceReaderSessionTryPost()` retains the whole input batch only on capacity
+refusal. Every other result transfers the submitted buffers. If the group
+cannot reserve its credits, the reader retries one packet at a time in order.
+The first single-packet capacity refusal leaves the pending suffix and its selected worker
+with the reader. A reader publishes its waiting flag before attempting admission,
+disables read interest while waiting, and resumes from a coalesced capacity
+notification. It must never call
+the legacy blocking admission path. Notification admission is independently
+closed and quiesced before its device context is reclaimed.
+
+### Same-worker burst scope {#receive-burst}
+
+A Linux reader may open a synchronous receive-burst scope on its admitted current worker. A newly
+claimed same-worker FIFO accumulates input without posting a wake, then drains
+one bounded quantum when the scope ends, before the read callback returns.
+An existing scheduled token retains its ownership. Tokens claimed by foreign
+producers or outside a successful scope use the ordinary queued path. Foreign
+appends can join an already locally claimed token. New work never
+overtakes a scheduled FIFO head or unfinished GSO work.
+
+`deviceReaderSessionTryBeginBurst()` requires an enabled worker FIFO and returns
+false outside the supplied worker's admitted normal callback. The caller keeps
+a live session reference, never nests scopes for the same queue, and calls
+`deviceReaderSessionEndBurst()` on every successful scope before yielding,
+including capacity refusal, read failure and closure. End clears the scope before
+delivery callbacks. Unfinished work keeps its queued continuation and token
+reference. The native reader's generation gate remains held through End.
+
+### Per-queue staging bounds {#tun-staging}
+
+The shared Linux fragment table uses its mutex and device-wide entry,
+range and storage limits. Its assembly and discard paths use detached allocations
+with finalized padding, never another worker's pool. Released fragment pointers
+belong to the caller's result array and survive subsequent offers. Other devices
+retain their exclusively owned reader-pool mode. Each Linux TUN queue owns its
+receive scratch and can retain one ordinary group plus the result of the next
+record that ended it, including up to 17 packets from a fragment release. Each
+ordinary group fits the session's message, packet and allocation limits and the
+worker's delivery byte quantum. These reader allocations are separate from the
+shared queued-work and fragment-storage budgets. See [capture staging](./linux-capture.mdx#linux-capture-receive-batching) and
+[device receive storage](../reference/device-buffer-storage.mdx#device-receive-dispatch-storage)
+for the corresponding limits.
+
+## Startup kernel queue sizing {#startup-kernel-queue-sizing}
+
+TunDevice and RawSocket expose `kernel-queue-tune`, a strict boolean defaulting
+to `true` on Linux and `false` elsewhere. Other platforms accept valid settings
+without changing their queues. Numeric overrides are optional whole numbers in
+`1..INT_MAX`. Omission selects automatic sizing, while zero, negatives, fractions,
+strings, booleans and null are invalid. Validate settings even when tuning or
+capture is disabled and on non-Linux platforms.
+
+Tuning uses the final active queue count after fallback and never lowers a larger
+existing allowance. TunDevice's `kernel-queue-length` is packets **per queue**.
+RawSocket's `kernel-queue-packets` and `kernel-receive-buffer` are device-wide
+totals divided over active queues. The latter is requested `SO_RCVBUF` bytes.
+Each explicit value replaces its corresponding automatic target. Explicit values
+and larger existing allowances are not constrained by the automatic caps.
+
+| Configured RAM profile | TUN packets per queue | Capture preferred packets per queue | Capture preferred receive-buffer request per queue |
+| --- | ---: | ---: | ---: |
+| S1 / S2 | 1,024 | 1,024 | 1 MiB |
+| M1 (`client`) | 2,048 | 2,048 | 2 MiB |
+| M2 (`client-larger`) | 4,096 | 2,048 | 2 MiB |
+| L1 / L2 (`server`) | 8,192 | 4,096 | 4 MiB |
+
+For `N` active queues, TUN's automatic target is
+`min(profile_target, 131072 / N)`. Capture retains device-wide baseline totals
+of 65,536 packets and 64 MiB of requested receive buffering. Its automatic
+per-queue target for each resource is
+`max(baseline_total / N, min(profile_preferred, automatic_total_cap / N))`, with
+automatic total caps of 131,072 packets and 128 MiB. An explicit total selects
+`max(baseline_total / N, override_total / N)`. Division is integer division.
+These are startup sizing policies based on the configured RAM profile, not host
+RAM detection or runtime load adaptation. Each device has separate allowances.
+
+With tuning disabled, leave TUN's existing queue length unchanged and retain
+Capture's baseline setup, ignoring valid overrides. Tuning is independent of
+Capture's `skip-sysctl` and core `misc.tcp-tune`. It adds no global sysctl writes.
+The userspace receive FIFO and its 512-packet / 8 MiB allocation-charge budget,
+callback quanta and output backlogs remain separate from kernel queue sizing.
+
+### Confirming applied limits {#queue-readback}
+
+If tuning or a query fails, warn and retain otherwise usable queues.
+An unavailable old TUN value must not cause an unchecked reduction. Startup logs
+must also run when tuning is disabled and report the actual queue count and
+`auto`/`override`/`disabled` source. TUN reports old, requested and read-back
+`txqueuelen`, marking unavailable values. Capture reports ACK-confirmed NFQUEUE
+limits, marking unconfirmed limits unknown, plus requested and read-back
+`SO_RCVBUF`. Linux doubles `SO_RCVBUF` bookkeeping values, and host socket caps
+can reduce the request. Neither the requested byte total nor packet count is
+actual RSS or a packet-payload byte budget. Increased depth can absorb bursts
+while adding latency and memory use. It does not establish a throughput gain.
+Before increasing `SO_RCVBUF`, apply the request to a disposable socket in the
+same network namespace and read back its effective buffer. Preserve the current
+queue buffer unless that probe confirms an increase. The probe must be closed
+on every result. This avoids relying on a host sysctl file being exposed in the
+namespace and does not authorize a sysctl change or `SO_RCVBUFFORCE`.
+
+**Focused tests**
+
+- `waterwall.tun_linux_queues_unit` checks the queue setup and fallback.
+- `waterwall.tun_linux_message_lifetime_unit` checks the reader and handoff through capacity retry.
+- `waterwall.device_reader_session_unit` covers session admission and cancellation.

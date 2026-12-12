@@ -1,0 +1,361 @@
+---
+sidebar_position: 5
+title: "Linux capture and packet delivery"
+description: "NFQUEUE receive, queue selection, admission, verdict ordering, batching and cleanup."
+---
+
+# Linux capture and packet delivery
+
+The reader owns each packet until the kernel verdict settles. Follow
+`ww/devices/capture/capture_linux_io.c` for publication,
+`capture_linux_nfqueue.c` for verdicts and `capture_linux_rules.c` for rule
+ownership. [Shutdown](./shutdown.mdx#linux-capture) explains the handoff to
+the lifecycle coordinator.
+
+## Worker-owned Linux capture receive {#worker-owned-linux-capture-receive}
+
+RawSocket's Linux input uses NFQUEUE, with no dedicated application reader
+thread. `multi-queue` defaults to `true`. Capture prepares one independently
+bound Netlink socket/queue per event worker and installs fixed classic BPF
+predicates through iptables. A refused extra queue or steering installation
+falls back to a single queue owned by worker 0 only after partial owned rules
+have been removed and residual packets settled. Incomplete cleanup fails startup.
+`multi-queue: false` skips extra queues and steering. The configured processing
+worker count remains unchanged in either mode. Windows accepts the setting and
+retains its existing capture reader.
+
+Unfragmented IPv4 TCP/UDP records with four transport bytes use the common32
+symmetric endpoint hash, matching TUN and consumer affinity for an unchanged
+tuple. All fragments, including fragment zero, and short TCP/UDP records use the
+common address/protocol fallback. Ordinary opaque IPv4 uses the effective mode
+in the [opaque mode table](./packet-affinity.mdx#opaque-flow-mode). Prefix and peer are deterministic and install only flow rules.
+Only spread adds a root opaque cBPF guard feeding a separate chain of
+cascading iptables `statistic --mode random` rules. For N queues, conditional probabilities are
+`1/N`, `1/(N-1)` and so on, with an unconditional final queue. Queues have
+approximately the same share, without exact counts or order. There is no shared
+nth-selection counter. Each complete inline cBPF predicate must fit the
+64-instruction xt_bpf limit, including bounds, fragment handling and lane reduction.
+
+IPv4 header and declared-length bounds are checked before reading ports/prefix.
+Steering does not validate transport contents or checksums. Invalid IPv4 shapes
+retain queue zero for downstream admission checks. With multiple queues, complete
+packets continue on their reader worker. One receive queue applies the effective
+software policy to complete packets before dispatch. Preserved fragments retain
+the shared fragment association and reassembled packets keep the ordinary reader
+placement policy. Native or decoded transport ownership remains the consumer's
+responsibility. A stateless opaque relay that wants packet-level parallelism
+must explicitly select spread.
+
+### Queue selection and rule placement {#queue-selection}
+
+The active receive queue count Q determines rule placement. With one queue, each
+source range has one direct NFQUEUE rule in `raw PREROUTING`, including when
+multiple workers process packets from that queue. Multiple queues share one
+balanced selector tree per device across its guarded source-range entries. An
+internal node for `[lo, hi)` splits at `lo + (hi - lo) / 2` and tests whether the
+unchanged receive `H32 % Q` is at least that global split. Every predicate uses
+the total active Q. Subtree widths and raw hash bits are not substitutes. Invalid
+input returns false and follows lower branches to lane zero. Actual leaves use
+the allocated queue IDs, independent of logical lane numbers.
+
+The tree has Q-1 internal chains. Each node has two ordered rules, a conditional
+upper action followed by an unconditional lower action, installed with append.
+A deterministic packet visits at most `ceil(log2(Q))` threshold predicates.
+Private child actions use goto. Only leaves jump to NFQUEUE with queue bypass.
+Spread adds one root guard, one dedicated opaque chain and Q distribution rules
+in descending lane order. Its unconditional lane-zero rule stays inside that
+opaque chain. Deterministic eligible packets cannot fall through into random
+routing, and accepted or bypassed packets cannot fall into a sibling queue.
+
+Every path into an owned selector or opaque-distribution chain is dominated by
+an entry rule enforcing the complete source/local-destination/protocol capture
+predicate. Internal rules perform selection only. Chain names, rule identities
+and their ownership ledger are bounded and allocated before mutations. Fixed
+queue identities and effective opaque mode remain stable throughout an active
+generation. Incomplete graph cleanup fails startup and blocks single-queue
+fallback. Spread can reorder packets before consumer admission, and consumer
+affinity cannot restore that earlier order. Stable-key single-reader input
+retains its per-worker FIFO.
+
+### Verdict deadline and dispatch limits {#verdict-deadline}
+
+Each worker performs a bounded native drain (256 receive/verdict steps or
+256 KiB) and yields. Receive, verdict sends, dispatch admission and retry paths
+never block the loop. A packet stays private until its NF_DROP verdict succeeds.
+Verdict backpressure retains the exact packet/id, enables writable readiness and
+has an absolute 250 ms deadline. Interrupted primitives yield through a queued
+continuation. Shutdown can change an unsent DROP to ACCEPT. An accepted packet
+must never also be published through RawSocket.
+
+Worker queues share one 512-packet / 8 MiB allocation-charge dispatch budget and
+one synchronized fragment table with detached storage. Each reader can retain
+its bounded prefetched receive batch, one fragment-release result of at most
+17 packets, and one ordinary collector of at most 32 packets. Moving a pointer
+between these private inventories transfers its ownership. It does not duplicate
+the packet. Capacity refusal disables native read interest and resumes from
+coalesced credit notifications. Only accepted FIFO work consumes the shared
+dispatch reservation. See [receive batching](#linux-capture-receive-batching)
+for collection and retry bounds.
+
+The baseline kernel allowances of 65,536 packets and 64 MiB of requested receive
+buffering are divided over the active queue set. Startup kernel queue tuning can
+increase them under the [kernel sizing policy](./device-readers.mdx#startup-kernel-queue-sizing). Kernel socket limits can reduce the actual
+buffer allowance.
+
+### Startup and teardown ownership {#capture-coordinator}
+
+Before capture activation, and after owner watchers have detached, the lifecycle
+coordinator alone services inactive queues with NF_ACCEPT. Supervised firewall
+commands invoke bounded nonblocking progress callbacks during normal waits and
+failure cleanup. Every Capture generation is registered, so waiting for one
+device or another component also services other eligible Capture queues.
+After capture activates, service while workers remain behind their startup gate
+uses NF_DROP and queues detached packets through the bounded session FIFO.
+Normal worker activation is queued behind packet Init. The kernel queues and
+session FIFO buffer traffic during that ownership handoff. See
+[coordinator progress](./shutdown.mdx#command-progress).
+
+## Linux capture packet validation {#linux-capture-packet-validation}
+
+Linux NFQUEUE capture must preserve deliberately invalid IPv4/TCP/UDP checksums
+and opaque transport bytes, including XORed headers, unusual TCP flags, invalid
+TCP data offsets, and inconsistent UDP lengths. Transport interpretation belongs
+to the receiving tunnel. The capture boundary requires a complete IPv4 packet with
+at least 20 bytes, version 4, a bounded IHL, and an IPv4 total length matching the
+captured payload. Netlink envelope/attribute bounds, kernel sender verification,
+packet IDs, actual truncation detection, and the 1,500-byte capture limit remain
+enforced. Truncation/oversize logging counts only those size failures. Malformed
+Netlink messages or invalid basic IPv4 structure use a separate diagnostic.
+
+Only explicit `NFQA_SKB_CSUMNOTREADY` metadata authorizes checksum completion.
+For an unfragmented packet, capture attempts to finish this pending kernel work
+when its headers can be interpreted safely. If completion cannot be performed,
+the bytes remain unchanged and capture still admits the packet. Without that
+metadata, capture neither validates nor rewrites checksums. Fragments are not
+normalized here. The selected shared fragment policy validates them and may stage, reassemble, or
+reject them. Windows capture retains its
+checksum-provenance validation policy.
+
+### Windows capture differences {#windows-capture}
+
+Windows capture keeps the 1,500-byte receive limit. WinDivert's
+`ERROR_INSUFFICIENT_BUFFER` means that one captured packet was truncated. Recycle
+the reader buffer, emit a rate-limited warning and continue while capture remains
+active. Never publish the truncated bytes or fail the device for this packet-local
+outcome. Other terminal receive errors retain the existing device-failure and
+shutdown path.
+
+## Linux capture receive batching {#linux-capture-receive-batching}
+
+Each worker-owned NFQUEUE socket uses nonblocking `recvmmsg()` with up to 256
+separate packet buffers. It collects only available datagrams and never waits
+for a batch to fill. Queue-local descriptor arrays and unused buffers are reused.
+The per-queue capacity is the smaller of 256 and its share of an 8 MiB prepared
+buffer allowance, using the pool's queried allocation charge. At least one buffer
+per queue remains available even when that existing baseline exceeds the share.
+This allowance excludes descriptor metadata, pool caches, session FIFO storage
+and the fragment table, which retain their separate bounds.
+
+A newly bound empty queue receives an acknowledged cumulative-verdict capability
+probe before capture rules are installed. A supported queue can settle a received
+FIFO prefix with `NFQNL_MSG_VERDICT_BATCH`, using its last wire packet ID, including
+across ID wraparound. This path requires consecutive IDs modulo 32 bits. Gaps use
+explicit verdicts to avoid ambiguous signed sequence comparisons after lost
+notifications. Unsupported queues use nonblocking `sendmmsg()` with explicit
+per-packet verdicts. A batch containing an unrecoverable envelope error uses
+explicit IDs for its remaining known verdict obligations before reporting failure.
+Never read a newer batch while any record in the current batch remains unsettled.
+
+### Stale verdicts and partial sends {#stale-verdicts}
+
+Treat kernel error replies separately from captured packet messages. A complete,
+validated `NLMSG_ERROR` with `-ENOENT` for `NFQNL_MSG_VERDICT` or
+`NFQNL_MSG_VERDICT_BATCH` yields `kNetfilterPacketStaleVerdict`. The kernel no
+longer has a matching queued packet or prefix to settle. Validate the sender,
+outer envelope, embedded request header, echoed payload or capped reply, and
+any extended ACK attribute boundaries before allowing that recovery. No packet
+ID is fabricated, no new verdict is owed, and no buffer is published. Both
+scalar and batched receives consume these replies within their work bounds,
+including the coordinator's residual drain budget. Mixed batches retain the
+verdict obligations and receive order of the actual packets. Other valid
+negative error replies retain their kernel errno. Invalid control envelopes
+fail rather than being classified as stale. Count rejected verdict messages
+separately from packet discard counts and rate-limit the warning per queue.
+
+Only a successfully sent DROP permits publication of that packet's buffer.
+Partial verdict sends retain their unsent suffix in order. FIFO capacity refusal
+suspends new native reads and retains bounded batch state until capacity returns.
+Pending verdicts must progress before FIFO admission, independently of delivery
+credits. Native `EAGAIN` may defer their suffix while the committed prefix publishes.
+Writable readiness and the absolute verdict deadline remain active even when the
+FIFO is full. Settled or failed verdict I/O cancels its timer rather than repeatedly
+rearming an expired deadline during a delivery stall.
+Each receive callback prepares at most 256 received records or 256 KiB of captured
+input, allowing the final record to cross the byte boundary. It also bounds
+native-call attempts separately.
+A prefetched suffix continues through a worker message without requiring a new
+socket-readiness event. Fragment classification and publication preserve receive
+order. Each packet still follows ordinary packet-line buffer ownership.
+
+### Capture worker-message collection {#capture-worker-message-collection}
+
+Within one prefetched native batch, Linux Capture collects contiguous ordinary
+ready packets for one destination WID into a single device FIFO message. Each
+packet has already committed its NF_DROP verdict, completed fragment
+classification, and selected its destination once. That destination survives
+capacity retries. A target sequence A, A, B, B, A produces separate groups
+A/A, B/B, and A. Collection does not regroup later packets around intervening
+destinations.
+
+The private collector and session message capacity are 32 packets. The session
+fixes its message geometry before the first message-pool allocation and keeps it
+across restart. Every submitted prefix also fits the configured packet limit,
+the sum of real buffer allocation charges, and the shared worker delivery byte
+quantum. A packet larger than the byte quantum uses the existing singleton
+progress exception. Smaller configured budgets shorten the group rather than
+leaving a permanently inadmissible batch at the FIFO head.
+
+### Group boundaries and fragment barriers {#fragment-barriers}
+
+Flush the collector before a destination change, a static bound, a fragment
+barrier, or the end of the prefetched batch. Also flush on a nonfatal native
+yield or callback packet/byte limit, including a committed prefix before an
+unsent verdict suffix yields with EAGAIN. Collection never waits for more
+packets, installs a fill timer, or carries a group into the next native batch.
+Pending verdict work retains priority even when FIFO capacity is exhausted.
+Its writable interest, continuation, and absolute deadline remain independent
+of a blocked collector.
+
+Every fragment-affinity result except NotFragment is an ordering barrier.
+Dispatch and Complete results retain their own ordered output. Staged and
+ConsumedDrop remain barriers even when they return no output. Flush older
+ordinary packets first, settle that result's output before preparing the next
+record, and never merge it with an adjacent ordinary group. Released tails and
+their deciding packet share the fragment's selected worker, with the tails
+submitted first. Reassembled packets retain the ordinary destination policy
+while crossing this barrier. A capacity retry retains the prepared result and
+never offers the same fragment again.
+
+### Capacity retry and terminal ownership {#capacity-retry}
+
+TryPost admission is all-or-nothing for each submitted prefix. Accepted
+transfers every submitted pointer. Closed consumes every submitted pointer.
+Capacity retains them all. After a grouped Capacity result, retry the same group
+in scalar mode, advancing only after an accepted singleton and stopping at the
+first singleton Capacity result. Keep the unconsumed suffix, selected WID, and
+scalar mode across the ordinary capacity notification. Reset that mode only
+after the group settles. Fragment-result prefixes follow the same bounded
+fallback. Publish the reader's waiting flag before each admission attempt, and
+capture packet lengths and charges before transferring ownership.
+
+A destination worker can refuse its drain notification while capture admission
+is still open. In that case Closed settles the submitted prefix. The reader
+continues with the unsubmitted suffix and any prefetched records in order,
+within the usual work limits. Once capture admission closes, the lane owner
+retires its remaining private buffers.
+
+This collection changes device-message contents. Generic worker drain bounds,
+coalesced destination tokens, same-worker burst ownership, and packet-batch
+participant scopes retain their existing roles. Delivery still invokes one
+ordinary packet callback at a time, with the per-packet admission checks
+described in [delivery and cancellation](./shutdown.mdx#device-delivery).
+
+## Linux capture conntrack policy {#linux-capture-conntrack-policy}
+
+Each Linux `RawSocket` capture entry in `raw PREROUTING` checks a source range,
+the device's protocol filter and `addrtype --dst-type LOCAL`. Every path into
+its private selector and opaque-distribution chains must pass through this
+complete admission check. The internal rules only select an allocated queue.
+Capture selects local-unicast input. Ordinary transit traffic, broadcasts and multicast continue through
+the host stack. Active NF_DROP consumes the original before conntrack, DNAT and
+the normal routing decision. No incoming NOTRACK rule is installed. Preserve
+ordinary raw priority, fragment reassembly ordering and the capture payload limit.
+PMTU/ICMP delivery remains separate.
+
+`dont-capture-protocols` is a set of literal IPv4 Protocol bytes (integers
+0..255). Omission and `[]` exclude nothing and duplicates are idempotent.
+Alternatively, `capture-protocols` accepts the same values as an allowlist.
+Omission selects all protocols and an explicit empty array selects none.
+The two keys are mutually exclusive, including empty arrays. Compile the
+allowlist into the same exclusion predicate once at creation. Apply the same
+predicate to every guarded PREROUTING entry, including direct single-queue
+rules, so an unselected protocol from a configured source reaches ordinary host
+conntrack and firewall processing.
+Filtering only after queue delivery is too late to preserve conntrack. These
+options never change the marked raw socket's OUTPUT exemption.
+
+Capture selection uses source-IP ranges and IPv4 Protocol values, without TCP
+port matching. Selecting protocol 6 captures ordinary TCP as well as fake-TCP
+carriers from matching sources, including SSH/HTTPS between those endpoints.
+A later codec's port rejection cannot return a captured packet to the host stack.
+Flow hashing may still read visible transport ports for worker selection. It
+does not narrow which ports are captured.
+
+### Rule setup and publication {#rule-setup}
+
+Linux builds a fixed-size classic BPF bitmap lookup once during capture creation
+and stores its text on the device. Nonempty exclusions require the iptables
+`bpf` match (`xt_bpf`). Empty exclusions add no match. Use the identical predicate
+for insertion, rollback, deletion, and cleanup retries in both tables. Literal
+protocol zero must work despite `iptables -p 0` meaning all protocols. Read only
+the IPv4 Protocol byte. Exclusions must not interpret or validate opaque
+transport headers or change normal fragment reassembly. Windows includes the
+same literal exclusions in its WinDivert filter using `ip.Protocol` comparisons.
+The constructor consumes the borrowed exclusion set synchronously. Neither
+backend retains a pointer into the node's settings.
+
+Prepare the inactive queue readers before rule installation and service them
+with NF_ACCEPT from the lifecycle coordinator during commands. For multiple
+queues, allocate the complete tree and ownership ledger, create every chain,
+and populate children before parents. Populate the opaque distribution chain
+before publishing its root guard. Publish guarded PREROUTING entries last, only
+after the complete graph is installed. Activate capture after every direct rule
+or entry jump succeeds. Insert those entries at the head of PREROUTING so that
+a later-started device takes precedence when ranges and protocols overlap. An
+admission miss continues at the next calling rule. Append private rules in
+execution order, starting with the root opaque guard first when present, then each node's
+conditional upper action and unconditional lower action.
+
+### Rollback and ownership records {#rule-cleanup}
+
+On rollback or shutdown the lifecycle owner removes single-queue rules directly
+from PREROUTING. For multiple queues, reconcile and remove all entry jumps.
+If any remains installed or uncertain, retain the whole private graph. Once
+entries are confirmed absent, delete exact owned internal rules in
+ancestor-before-descendant order, removing parent gotos and the opaque guard
+before their descendants. If a rule remains present or uncertain, retain all
+chains and the unprocessed remainder for retry. Only after every owned rule is
+confirmed absent, attempt `-X` for each confirmed-owned chain independently. A
+busy or outcome-unknown chain must not prevent deletion of other confirmed-owned
+empty chains. Preserve every unresolved chain's ledger state and keep fallback
+and restart blocked until all objects are resolved. Never flush foreign contents.
+
+Track every entry, internal rule and chain independently as absent, installed
+or outcome-unknown. Add/delete specifications and ownership comments must be
+identical. Reconcile uncertain outcomes in their actual chains. In `iptables -S`
+output, read chain names and input and output interface names literally. Quotes
+and backslashes can be part of a name. Consume the interface name as one argument
+even when it resembles an option. A quoted comment may span lines. If another
+quoted argument crosses a newline, or the listing is otherwise ambiguous or
+incomplete, preserve outcome-unknown state. A same-named empty chain alone
+cannot establish ownership after uncertain creation. Retain unresolved cleanup
+for bounded retry and report the token or chain name. Even a remaining empty
+chain blocks fallback and restart. Closing native descriptors
+must not discard the ledger needed for cleanup retries. Do not mutate it from a
+normal worker receive callback or run blocking firewall commands in the
+stop-request phase.
+
+Queue-number selection must inspect filter INPUT and the entire raw table,
+including unlinked chains, to avoid reactivating stale or foreign queue rules.
+An unsuccessful or oversized inspection cannot establish availability. Closed
+queues use `--queue-bypass`. Accepted packets resume at later tables, skipping
+remaining rules in the queued table. Early accepted packets
+can undergo normal conntrack processing. Residual NFQUEUE rules still require
+cleanup. This implementation never reclaims another process's rules.
+`skip-sysctl` suppresses Capture's global sysctl tuning batch only, never queue
+rules or the independent per-device `kernel-queue-tune` setting.
+
+**Focused tests**
+
+- `waterwall.capture_linux_reader_unit` and `waterwall.capture_linux_message_lifetime_unit` exercise receive and delivery.
+- `waterwall.capture_linux_nfqueue_unit`, `waterwall.capture_linux_command_unit` and `waterwall.capture_linux_steering_unit` exercise the backend contracts.

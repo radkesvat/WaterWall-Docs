@@ -1,0 +1,224 @@
+---
+sidebar_position: 16
+title: "TLS and Reality"
+description: "The TLS endpoints borrow the original line. Check both the line and the active protocol association when a callback can close or reroute it."
+---
+
+# TLS and Reality
+
+The TLS endpoints borrow the original line. Check both the line and the active protocol association when a callback can close or reroute it.
+
+**Source** [`tunnels/TlsClient/`](https://github.com/radkesvat/WaterWall/tree/main/tunnels/TlsClient/) · [`tunnels/TlsServer/`](https://github.com/radkesvat/WaterWall/tree/main/tunnels/TlsServer/) · [`tunnels/Internals/TlsBufferBio/`](https://github.com/radkesvat/WaterWall/tree/main/tunnels/Internals/TlsBufferBio/)
+
+**Focused tests** [`tests/unittests/tunnels/tls/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/tls/) · [`tests/unittests/tunnels/reality/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/reality/)
+
+## Handshake and plaintext pressure {#handshake-pressure}
+
+TlsClient's pre-handshake application queue and RealityClient's early application
+queue follow the default 2 MiB logical-byte / 8 MiB queue-charge bound. They represent a real protocol wait,
+including application data admitted before TCP Est. Once protocol-ready, their
+plaintext drains progress without waiting for consumer Resume. Reentrant input
+stays behind the active plaintext remainder, and active reservations retain their
+byte and capacity charge until consumed and released. Local backlog pressure has
+its own release path and combines with received next-side pressure; neither
+reason's Resume releases the other. Keep ciphertext-shaping budgets separate.
+
+TlsServer also bounds pre-handshake backend plaintext to 2 MiB logical bytes / 8 MiB queue charge.
+Equality is admitted; overflow closes the affected line and releases its queued
+buffers. This limit applies even when the handshake deadline is disabled.
+
+TlsClient and TlsServer combine local source holds with received pressure without
+adding a gate to due record output. Configured record delays, FIFO order, local
+shaping watermarks and hard limits still apply. TlsClient's plaintext drain can wait for its own shaping
+backlog to clear; that local scheduling obligation is independent of consumer
+notifications. Its receive path also drains ready plaintext after flushing TLS
+output: inbound traffic can retire the final shaped records and cancel the timer
+that would otherwise wake that plaintext drain. RealityServer already relays
+notifications through the selected live branch while retaining its authentication,
+branch-cutoff and Finish guards.
+
+TlsClient and RealityClient share their pending plaintext budgets with active backlog
+reservations. Release consumed logical bytes before calling out with wire
+output. Keep capacity charged until buffer release. Direct synchronous inputs
+keep their own admission rules.
+
+## Ciphertext BIO ownership {#ciphertext-bios}
+
+TlsClient and TlsServer use owned-buffer ciphertext BIOs. Feeding ordinary input
+transfers its complete `sbuf_t` on every result, including admission refusal;
+empty input is recycled without an entry. Reads advance the owned buffers without
+copying into an intermediate memory BIO or moving the unread suffix. TLS library
+writes normally copy directly into padded pooled output buffers. Taking output transfers
+the allocation, which remains valid after later SSL calls or TLS-state release.
+BIO callbacks must never invoke another tunnel: drain owned output only after
+the SSL operation returns, with the usual line-reference and reentry checks.
+Successful per-line TLS initialization attaches both BIOs to its SSL object
+before returning. Later startup failures, including TlsClient's inner ClientHello
+generation, can then use normal line-state teardown. Only partial initialization
+before that attachment frees BIOs separately.
+
+Each ciphertext BIO admits at most 8 MiB of unread bytes and 32 MiB of retained
+allocation charge. Equality is accepted; refusal consumes new input and closes the affected
+connection through its existing failure path. These are protocol-storage limits,
+separate from application backlogs and record-shaping storage, not RSS guarantees.
+Reset and destruction recycle all retained buffers through the BIO's original
+worker pool. An SSL context and its BIOs have serialized owner-worker access;
+the context owns their shared BIO method and must outlive them. OpenSSL and
+BoringSSL compile separate instances of the common BIO implementation and must
+never exchange library objects. Initial ClientHello delivery still assembles a
+complete flight for StreamFragmenter; takeover still exposes the exact unread
+wire tail. ServerHello routing inspects a non-consuming prefix across BIO entries.
+Neither uses a borrowed pointer into TLS-library storage.
+
+## ECH, trust anchors and session resumption {#session-resumption}
+
+Each main worker SSL context owns an immutable decoded copy of TlsClient's
+configured ECHConfigList and frees it with the context. ECH-inner scratch
+contexts have no copy. Ordinary fixed-SNI connections use it and require ECH
+acceptance; rejection must not release application data, retry the transport,
+or downgrade to GREASE. Raw arbitrary-hostname ClientHello generation remains fresh GREASE.
+Preflight measures the configured ClientHelloOuter flight. Handshake takeover
+bindings retain the emitted outer client random, even when BoringSSL switches to
+the accepted inner handshake. See [configured ECH](../../02-noderefs/TlsClient.mdx#configured-ech).
+
+With verification enabled, TlsClient keeps its pinned Trust Anchor ID
+intermediate cache in each SSL context. The context owns the immutable
+certificate objects. A matching server response permits verification to
+supplement the peer's untrusted stack
+with those candidates; it never grants trust. Preserve the original root store,
+hostname and verification parameters when calling `X509_verify_cert()`, restore
+the borrowed stack afterward, and free only the temporary stack container.
+Never add these cached intermediates to the trusted store or enable partial-chain
+trust to support certificate elision. Keep the advertised IDs and cached
+certificates paired with the [pinned source mappings](../../02-noderefs/TlsClient.mdx#trust-anchor-ids).
+
+TlsClient's per-node, per-worker SSL context owns at most two cached session
+references. Lookup and ticket callbacks run through explicitly admitted runtime
+SSL objects on that owner worker; preflight and generated ClientHellos must not
+consume or populate the cache. Derive the ticket-size limit from the worst-case
+fresh ClientHello preflight, reserving space for PSK framing and up to
+31 bytes of inner padding with real ECH, and discard oversized tickets. Selecting
+a TLS 1.3 ticket consumes its cache reference before the connection can send it. Before offering a verified session,
+revalidate its certificates with the current roots, hostname and parameters,
+using cached TAI intermediates only as untrusted candidates. Discard invalid
+candidates; if none remain usable, perform a full handshake. SSL-context
+destruction releases cached sessions after its SSL users are gone; cache
+operations never retain a line or borrow a worker pool. See [session resumption](../../02-noderefs/TlsClient.mdx#session-resumption)
+for identity scope, expiry and the static-RSA exclusion.
+
+## Record output reservation {#record-output-reservation}
+
+TlsClient installs an optional BoringSSL record-output reservation hook. Completed
+TLS 1.2/1.3 handshakes can seal nonempty application records directly into the
+owned BIO's padded output storage when no control flight or write retry is pending.
+The ordinary output path handles other cases, including a declined reservation.
+Reserve obtains writable capacity and any required queue slot before sealing;
+commit publishes only the actual ciphertext length and cannot allocate or fail.
+A sealing error cancels the reservation without retrying encryption. New output
+allocations retain onward headroom and prefer aligned ciphertext bodies; appends
+preserve existing tail coalescing. The byte and allocation-charge limits still apply.
+
+A reservation is exclusive and synchronous within one SSL operation. Callbacks
+may query SSL state but must not start SSL I/O, replace its BIOs or output
+callbacks, or drain/mutate its reserved BIO before commit or cancellation.
+The library retains no output pointer afterward, and outward delivery still waits
+until the SSL operation returns. The hook uses the record sealer, so
+record padding is selected once and control-record ordering remains in BoringSSL.
+Its commits bypass `BIO_write`, including that function's byte counters; payload
+accounting follows the owned output buffers. TlsServer's OpenSSL path uses ordinary
+BIO writes.
+
+### Updating BoringSSL {#boringssl-patches}
+
+When updating the vendored BoringSSL tree, port the record-padding patch before
+`tunnels/TlsClient/RadkesvatPatches/record_write_buffer_callbacks.patch`, then
+apply `prefix_symbols.patch` after all custom public API patches. Keep both record
+APIs mapped in the checked-in `include/openssl/prefix_symbols.h`; preserve
+upstream's internal and architecture-specific prefix headers as well. Normal
+builds consume those headers without a prefix generator. Rerun the upgrade
+checks in `tunnels/TlsClient/my notes.txt`. The output patch is incremental
+on top of the earlier local patches; successful patch application alone does not
+verify record ordering, retry behavior or ownership against the newer library.
+
+## TLS close and fallback completion {#tls-close-and-fallback-completion}
+
+TlsClient, TlsServer and both Reality endpoints borrow their original normal
+line through handshake, takeover and fallback. A nested Finish during final
+alert output settles that exact line synchronously. An active output frame
+or physical reference cannot authorize later callbacks. Recheck the engine,
+BIO and branch wherever a takeover can retire the association while the
+allocation survives.
+
+In ordinary `TlsClient` mode, BoringSSL can complete negotiation before the
+final handshake write returns from the wire-side callback. A cleartext `Finish`
+in that callback must flush the remaining handshake bytes before enabling
+application record shaping and draining the accepted plaintext FIFO.
+
+`TlsServer` keeps the original borrowed normal line. A cleartext-side Finish and
+peer TLS `close_notify` complete the terminal path synchronously. Peer close first
+marks the initialized cleartext branch finished and notifies it once. Cancel the
+record-shaping timer, hand accepted ciphertext to the wire in FIFO order, then send
+the unpadded reciprocal `close_notify` when the handshake permits it. The terminal
+handoff bypasses the remaining record delays and advisory Pause; ordinary output
+before termination keeps its configured delays. Receiver hard admission limits
+still apply. Destroy TLS state and send the owed wire-owner Finish before returning,
+without waiting for a peer alert, TCP EOF, physical socket drain or idle expiry.
+
+During this terminal handoff, discard further wire input and send no Payload,
+Est or pressure toward the finished cleartext branch. After a callout, revalidate
+logical life and the exact TLS association: an owner-initiated nested Finish may
+clear local state before its owner destroys the line. Raw wire Finish cancels and
+discards queued ciphertext, clears TLS state and finishes only a still-initialized
+cleartext or fallback branch; it never sends an alert or callback back toward the
+finished wire side. Raw fallback retains its synchronous directional replay policy.
+
+## RealityClient nested terminal Finish {#realityclient-nested-terminal-finish}
+
+RealityClient borrows the original normal line through its internal TLS handshake
+and authenticated takeover. Its final fatal-alert handoff is synchronous. If an
+actual WaterWall Finish arrives inside that handoff, record the sender, capture the
+still-owed opposite direction, destroy local state and complete that Finish inline.
+A wire-side Finish reaches the line owner before returning. An owner-side Finish
+never reflects to that owner. The suspended alert sender stops when the exact line
+or its Reality association has retired; a physical reference cannot authorize a
+second alert or duplicate Finish. Protocol terminal requests still suppress duplicate
+alerts. The policy remains: an authenticated peer `close_notify` is consumed
+without a reply, while local authenticated record corruption may produce one fatal
+alert before closing both open directions.
+
+## TlsServer SNI fallback admission {#tlsserver-sni-fallback-admission}
+
+`TlsServer` borrows the incoming normal line. With both `sni`
+and fallback configured, its OpenSSL early ClientHello callback compares the visible
+SNI before TLS output. A mismatch or absent SNI suspends OpenSSL; the payload driver
+must replay the retained original wire bytes to fallback before later payloads.
+Matching SNI continues to the protected branch. Without fallback, the SNI gate
+still rejects mismatches. Malformed ClientHello/SNI input rejected before routing
+stays on the TLS error path.
+
+The original transcript is bounded to 1 MiB, including record headers and coalesced
+trailing bytes, and the handshake deadline covers incomplete input.
+Retained snapshots use compact byte copies and coalescing; never retain a full
+receive allocation for each tiny fragment merely because the logical byte count
+is below the limit. Copies carry the line pool's left padding for later replay.
+ServerHello, including HelloRetryRequest, commits the protected TLS branch: never
+switch to fallback afterward. Starting fallback releases TLS state and disarms its
+deadline before branch Init. Queue the entire initial input before invoking Init,
+including the triggering plaintext buffer when applicable. While Init is on the
+stack, later reentrant input may enqueue behind it, but neither inline payload
+nor scheduled drains may run, including through Resume. After Init survives,
+clear its initialization barrier before replaying pending Pause, retaining the
+startup FIFO barrier until that notification returns. A close during Init discards
+queued input; a close during the later Pause callback may deliver the initialized
+branch's final batch. Then release startup admission and drain ready input in FIFO
+order, including during advisory Pause. Preserve the borrowed line's reference/owner rules.
+
+Before branch selection, retain only a pending client-side Pause for the branch
+that has not received Init. Resume cancels that pending notification. Once the
+selected branch has received Init, relay every Pause/Resume, including duplicates;
+clear any pending notification before an outward callback so reentry cannot
+replay stale pressure. Keep the line referenced when work continues after the
+notification and stop if it closes the line. This startup mapping does not gate
+TLS record output or delayed fallback payloads on Resume.
+
+See [shared fallback replay](./fallback.mdx) for branch admission, retained transcripts and the terminal batch. For ClientHello shaping see [StreamFragmenter](./stream-fragmenter.mdx).

@@ -1,0 +1,349 @@
+---
+sidebar_position: 7
+title: "lwIP engines and packet bridges"
+description: "Owner-worker entry, PTC and CTP line roles, receive credit, TCP recovery and ACK batching."
+---
+
+# lwIP engines and packet bridges
+
+Start at `ww/lwip/engine_runtime.c` for worker engines and
+`tunnels/PacketsToConnection/` (PTC) or `tunnels/ConnectionToPackets/` (CTP)
+for the corresponding bridge. Each worker may own one lwIP engine. A bridge
+attaches its own network interface (netif) to that engine. Protocol control
+blocks (PCBs) stay on their owning engine.
+
+## Packet/connection bridge ownership {#packetconnection-bridge-ownership}
+
+PTC owns the normal lines it creates on the delivered packet worker. CTP borrows
+the preceding source's normal line and owns only its PCB/local state. Both use
+chain-owned persistent packet lines, which neither bridge nor engine destroys.
+The runtime owns each worker engine beyond individual line Finish.
+
+## lwIP engine ownership {#lwip-engine-ownership}
+
+Stack entry must select the explicit engine and prove its owner WID and saved loop identity.
+Private thread-local storage selects an already-owned context and never grants foreign access.
+The worker binding and saved loop remain fixed throughout an entered scope.
+Private module-field access reuses that validated scope, with missing-scope and
+module-index guards in every build and repeated owner validation in Debug.
+Raw stack entry and PCB/netif ownership checks retain their full owner guards.
+Nodes detach their objects during owner drain. Only runtime teardown destroys
+engines. Recursive packet input and timeout dispatch are refused.
+
+TCP/UDP lists, input scratch, protocol tables and timers belong to the engine.
+Shared backing pools, port occupancy, generated packet IDs, node fake DNS and
+aggregate drain quotas retain short synchronization. Those locks must not cover
+protocol traversal, custom-pbuf destruction, neighbor callbacks or worker posts.
+Bounded engine-local caches serve TCP segments, pooled-heap classes and PTC RX
+wrappers. Only atomically detached free storage can be reclaimed from another
+engine under allocation pressure. Its live protocol state remains owner-only.
+
+## Attaching a tunnel to lwIP {#attaching-a-tunnel-to-lwip}
+
+`initTcpIpStack()` is an idempotent construction-time shared-bootstrap facade.
+It creates no thread. Global startup initializes shared storage before spawning
+workers. The runtime lazily constructs an engine on its ordinary owner worker.
+The standalone engine constructor can return `NULL`. A failed
+construction leaves the slot empty and the affected packet/flow refused.
+A tunnel constructor must not create foreign engines or publish partial netifs.
+
+TunDevice and PTC advertise checksum capabilities on their templates.
+The active bits start clear. TunDevice publishes the applicable bits after
+final adjacency and framing are known. Constructors and PTC startup must
+never cache an inactive decision before publication. No mode propagates
+through an intervening helper. See [receive trust and transmit
+capability](./checksum-and-offload.mdx#direct-tundevice--packetstoconnection-checksums).
+
+### Dispatching output without reentry {#output-dispatch}
+
+lwIP callbacks execute on that engine's event worker. Normal-line callbacks and
+arbitrary packet neighbors remain queued. A neighbor must not recursively inject
+while stack input scratch is active. PTC alone may deliver directly on its owner
+packet line to a reciprocal immediate L3 sink advertising
+`kNodeFlagPacketPayloadEnqueueOnly`. The sink may validate, enqueue without waiting
+for capacity, or drop. It must not enter an engine, pump a loop, invoke another
+tunnel callback, write the native device, or destroy the packet line. TunDevice
+advertises this contract on all supported platforms independently of GSO/checksum
+mode. Its payload callback appends to the submitting event worker's bounded
+output FIFO and schedules one deferred flush on that worker. Native writes and
+buffer recycling happen in that later callback, outside the lwIP entry scope.
+Topology and capability stay fixed, so queued and inline output cannot
+alternate and overtake on a route.
+
+Use `packettunnelCanEnqueueDownstreamInline()`. It checks the reciprocal
+edge, shared chain, layer-3 sink capability, active mask, exact packet
+line and worker identity. Type names and checksum trust cannot establish
+the enqueue-only promise. Without it, defer dispatch.
+
+Trusted TUN/PTC transport checksums do not change line ownership, repair-request
+consumption, callback direction, or receive credit. Device assurance stays in
+private FIFO work until publication on the chain-owned packet line. Generated
+normal lines remain owned and drained by PTC.
+
+## Worker-owned lwIP bridge engines {#worker-owned-lwip-bridge-engines}
+
+PTC validates a complete IPv4 packet, settles its checksum request, rejects
+fragments and establishes affinity from the current TCP/UDP tuple before any
+engine/netif or flow lookup. Its continuation selects the destination packet
+line's engine and verifies exact current worker ownership. Earlier packet nodes
+establish their own state ownership at their own tuple boundaries. They do not
+select PTC's owner. The dispatcher stays inside PTC, so the immediate TUN topology,
+startup-negotiated checksum trust and certified inline output remain intact.
+
+CTP selects the borrowed normal line's owner engine, which can differ from the
+packet hash worker. Return input resolves the full node flow key, WID and
+generation, force-queues detached bytes to that owner, then rechecks the entry,
+engine and exact netif before injection. No flow-registry lock encloses stack
+execution or neighbor publication.
+
+Both bridges disable Nagle on their TCP data PCBs. CTP calls
+`tcp_nagle_disable()` before connecting, and PTC calls it for each accepted child
+before normal-line Init. Neither bridge re-enables Nagle.
+
+### Shared capacity and port ownership {#port-ownership}
+
+lwIP allocation pools remain process-wide and grow on demand under startup
+`misc.lwip-memory-budget` (default 512 MiB). Independent startup limits default to
+655,360 TCP PCBs, 65,536 UDP PCBs, 1,024 TCP listeners, 1,048,576 TCP segments and
+262,144 PTC RX wrappers. These count protocol objects, including handshakes and
+closing states. They are not user counts or guaranteed simultaneous throughput.
+See [shared storage](../reference/device-buffer-storage.mdx#lwip-allocations)
+for allocation charges, cache reclamation and exclusions.
+The `WW_LWIP_MAX_TCP_FLOWS`, `WW_LWIP_MAX_UDP_FLOWS` and
+`WW_LWIP_MAX_TCP_LISTENERS` build options select startup defaults. JSON can
+explicitly override them. Reassembly remains separately bounded.
+
+CTP reserves its source port against both local and remote endpoint identities
+before publishing the flow or sending its SYN. Distinct connected wire tuples
+may reuse a local port across workers. An identical tuple remains reserved through
+PCB reclamation, including TIME_WAIT. Scoped PCB endpoints are immutable.
+Unconnected/wildcard reservations retain conservative global exclusion, and
+explicit binds may not overlap a scoped claim. A single fixed local address and
+remote endpoint still has finite source-port space. Additional CTP source
+addresses require separate node instances. Port records contain synchronized
+metadata, never permission to traverse another engine's PCBs.
+
+Netif indices and generations are engine-local and may coincide across engines.
+Identity includes the engine and exact netif. Multiple nodes may use identical
+tuples on different netifs. Each engine has its own 255-index namespace, including
+its loopback. Netif exhaustion refuses the affected attachment promptly.
+
+### Datagrams and fake DNS {#datagrams-and-fake-dns}
+
+Both bridges still require complete IPv4 datagrams and reject fragments at input.
+Device reassembly precedes worker selection by default. Output fragmentation and
+MTU behavior remain supported. Generated IPv4 IDs and IPv6 fragment IDs use
+separate shared sequences. Finite-width wrap is unchanged. Direct bridge pairs
+still require reassembly when exchanging fragments.
+
+Ordinary UDP input validates the declared UDP length before checksum verification
+or pretend-child publication. It must be at least `UDP_HLEN` and no greater than
+the IP-bounded transport bytes. A shorter valid span trims the pbuf, including
+chained storage, before checksumming and delivery. The application receives
+exactly the declared span minus the UDP header. A header-only span delivers one
+empty datagram. Disabled or trusted checksums do not bypass these structural
+checks. UDP-Lite retains its separate checksum-coverage semantics.
+
+PTC fake-DNS cache entries protect the latest successful answer's advertised TTL
+using a shared monotonic clock. Refresh on every committed answer and refuse new
+names with SERVFAIL when no expired, unpinned slot exists. Failed transactions
+preserve names, addresses, leases and LRU order. Accepted names contain ASCII
+letters, digits, hyphens and underscores within DNS labels. Reject embedded NUL,
+literal label dots and other unsupported bytes before cache mutation so length-aware
+policy and C-string resolution share one canonical lowercased identity.
+
+## TCP window budgets and recovery {#tcp-recovery}
+
+Each owner engine uses `misc.tcp-stack-receive-budget` as a shared advertised TCP
+receive-window target. The RAM profile sets the default from 2 MiB in S1 to
+512 MiB in L2. An explicit value takes precedence. Setting `0` disables
+adaptation and membership bookkeeping, retaining each connection's negotiated
+ceiling. [RAM profile defaults](../../01-getting-started/tutorial-part1.mdx#ram-profile)
+
+With a nonzero target, network connections join when their first output/window
+calculation runs. Dormant PCBs and listeners do not
+join. Joined idle and half-open connections continue to count. The per-flow target
+is the shared target divided by membership, bounded by the negotiated receive
+capacity and a 64 KiB floor. Accepted, uncredited bytes
+consume that share. Raw `rcv_wnd`, receive-credit return, pool sizes and unread-data
+close semantics remain unchanged.
+
+The target permits previously advertised allowances. Per-flow floors can
+exceed the target, so the aggregate memory use can also exceed it. A limited PCB
+preserves its successfully committed logical right edge while future grants
+adjust. Failed output cannot enlarge that promise. The actual quantized wire
+edge remains separately recorded for ACK/reopening decisions, and scaled rounding
+does not accumulate across outputs. Purge/free unlink membership once. The engine
+caches its clamped share on membership changes. When a release increases that
+share, eligible closed windows are recalculated at the outer owner-engine boundary
+or synchronous ACK-batch end, collecting ACK intent before any output callback.
+Output pops intent before publication so callback-driven retirement remains safe.
+Quiesced/releasing engines emit no redistribution output. No timer or foreign
+callback root is added. Startup-only configuration is copied into each engine.
+`0` disables adaptation without changing native socket policy.
+
+### Receive window and SACK {#receive-window}
+
+TCP option reads stay within the option length declared by the TCP header. In
+`SYN_RCVD`, lwIP checks the segment's sequence against the receive window before
+completing the handshake or calling the accept callback. It trims out-of-order
+segments to the receive window before queuing them. When an in-order segment
+covers a queued FIN, the FIN consumes one additional sequence number and can
+advance `rcv_nxt` only if that sequence number fits in the window.
+
+The receiver negotiates TCP SACK permission and reports up to four retained
+out-of-order ranges. The per-flow queue limit defaults to 32 pbufs on S1, S2,
+and M1, or to 64 pbufs on M2 (`client-larger`), L1, and L2 (`server`). The
+`misc.lwip-max-ooseq-pbufs` startup setting takes precedence and accepts whole
+numbers from 1 through 256.
+SACK blocks must describe bytes actually retained, including after allocation
+refusal or queue eviction.
+
+### Retransmission and RACK loss detection {#rack}
+
+On a retransmission timeout, lwIP combines `unacked` and `unsent` in TCP
+sequence order. An earlier retransmission that remains in `unsent` after
+refused output stays ahead of later segments and can be retried first.
+When lwIP splits a requeued segment to fit the peer's window, a remainder that
+includes previously sent bytes inherits the prior send timestamp and history.
+
+For SACK peers, the sender uses incoming SACK blocks for RACK loss detection.
+RACK accepts ACK input from the current cumulative position through the next
+send sequence, inclusive. A repeated ACK at the current cumulative position
+can report new SACK blocks. Both RACK ACK hooks use the validation result from
+before lwIP advances the cumulative position or frees any segments.
+
+RACK checks outstanding segments by their most recent transmission times, with
+TCP sequence order breaking ties. A delivered retransmission can therefore
+reveal a loss at a higher sequence number. The loss scan stops at the portion
+of the queue that could only have been sent after the delivered segment.
+If the sender retransmits lower-sequence bytes after sending higher-sequence
+bytes, RACK includes that range until a cumulative ACK covers it. Each ACK
+updates the loss detection RTT from the latest-sent eligible segment it newly
+reports delivered, even if that segment predates the current transmit-order
+marker. RACK checks for reordering against the highest delivered sequence if it
+was already valid when the ACK arrived. A fully acknowledged flight clears the
+transmit-order marker and retains the RTT estimates.
+
+An eligible retransmission can supply the RTT sample used for loss detection.
+Only newly acknowledged first transmissions update the minimum and smoothed RTT
+estimates and supply the fresh sample required to send a tail loss probe.
+
+Timestamp undo requires negotiated timestamps and a first successful retry of
+the oldest outstanding data. The first cumulative ACK covering that retry
+settles the undo decision. Pending losses or another successful retry keep the
+congestion response in place. A proven spurious recovery increases the multiplier
+for the reordering allowance. RACK multiplies the minimum RTT by this multiplier
+before dividing by four, then caps the allowance at the smoothed RTT.
+
+Ordinary recovery retries stay on the unacknowledged queue, where later SACKs and
+timeout recovery can still find them. ACK- and timer-driven retries check the
+peer's advertised window and remaining PRR send credit before each send. Credit
+is charged on successful output. Recovery can start with one retry when needed
+to elicit feedback. Later timer ticks and ACKs without new delivery do not refill
+spent credit. A closed peer window uses lwIP's ordinary zero-window handling.
+
+### Tail loss probes {#tail-loss-probes}
+
+A successful new-data send or a cumulative ACK advancing delivery restarts
+the tail loss probe deadline. The first probe requires an accepted RTT sample,
+and another probe requires a fresh sample since the previous probe was sent.
+If a fresh sample is unavailable, the sender uses the ordinary retransmission timer.
+
+At most one probe can exceed the congestion window. Its extra bytes count toward
+flight size until a cumulative ACK covers the probe or ordinary retransmission
+timeout recovery takes over. An ACK that ends exactly at a retransmitted probe
+leaves the congestion decision pending unless it confirms duplicate delivery.
+Duplicate delivery can be confirmed by a matching duplicate SACK (DSACK) or by
+a duplicate ACK without SACK that repeats the window advertised in the previous
+valid ACK.
+If an ACK advances beyond the probe without that evidence, TCP reduces its
+congestion window once. Fast recovery or retransmission timeout recovery also
+retires the probe's congestion decision.
+
+## Packet batches and receive credit {#ack-batching}
+
+Device receive dispatch opens a generic `packet_batch_t` scope around its
+256-packet and 256-KiB worker quantum. An oversized ordinary packet travels alone.
+The dispatcher has no lwIP dependency. Consumers join through persistent,
+owner-local participants that supply synchronous begin/end callbacks. Repeated
+joins of one participant share one begin/end pair. Empty scopes invoke no hooks.
+Participants and their callback contexts must remain alive until scope end returns.
+Scopes cannot nest or span an event-loop yield. End clears the active scope and
+all participant memberships before flushing callbacks, which cannot open another
+scope. Joins during a flush have no active scope.
+
+PTC joins its engine before stack entry, coalescing ordinary established, in-order
+TCP ACK intent before packet construction. Multiple PTC instances on one worker
+share the engine's one participant. A newly created engine can join immediately.
+Device-only traffic does no lwIP batch work, even when another configuration uses
+lwIP on the same worker. Output retains each connection's own interface and chain.
+Worker-owned readers enqueue even when the destination is their current worker.
+Linux readers collect a bounded burst before ending their receive-burst scope.
+With one event worker, receive selection returns that worker without redundant
+tuple hashing. Raw Linux collection and delivery share the packet and byte quantum
+constants. Collection leaves the next record unread when its maximum MTU-sized
+extent would exceed the delivery byte quantum.
+An eligible same-worker FIFO then drains inline through the existing ACK quantum,
+so its packets share ACK state without a receive-dispatch self-wake. Other FIFO
+tokens and unfinished quanta remain queued. Same-worker input is not delivered
+during native read collection. Other workers may drain their queues concurrently.
+`wwLwipEngineBeginAckBatch()` and `wwLwipEngineEndAckBatch()` require the owner
+outside stack entry or dispatch. They must pair synchronously, without nesting
+or an event-loop yield. End flushes current cumulative ACK/window state before
+returning. Batching introduces no cross-burst timer or delay policy.
+
+### When to send a window update {#window-updates}
+
+PTC and CTP return each complete deferred delivery or Resume credit amount through
+`wwLwipTcpRecved()` while its owner engine is entered. The helper evaluates
+window-update policy once for the full amount. The standard `tcp_recved()` API
+retains its 16-bit argument. This does not open a batch. Standalone credit-only
+updates use `min(64 KiB, negotiated receive capacity / 4)` while the last
+successful wire advertisement leaves more than that much space. Unknown, closed
+or near-closed windows, pending ordinary ACK intent, recovery (including RACK),
+connection-control state and retained out-of-order/SACK state use the original
+update threshold. During RACK recovery, data ACKs bypass WaterWall batching and
+follow lwIP's usual delayed ACK rules.
+Independently returned deliveries can still produce separate window updates.
+
+Eligible receive-credit updates share the queue. Accepted payload that advances
+the receive sequence into an existing out-of-order gap requests an immediate ACK,
+including partial gap progress and a trimmed duplicate prefix, with or without
+a device batch. A receive-window update reaching the existing threshold bypasses
+batching when the last successfully output wire advertisement is unknown or its right
+edge no longer exceeds `rcv_nxt`, using TCP sequence comparisons. The record
+uses the transmitted 16-bit window and negotiated scaling (SYN is unscaled).
+1–127 internal bytes at scale 7 still advertise zero. Capture occurs before
+output consumes the packet, and publication requires actual `ERR_OK` output,
+which records local acceptance without claiming peer receipt. Failed or skipped
+output and RST do not publish an advertisement. Split credit
+returns therefore cannot conceal a closed wire window. Existing connection-control,
+duplicate, out-of-order and SACK paths retain their existing behavior. Eligibility
+and gap state are captured before duplicate trimming or out-of-order queue changes
+can make recovery input appear ordinary.
+Piggybacked or immediate ACK output clears the normal ACK flags, suppressing a
+redundant batch flush. Pending PCBs unlink before purge, free or flush output.
+Failed output retains lwIP's existing ACK retry flags and timer.
+
+## Worker drain and teardown {#bridge-drain}
+
+During worker drain, CTP detaches its PCB, registration and deadline.
+It preserves borrowed state, pending buffers and references until the
+source sends Finish, regardless of node storage order.
+
+PTC and CTP attach separate netifs to the owner's shared engine. Their
+`onWorkerStop` hooks detach local PCBs, listeners, drains, timers and netifs.
+Main-thread `onStop` checks completed worker barriers and frees shared node
+services. It must not traverse worker stack objects. Nodes never destroy engines.
+Runtime teardown releases each engine after detached messages settle and before
+the saved event loop and owner pools are destroyed.
+
+See [independent drains](../reference/device-buffer-storage.mdx#independent-drains)
+and [engine teardown](./shutdown.mdx#lwip-shutdown) for the corresponding
+resource lifetimes.
+
+**Focused tests**
+
+- `waterwall.lwip_ptc_engine_unit` and `waterwall.lwip_ctp_roundtrip_unit` cover each bridge with worker engines.
+- `waterwall.packetstoconnection_receive_batch_unit` and `waterwall.connectiontopackets_schedule_rejection_unit` cover receive credit.

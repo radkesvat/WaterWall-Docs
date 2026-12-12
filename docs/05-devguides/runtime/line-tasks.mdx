@@ -1,0 +1,220 @@
+---
+sidebar_position: 2
+title: "Deferrals and scheduled line tasks"
+description: "Choose a worker-local wakeup or a line task and handle admission, buffer transfer, cancellation and shutdown."
+---
+
+# Deferrals and scheduled line tasks
+
+The distinction is who owns the work after submission. A deferral wakes a
+component that already owns its work. A line task gives the scheduler a line
+reference and any submitted buffer. Both need an explicit plan for shutdown.
+
+| Need | Operation | What to keep alive |
+| --- | --- | --- |
+| Unwind the current callback on this worker | `wloopDefer()` | A stable embedded record and the component's inventory |
+| Queue a callback on a line's event worker | `lineScheduleTask()` or `lineScheduleTaskWithBuf()` | A synchronized live handle during submission, plus the tunnel until settlement |
+| Delay a line callback | `lineScheduleDelayedTask()` or `lineScheduleDelayedTaskWithBuf()` | The same lifetimes, plus a plan for timer refusal or cancellation |
+| Order cross-worker delivery independently of a line | [Worker messages](../part7-shutdown-and-signals.mdx#5-run-or-cancel-ownership) | Payload and cleanup state under the selected message API's ownership policy |
+
+Before scheduling, check the [Finish obligation](../part2-lines-and-callbacks.mdx#synchronous-normal-line-finish)
+for the exact line. Neither mechanism can postpone an owed owner-facing Finish.
+
+## Owner-local deferral {#owner-local-deferral}
+
+Use `wloopDefer(loop, &record, run, userdata)` when the current callback stack
+must unwind on its own loop. Initialize a `wloop_deferred_t` to zero and keep
+its address stable until delivery or cancellation. The caller retains all
+line, buffer and session ownership. A duplicate or refused submission returns
+false and leaves a previously accepted record intact.
+
+Submission and cancellation require the owning worker. On a standalone loop
+they require the exclusive loop owner. A wrong-thread call logs a fatal error
+and aborts the process immediately.
+
+At the start of an outer iteration, before polling, the loop captures the
+pending FIFO (or continues a previously captured suffix). It polls without
+blocking, dispatches normal pending events, then runs at most 64 captured
+deferred callbacks. Work queued during that iteration waits for a subsequent
+snapshot. A surviving older suffix retains priority. Recursive
+`wloopRun()` or `wloopProcessEvents()` from a callback is rejected. There is
+no ordering guarantee against independently queued worker messages or timers.
+
+Use `wloopDeferPending(&record)` only on the owner. The owner can call
+`wloopDeferCancel(loop, &record)` even for an entry in the captured snapshot.
+Cancellation unlinks the record without calling user code. The loop marks a
+record idle before delivery, so the callback can free or requeue it.
+
+Register the work before submitting. Cancel the record before reclaiming its
+storage. On refusal or shutdown, the component must settle the work through
+its existing fallback or worker Stop. Never run the callback inline to recover
+from refusal. Use a deadline timer for elapsed-time requirements.
+
+For sibling notifications, prefer one wakeup per FIFO or session. A distinct sibling's notification
+may wait for the owner turn. The exact owned line's Finish may not.
+
+Do not move work that relies on message-queue order into this local queue.
+ConnectionToPackets and PacketsToConnection cross or serialize lwIP engine
+and event-worker boundaries. WireGuardServer's orphan close is selected under
+a shared binding lock and can target another worker. PacketsToStream deliberately
+keeps two scheduling paths. It queues stream replacement in the same worker FIFO
+as packet deliveries and uses `wloopDefer` only if that post is refused. Traffic-shaper
+and test-generator pumps retain their pacing, fairness and task settlement contracts.
+
+## Scheduled line tasks {#scheduled-line-tasks}
+
+`lineScheduleTask()`, `lineScheduleTaskWithBuf()`, and the two delayed variants
+transfer one task to the immutable event worker recorded by the line. Immediate
+work and a delayed call with `delay_ms == 0` are always queued for a later loop
+iteration. The owner worker creates the timer and executes the task even
+when submission comes from another worker, a device or an unregistered
+thread. The task never runs inline.
+
+Dispatch checks line life. The task must check local permission. Bypass, selection changes, a detached sibling obligation, or an owner's
+still-unwinding close can retire local state while a borrowed line remains alive.
+None permits delaying an owed owner-facing Finish on that exact line. The task
+must independently check local publication permission before sending. Cleared
+state must mean that permission is closed.
+Closing permission invalidates pending output without removing its scheduled
+task. An executing task recycles any still-owned buffer when publication is
+closed. If the line dies first, scheduler cancellation settles it instead.
+
+### Submission precondition {#submission-precondition}
+
+On any thread the caller must hold a synchronized **live handle** until the
+scheduler takes its own reference. The handle must guarantee both properties.
+
+- A physical reference keeps the allocation present.
+- A gate, registry lock or equivalent publication protocol prevents
+  `lineDestroy()` from racing submission.
+
+The scheduler retains a reference to the line until settlement. The runtime
+or component must independently keep the supplied `tunnel_t` valid. A raw
+pointer alone cannot satisfy either lifetime.
+
+**Buffer ownership transfers on every result**, including immediate refusal.
+A task that executes owns the payload. On cancellation the scheduler holds the
+line reference through notification, recycles the buffer on the owner worker
+or destroys it on a foreign cleanup thread, then releases the reference.
+The cancellation callback must never release the buffer.
+
+### What the result proves {#what-the-result-proves}
+
+Every scheduling result is `line_task_submit_result_e` and must be handled.
+
+| Result | Synchronous proof |
+| --- | --- |
+| `kLineTaskSubmitRejectedSettled` | The task will not run. Optional cancellation notification and all scheduler-owned record, line-reference, and buffer settlement have completed before return. |
+| `kLineTaskSubmitAcceptedAsync` | Ownership entered an asynchronous queue or setup path. It does **not** prove that a positive-delay timer is armed, that the task remains pending when observed, or that the task will run. |
+| `kLineTaskSubmitTimerArmed` | A non-zero-delay call made on the line's owner worker installed its timer before return. Later line death or quiescence can still cancel it. |
+
+The immediate APIs and a delay of zero return `AcceptedAsync` on success.
+Only a positive delay submitted and installed on the owner worker can return
+`TimerArmed`. A foreign caller receives `AcceptedAsync` when owner-side setup
+is queued. Cancellation can precede, race with or follow the submitter's
+observation of that result.
+
+### Timer setup and reclamation {#timer-setup}
+
+Scheduling records and timers use normal fail-fast allocation. Positive-delay
+worker messages install their timer with `wtimerAddDeadline()`. The minimum delay
+runs from owner-side arming and uses monotonic time, including when the calendar
+clock changes. On the loop's owner
+worker, timeout records use `genericpoolGetItem()` from a worker-local pool
+backed by `GSTATE.masterpool_timers`. Local width is `RAM_PROFILE`. Master width
+is `2 * RAM_PROFILE`. Pool constructors double those widths for cache capacity,
+and local refills request `RAM_PROFILE` records. Allocation either supplies
+storage or terminates the process. Heap exhaustion is not a scheduling
+cancellation reason and does not invoke cancellation cleanup.
+
+Every pooled checkout resets the record. Expiry, explicit deletion,
+quiesced/deferred deletion, loop destruction, and pending-event reclamation
+return records only at final release. An executing callback's pending timer
+cannot be reused by a nested submission. Worker pools outlive loop cleanup and
+the shared master outlives all workers. Foreign startup callers and standalone
+loops without a pool use normal event allocation without borrowing an owner's
+local pool. Period timers also retain normal event allocation.
+
+Closed timer admission on the owner reports `AdmissionClosed` and returns
+`RejectedSettled`. Already-queued setup can be canceled before arming.
+Never invoke a refused task inline. That could violate the minimum delay or
+make a self-rescheduling task recurse without bound. Equal deadlines do not
+guarantee FIFO order. Give ordered work one explicit queue with one scheduled
+drain.
+
+### Exactly one terminal outcome {#exactly-one-terminal-outcome}
+
+When `LineTaskCancelFn` is non-null, exactly one of the task or cancellation
+callback runs. Cancellation may run synchronously and reentrantly before the
+scheduling call returns, later on the owner worker, on the submitting thread,
+or during detached-queue teardown. The scheduler holds its physical line
+reference during notification, but the line may already be logically dead and
+its tunnel line state may already be destroyed. The callback is notification
+only. It owns neither a transferred buffer nor scheduler cleanup.
+
+Set a pending latch **before** submission so synchronous cancellation can settle
+it. A cancellation handler may touch only state whose lifetime and concurrency
+are independently proved, such as an atomic tunnel-state latch kept alive by the
+component lifecycle. It must not restart normal work during quiescence or
+teardown. Passing `NULL` deliberately declines notification. Internal ownership
+still settles exactly once.
+
+| Reason | Meaning |
+| --- | --- |
+| `kLineTaskCancelTargetUnavailable` | The target WID has no ordinary event-worker queue. |
+| `kLineTaskCancelAdmissionClosed` | The target no longer admits normal work or timer setup. |
+| `kLineTaskCancelEnqueueFailure` | Queue-size geometry or wake publication refused submission. |
+| `kLineTaskCancelQuiesced` | Worker quiescence settled accepted work before execution. |
+| `kLineTaskCancelTeardown` | Detached queue teardown settled the task. |
+| `kLineTaskCancelLineDead` | Dispatch found the retained allocation logically dead. |
+
+### Required progress and optional work {#required-progress}
+
+For required work, plan both a synchronous fallback on `RejectedSettled`
+and an owner inventory or Stop path for later cancellation. For intentionally
+lossy observations such as MuxClient's optional statistics in
+`tunnels/MuxClient/common/helpers.c`, document the loss and explicitly discard
+the result.
+
+```c
+const line_task_submit_result_e result =
+    lineScheduleDelayedTask(parent_l, muxclientParentStatsLogTask, kMuxMainLineStatsLogIntervalMs, t, NULL);
+discard result; /* statistics are intentionally best effort */
+```
+
+A component with a single outstanding retry per WID can use an atomic pending
+flag in independently retained tunnel state. Publish it before submission.
+The task and cancellation callback both clear it. Neither needs to inspect
+the possibly retired line state.
+
+```c
+static void retryCancelled(tunnel_t *t, line_t *line, line_task_cancel_reason_e reason)
+{
+    retry_tstate_t *ts = tunnelGetState(t);
+    atomicStoreExplicit(&ts->pending[lineGetWID(line)], false, memory_order_release);
+    discard reason; /* owner drain is authoritative after cancellation */
+}
+
+atomicStoreExplicit(&ts->pending[wid], true, memory_order_release);
+const line_task_submit_result_e result =
+    lineScheduleDelayedTask(line, retryTask, delay_ms, t, retryCancelled);
+if (result == kLineTaskSubmitRejectedSettled)
+{
+    /* retryCancelled already cleared pending; perform only safe inline policy. */
+}
+```
+
+Do not let both a cancellation callback and the `RejectedSettled` branch perform
+the same fallback. Notification has already run when that result is returned.
+
+## Source and verification {#source-and-verification}
+
+- Check `ww/event/wloop.h` and `ww/event/wloop.c` for deferral order,
+  cancellation and the per-turn limit.
+- Check `ww/net/line.h`, `ww/net/line.c` and `ww/instance/worker_messages.c` for
+  line references, result mapping and cancellation reasons.
+- `waterwall.line_task_scheduling_unit` covers direct and foreign submission,
+  refusal, line death, buffer settlement and shutdown. Use
+  `waterwall.worker_context_helpers_unit` for the worker handoff. Follow
+  [Part 6](../part6-build-test-review.mdx#choosing-validation-and-regression-coverage)
+  when selecting configurations.

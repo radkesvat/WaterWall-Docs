@@ -1,0 +1,117 @@
+---
+sidebar_position: 4
+title: "Timers, clocks and deferred work"
+description: "Choose a deadline or deferral, use the right clock, and release a timer safely after reset, cancellation or quiescence."
+---
+
+# Timers, clocks and deferred work
+
+Start with the reason work must wait. The owner loop implements these operations
+in `ww/event/wloop.c`. See `ww/event/wloop.h` for reset and reclamation contracts.
+
+| Need | Use |
+| --- | --- |
+| Return from the current callback before continuing on the same worker | [Owner-local deferral](#owner-local-deferrals) |
+| Wait at least a specified positive interval | [`wtimerAddDeadline()`](#deadline-timers) |
+| Coalesce coarse periodic maintenance | [`wtimerAdd()`](#deadline-timers) |
+| Expire many idle items | [Local or shared idle table](./idle-tables.mdx#choosing-an-idle-table) |
+| Transfer line-bound work with cancellation | [Scheduled line tasks](./line-tasks.mdx#scheduled-line-tasks) |
+
+## Clock domains {#clock-domains}
+
+Use one domain for timestamp writes and deadline comparisons. Only the owner
+thread can read the loop's clock cache. A line callback can obtain its loop
+with `getWorkerLoop(lineGetWID(line))`. An event callback can use its supplied
+loop. A test that invokes callbacks without running the loop must advance its
+cached clock explicitly.
+
+| Clock | Meaning and use |
+| --- | --- |
+| `wloopNowMonotonicMS(loop)` | Monotonic milliseconds as of the last `wloopUpdateTime()`. The cache may lag during a long callback. Both idle tables read the executing worker's cache, including on an expiration recheck. |
+| `wloopNowLoopRunTime(loop)` | The same cached timestamp in microseconds. Its origin is independent of loop creation. [First-payload windows](../protocols/proxy-startup.mdx#first-payload-window) use this precision. |
+| `wloopNowMS()` | Cached wall-clock milliseconds. Clock adjustments can move this value backward. |
+| Fresh, thread-independent clock | Use outside event workers, for precise pacing within a callback or for shared authentication expiry. Select the domain required by the consumer. lwIP uses fresh monotonic `sys_now()` for protocol deadlines. |
+
+`wloopUpdateTime()` compares complete wall-clock millisecond timestamps. It
+corrects the wall-clock offset only at a difference of at least 1,000 ms in
+either direction. Crossing a second boundary alone causes no correction.
+Derive cached seconds by dividing the combined milliseconds. Clock adjustments
+leave the monotonic cache unchanged. Ping6Client and Ping6Server use monotonic
+milliseconds for reply-ID idle bookkeeping. The shared generator ignores older
+worker timestamps.
+
+## Deadline and maintenance timers {#deadline-timers}
+
+Use `wtimerAddDeadline(loop, cb, delay_ms)` for a one-shot that guarantees the
+full positive delay. It starts at a fresh monotonic reading when armed.
+Successful `wtimerReset()` measures from the reset call, even inside a long
+callback. Timed worker messages and the TlsServer handshake deadline use this
+API. Maintenance timers created by `wtimerAdd()` may coalesce. Intervals of at
+least one second divisible by 100 ms can become due up to 100 ms early.
+A busy worker may dispatch either kind late.
+
+A due timer selects a zero-timeout poll when there is poll work, including
+pending IOCP operations. Always give sockets and worker wakes that opportunity.
+Repeating timers reschedule before their callbacks, so a callback that outlasts
+its interval can leave the timer overdue on every turn. With no poll work, a
+due timer must never introduce a positive sleep. Preserve callback priorities
+and both [turn checkpoints](../part7-shutdown-and-signals.mdx#4-normal-callback-boundaries).
+
+Timed worker messages use worker-local timer pools backed by
+`GSTATE.masterpool_timers`. See [line task results and pool geometry](./line-tasks.mdx#timer-setup).
+Allocation failure is fatal. Closed admission can still report
+`AdmissionClosed`. Return a record only after the last pending reference has
+settled, through expiry, deletion, deferred cleanup or loop destruction.
+Local timer pools outlive loop cleanup. The master outlives every worker.
+
+## Cancellation and reclamation {#timer-reclamation}
+
+Adding an idle, timer or normal watcher and resetting a timer all check the
+owner's effective phase before mutation. A concurrent stop request leaves
+the current turn admitted. Once quiescence starts, refusal leaves the timer
+or watcher unchanged. The high-level caller must still settle an owned
+descriptor or buffer.
+
+| Situation | What the owner does |
+| --- | --- |
+| Cancel a stored timer | Call `wtimerDeleteAndClear(&slot)` on its worker. It clears the nullable slot and detaches userdata before deletion. |
+| Executing one-shot, no successful reset | Clear every authoritative owner slot and settle the represented work. Return without deleting or retaining the timer. Dispatch already marked it for reclamation and releases it once. |
+| Executing one-shot, successful reset | Reset revives the timer. You may delete it again even from its own callback. Dispatch retains the allocation until its reference settles. |
+| Expiration pending when reset succeeds | Suppress the old expiration. Preserve the pending reference because the dispatcher may still hold the current or next timer pointer. A retained replacement schedule remains active. |
+| Quiescence suppresses a callback | The loop deactivates the timer and clears its callback and userdata. Keep the allocation on the loop's deferred list so an owner draining a line can still call `wtimerDelete()` exactly once. Loop destruction frees only residual entries after drain. |
+
+Close any independent component gate in `onQuiesceRequest`. Detach published
+timers and watchers in `onWorkerQuiesce` on their owning worker. During
+quiescence and raw loop cleanup, settle pending references before reclaiming
+or retaining the timer for owner cleanup. See [idle table shutdown](./idle-tables.mdx#idle-table-shutdown)
+for table-owned items.
+
+## Owner-local deferrals {#owner-local-deferrals}
+
+An owner-local `wloop_deferred_t` is a normal callback root. An admitted turn
+delivers its finite captured batch without sampling stop between records.
+Callback additions stay queued for a later turn. A closing checkpoint or lost
+wake reader leaves unstarted work for cancellation. Loss of the reader with
+open admission reports backend failure.
+
+Cancel wakeups during worker quiescence as needed. After component quiescence
+and worker-message cleanup, `wloopQuiesceNormalWork()` unlinks remaining
+records without invoking user code. Loop destruction does the same. Keep
+each record alive until cancellation or unlinking. Cancel it before
+independently destroying its association. The owning inventory still owes
+line, session and buffer cleanup during drain or stop, including rollback
+and backend failure. See [the deferral contract](./line-tasks.mdx#owner-local-deferral).
+
+## Output and protocol deadlines {#protocol-deadlines}
+
+Follow the [flow-control role](../part2-lines-and-callbacks.mdx#flow-control-roles-and-admission)
+of the exact line. Ordinary middle nodes may send due output during advisory
+Pause. Preserve FIFO, protocol readiness and hard limits. A reply deadline
+started on submission may include time spent in the receiving adapter's
+queue. Adapters, line heads and tails, and limiters retain their producer
+gates. End timer work for a role at Finish, logical death or quiescence.
+An independent survivor has its own timers and teardown.
+
+- Compare [Mux parent health](../protocols/mux.mdx#keepalive) and [KeepAlive](../protocols/keepalive.mdx) for different rules about sending probes during Pause.
+- See [ENet service deadlines](../protocols/enet.mdx#timers) and [StreamFragmenter startup](../protocols/stream-fragmenter.mdx#timers) for transport-specific deadlines.
+- See [HTTP carrier drain](../protocols/http.mdx#http-drain-shutdown) and [TCP socket linger](../protocols/adapters.mdx#tcp-socket-close-lingering) for output that outlives a sender.

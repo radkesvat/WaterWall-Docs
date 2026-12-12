@@ -1,0 +1,303 @@
+---
+sidebar_position: 29
+title: "AuthenticationServer account operations"
+sidebar_label: "Account operations"
+description: "Read projections, edit tokens, prepared transactions, index ownership and acknowledgement guarantees."
+---
+
+# AuthenticationServer account operations
+
+See [Node operations](../api/node-operations.mdx) to register a handler.
+The [AuthenticationServer management API](../../02-noderefs/AuthenticationServer.mdx#management-api)
+defines its request and response schemas. This page covers the transactions
+behind those operations.
+
+All operations in `tunnels/AuthenticationServer/instance/api.c` run on the
+calling event worker. Each requires its own exact gateway grant. Producer
+credentials and `allow-user-write` grant no management permission. Keep
+monitors read-only. A password administrator normally needs only `get-user`
+and `change-user-password`.
+
+| Operation | Inputs and preconditions | Maximum JSON bytes / depth / lexical values |
+| --- | --- | --- |
+| [Read views](#read-views) | `status`, `get-user`, `get-user-with-password`, `list-users` | 4,096 / 2 / 16 |
+| [Update configuration](#update-user) | `id`, `if_match`, nonempty sparse `patch` | 32 KiB / 4 / 64 |
+| [Create account](#create-user) | `id`, `password`, optional `config` | 32 KiB / 4 / 64 |
+| [Replace password](#change-user-password) | `id`, `if_match`, `password` | 32 KiB / 1 / 16 |
+| [Reset traffic](#reset-user-traffic) | `id`, `if_match` | 4,096 / 2 / 16 |
+
+Count keys in lexical limits. Apply limits before constructing a JSON tree.
+Require canonical nonzero unsigned decimal strings for IDs and exact nonempty
+UTF-8 for supplied passwords. Reject unknown, protected or duplicate fields,
+wrong types, aliases, malformed encoding and NUL. Keep the public configuration
+schema's snake_case and `u`/`d` leaves separate from producer and import
+formats. Use decimal strings without floating-point conversion for numeric
+result leaves.
+
+## Read bounded views {#read-views}
+
+Try read locks in order **server state → collection → user configuration →
+user statistics**. Contention, including a concurrent save, returns node-level
+`busy`. Discard partial copies and never report an empty successful sample.
+Hold state through the bounded owned copy to keep data and revisions coherent.
+Release every lock before measuring and rendering JSON. No borrowed user
+pointer or stored string survives unlock.
+
+| Operation | Projection and bounds |
+| --- | --- |
+| `status` | Constant-size work, including a separately sampled [audit status](./persistence.mdx#audit). |
+| `get-user` | One indexed ID lookup. Return complete permitted fields or a bounded refusal. |
+| `get-user-with-password` | The only detail operation that includes the stored password. Charge its owned copy to the snapshot budget and wipe on release. |
+| `list-users` | Touch at most the requested 1–100 entries. Copy at most 256 complete UTF-8 bytes of each name, skipping email and notes. An invalid inspected prefix gives a null preview and traversal continues. |
+
+Construct views from an explicit list of permitted fields. Never render a
+whole persistence object or copy a whole user and redact it afterward.
+Ordinary detail and page responses omit credentials regardless of other grants.
+
+Check scans, temporary overlap and actual pool allocation against the deadline
+and allowance. The account body cap is 256 KiB. Render ordinary spans in
+chunks, checking time on entry, at least every 256 emitted bytes and before
+success. Preserve per-write overflow and allowance checks. Measure the empty
+list envelope and fitting immutable prefix once, then render that prefix
+without another sizing pass.
+
+### Cursors and edit tokens {#cursors}
+
+| Value | Canonical lowercase hexadecimal fields | Purpose |
+| --- | --- | --- |
+| `edit_token` | 32 instance characters + 16 configuration revision characters | Server-wide optimistic edit precondition sampled with every successful read. |
+| List cursor | Same 48 characters + 16 position characters | Stateless position in current collection order. |
+
+Both refer to a random process-local server instance. Neither grants authority.
+Every accepted configuration edit invalidates both, including same-value and
+unrelated-account edits. Publish removal and replacement revisions under the
+same state write lock. Statistics-only changes leave both valid. Each list page
+reports its current statistics revision and accounting-clock reference.
+
+Check instance, revision and count under the state read lock before indexing.
+Advance only past emitted rows. A budget can shorten a page to a nonempty
+prefix. Timeout or contention cannot issue a partial-success cursor. Producer
+pages follow a separate [immutable snapshot contract](./authentication.mdx#producer-snapshot).
+
+## Preserve object and index ownership {#objects}
+
+Keep API-specific preparation, typed apply and handlers in
+`tunnels/AuthenticationServer/api/`. They use the shared object layer under
+`ww/objects/`.
+
+| Code | Responsibility |
+| --- | --- |
+| `users.c` | Storage, import and copying |
+| `users_index.c`, `users_allowed_ip.c` | Hash indexes and Allowed-IP intervals |
+| `users_update.c`, `users_prepared.c` | Transactions and prepared values |
+| `users_public.c`, `users_runtime.c` | Projections, accounting and runtime migration |
+| `users_internal.h` | Private types and helpers requiring locks |
+
+Borrowed user or string pointers from a collection require external ownership
+when removal or replacement can run concurrently. A successful non-self
+`usersCopy(dest, src)` invalidates every old destination pointer. Failure
+preserves them and self-copy does nothing. Never use standalone indexed-field
+setters such as `userSetId` or `userSetWireGuardAllowedIps` on collection
+members. Use a collection transaction so all indexes change together.
+
+The four fixed-byte credential maps share a typed private template. Name, ID,
+pointer and interval indexes have distinct contracts. User state, credential
+preparation and copy staging share an aligned owned credential value. Construct
+native locks separately. Preserve 32-byte `user_t` alignment and use matched
+aligned allocation and release. Never copy initialized locks by assignment or
+`memcpy`.
+
+Fresh imports derive each credential once and validate structure and indexes.
+`usersValidate` and `userPasswordDataValid` retain full diagnostic checks in
+every build, as do checked additions of arbitrary caller-supplied objects.
+Keep standalone, full diagnostic and general update entry points available.
+
+### Keep each user exportable {#export-bounds}
+
+Every AuthenticationServer account must fit one complete producer page even
+after scalar or statistics values grow. The full-row serializer reserves all
+five string keys and maximum scalar widths, including unsigned decimal strings.
+At startup subtract the maximum-width page metadata and nine-byte response
+frame header from the response payload limit. Give the objects library the
+resulting row allowance. The outer envelope has separate geometry.
+
+Each owned name, password, email, notes or normalized Allowed-IP string carries
+its JSON-escaped content charge and encoding or representability result. Prepare
+replacement metadata before shared locks and transfer it with the text. Preserve
+it through import, name hints, setters, snapshots, copies and moves, including
+fixture replacements. Generic object callers may hold unexportable values.
+Never recover missing metadata by rescanning strings under transaction locks.
+
+Check prospective create, patch and password replacement rows before commit
+under their ownership locks. Overlay selected prepared charges in constant work
+over five fields without reading unchanged text or taking the statistics lock.
+Producer patches use a blocking export-limited transaction. Management handlers
+retain try-locks and deadlines. Generic convenience calls pass `SIZE_MAX` for
+unlimited space. Zero is a real zero-byte limit. Typed size refusal preserves
+all account, index and accounting state. Keep the exact bounded read serializer
+as an independent check.
+
+## Prepare the acknowledgement before commit {#commit}
+
+1. Charge the parser, owned preparation, scratch, new index storage, peak
+   overlap and actual result-pool allocation. Reserve the 256-byte success
+   buffer before mutation. The compact acknowledgement must fit the minimum
+   1,024-byte gateway envelope even with maximum correlation-ID escaping.
+2. Try the operation's locks without waiting. Return `busy` on contention.
+   Under the state write lock, compare the instance and revision in
+   `if_match` before resolving the target, except for creation. A mismatch
+   returns `conflict` without a fresh token.
+3. Guard revision exhaustion before mutation. Advancing from `UINT64_MAX - 1`
+   to `UINT64_MAX` is valid. Refuse further increments without wrapping.
+   Guard producer `AddNewUser` and `UpdateUser` too, and retain an invariant
+   check in the increment helper.
+4. Before the first logical change, acquire all required locks and complete
+   uniqueness, overlap, capacity, scratch and deadline checks. Use the shared
+   ACK formatter for this ID, next revision and token. Finish rendering and
+   check the deadline before publication.
+5. Commit without failure and advance configuration revision once under state
+   ownership. [Record the audit outcome](./persistence.mdx#audit) at the same
+   boundary. Return that transaction's prepared ACK. No allocation, rendering,
+   new snapshot, late deadline refusal or rollback may intervene after commit.
+
+A precommit refusal may leave privately reserved capacity. Preserve all logical
+fields, memberships, counts, pointers, revisions and accounting. Treat missing
+old credential ownership, impossible index counts or absent reserved insertion
+capacity as corruption. Emit a fixed fatal diagnostic and terminate directly.
+Never allocate or rebuild indexes during corrupt removal. Diagnostics must
+never scan or log arbitrary stored names, notes, request bodies or credentials.
+
+### Update configuration {#update-user}
+
+`update-user` requires a nonempty patch with nonempty supplied containers.
+`usersPatchConfigByIdentifier()` and the API share validation, string and CIDR
+preparation, preflight and nonfailing commit. The typed `user_config_patch_t`
+contains a presence bit per editable leaf. It carries no credentials, counters,
+runtime state, creation or first-use timestamps.
+
+Acquire **server state write → collection write → target configuration write**.
+Pin the account through validation and commit. Apply selected leaves under
+`user->lock`, shared with first-use updates. Never acquire the statistics lock
+or merge a copied whole time, limits or statistics structure. Such a merge
+could overwrite concurrent accounting or omitted fields. Disabled and expired
+accounts remain editable by durable ID. Preserve credentials, creation, usage,
+statistics revision, reservations and producer checkpoints.
+
+- Rename with non-advancing erase and reserved insertion without growth. Never
+  reserve `count + 1` and rehash for one edit. Only when renaming, inspect the
+  old name up to 32 KiB plus terminator detection. Refuse larger names unchanged.
+  Other edits must avoid hashing or inspecting that name.
+- Reuse Allowed-IP tree nodes when possible. Check new growth against both
+  1 MiB and the remaining working allowance before allocation or copy. No
+  second index or full-user scan is needed. Hash cluster probing and shifting
+  retain average-case behavior, with no count-independent latency guarantee.
+- Success transfers the prepared patch's owned values, clears aliases and
+  presence masks and consumes the preparation. Only destruction is valid
+  afterward. Busy, timeout and other precommit refusals leave it reusable.
+
+### Create an account {#create-user}
+
+`create-user` takes a caller-selected ID without an edit token. Require unique
+membership in the current collection. Never replace an account or treat an
+identical request as a successful replay. Use the 18 configuration leaves and
+numeric rules for patches. Omitted or empty `config` keeps `userCreate()`
+defaults, including enabled state, a 120,000 ms statistics interval, empty
+strings and zero unlimited or unset limits and expiry. Supplied nested objects
+must be nonempty.
+
+Prepare a fresh private user outside shared locks. Derive credentials from
+the exact password and keep constructor-generated wall-clock creation time.
+Start statistics, first use, runtime and client-local observations empty.
+Wipe password staging and destroy unpublished users on refusal. Release owned
+preparation resources after transfer. A prepared creation remains reusable, including for a duplicate-ID attempt after success.
+
+Try **server state write → collection write** without locking any existing
+user's configuration or statistics. Check revision under state and prioritize
+duplicate ID over other collisions under collection ownership. Share indexed
+preflight and reserved insertion with blocking load and add callers while
+preserving their duplicate precedence. Group credential conflicts under
+`credentials_exist` without revealing keys or other accounts. Crypto, backend
+or native initialization refusal gives `creation_failed`.
+
+Before reserving, check the full allocation geometry for active pointers,
+monotonic stable slots, block pointers, new 64-user blocks, all seven hash
+maps' values and metadata and optional Allowed-IP growth. Include real STC
+rounding, load factors, aligned allocation overhead and unpublished slot and
+string copies. Apply the aggregate working allowance. Creation has no fixed
+1 MiB total growth cap. Reserve name-map capacity for all active users,
+including unnamed accounts, so later renames need no growth. Removed slots
+stay unavailable until collection clear.
+
+Only when name-map growth is necessary, inspect admitted buckets and stored
+names with a cumulative byte-work budget equal to the working allowance.
+Include terminator detection and bounded deadline checks. Refuse before
+rehashing if the scan cannot fit. Check deadlines between reserves. Native
+rehashing and crypto are finite synchronous operations without preemption
+or a strict response-time guarantee.
+
+Prepare an unpublished stable slot, handling lock and string failures first.
+Publish all indexes, active pointer, active count and monotonic slot count
+once without further allocation or rehash. Preserve other accounts,
+statistics revision and producer checkpoints. An offline client cannot admit
+an unknown account until refresh, which must preserve pending accounting.
+
+### Change a password {#change-user-password}
+
+`change-user-password` uses the patch lock order without a statistics lock,
+I/O or worker wait. Disabled, expired and quota-exhausted users remain
+editable. Even a same-password assignment advances revision once.
+
+Derive one owned password and its fixed hashes, UUID and key material outside
+shared locks, once per primitive. Share derivation and locked transfer with the
+objects layer. Wipe owned input, decoded and prepared secrets on all outcomes.
+Securely clear replaced plaintext and temporary secret-equivalent material.
+Under lock, use the authoritative cached length of the old password. Above
+32 KiB return `resource_limit` unchanged. Keep new input scans bounded, check
+deadlines around precommit and make cleanup proportional to the replaced
+allocation. Do not inspect unrelated strings or scan the table.
+
+Check all four credential indexes for other owners, allowing the target's
+own identities. Reserve for every active user, including those without UUIDs.
+Use non-advancing erase and no-growth reserved insertion within current
+capacity. A UUID-form password adds or replaces UUID membership. Switching
+to plain text removes it. Case-equivalent UUID spellings preserve that identity
+while changed derived keys stop resolving. Return `credentials_exist` for
+collisions and `password_change_failed` for backend failure.
+
+Preserve address, ID, count, order, stable slots, configuration and Allowed-IP
+indexes, creation, expiry, first use, traffic, statistics revision, checkpoints
+and reservations. A connected or offline client may accept the previous
+credential until its own valid refresh. Rotation leaves current connections
+alive. [Refresh](./authentication.mdx#install-table) migrates their reservations,
+observations, pending batches and traffic produced during a pull by durable ID.
+
+### Reset traffic {#reset-user-traffic}
+
+`reset-user-traffic` uses the ordinary edit token and prepared ACK. Serialize
+with producer batches. Clear upload and download together and advance **both**
+revisions even on a zero-to-zero reset. Preserve first-use history and producer
+sequence and digest checkpoints. Replaying a previously accepted batch must
+still succeed without charging it again. A new report counts in full.
+
+## Handle lost delivery {#uncertain-delivery}
+
+An API success acknowledges memory. It triggers no immediate save or client
+refresh. A returned node failure means this invocation did not commit.
+[Gateway cancellation](../api/gateway.mdx#registered-api-admission-and-detached-jobs),
+shutdown or a late timeout can conceal a successful commit. Follow
+[uncertain reply handling](../api/protocol.mdx#writes-and-uncertain-replies).
+Never obtain a fresh token and replay a mutation automatically.
+
+- For creation, retain the original ID and inputs. If absent on reread, the
+  first request might still be running. Only an explicit retry decision may
+  submit the same ID again. Never choose a different ID, overwrite credentials
+  or treat `id_exists` as proof of the earlier outcome. IDs have no all-time
+  ledger or cross-crash exactly-once guarantee.
+- For password changes, a new revision alone cannot prove the stored password.
+  An explicitly chosen resubmission with a current token establishes the
+  desired value at that new commit point.
+
+Use `waterwall.authenticationserver_api_concurrency_unit` for competing writes
+and `waterwall.api_authentication_server_views` for real gateway permissions
+and discarded replies. See [registered API coverage](../reference/specialized-validation.mdx#registered-api-coverage)
+for operation-specific fixtures.

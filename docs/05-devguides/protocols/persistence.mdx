@@ -1,0 +1,179 @@
+---
+sidebar_position: 30
+title: "AuthenticationServer persistence and audit"
+sidebar_label: "Persistence and audit"
+description: "Database import, startup recovery, save boundaries, producer rollback, audit admission and writer shutdown."
+---
+
+# AuthenticationServer persistence and audit
+
+An [account API transaction](./account-operations.mdx#commit) commits in memory.
+A primary save records that state on disk. A successful audit write records
+a separately admitted event. Each has its own outcome. Only producer
+[`AddNewUser`](#producer-add) requires a synchronous save as part of insertion.
+
+| Change | Source under `tunnels/AuthenticationServer/` |
+| --- | --- |
+| Load, recover, save and rotate | `common/database.c`, `common/private_file.c` |
+| Roll back a producer addition | `modules/add_new_user/add_new_user.c` |
+| Record a change or sample a rejection | `common/audit.c` |
+| Validate paths, write and rotate the log | `common/audit_config.c`, `common/audit_writer.c` |
+| Quiesce timers, join the writer and save at exit | `instance/stop.c`, `instance/destroy.c` |
+
+## Validate input before publication {#parser-cleanup}
+
+Require unique JSON booleans for server `verbose` and producer
+`allow-stats-push`, `allow-user-pull` and `allow-user-write` within their
+respective objects. Omission defaults to false. Reject invalid types before
+runtime timers start.
+
+Database loading and producer `AddNewUser` validate the complete byte span.
+Reject trailing non-whitespace, malformed UTF-8, raw or decoded NUL and duplicate
+decoded keys. Preserve actual database read length and the cJSON nesting
+policy. The [producer parser limits](./authentication.mdx#producer-limits)
+and APIServer envelope limits apply only at their own boundaries.
+
+Use `configLexicalParseBoundedQuietWithCleanup()` on credential-bearing input.
+Its cleanup callback wipes owned strings before the validator deletes a fully
+parsed but rejected tree. Callers must also wipe accepted trees on release.
+`jsonWipeStrings()` respects cJSON ownership, leaving reference values, borrowed
+children and constant keys alone. Partial trees discarded inside cJSON on
+syntax failure and unowned transport copies fall outside this guarantee.
+
+### Import records and addresses {#import}
+
+Preserve all [database layouts](../../02-noderefs/AuthenticationServer.mdx#database-format).
+The `users` wrapper takes precedence. A string-valued `password` or `pass`
+identifies a standalone record, with `password` preferred. Object values under
+those keys can still represent users in a name map. Reserve at most 64
+speculative records above the current count before validating entries.
+Failed append restores prior records, handles and indexes. Capacity may remain
+allocated.
+
+For Allowed-IP entries trim only surrounding whitespace and require a complete
+`inet_pton` IPv4 or IPv6 address. Preserve prefix checks, host-bit masking and
+overlap rules. IPv4-mapped IPv6 stays IPv6. For example, `::ffff:10.0.0.1/128`
+and `10.0.0.1/32` are distinct for lookup and overlap.
+
+## Recover a database at startup {#recovery}
+
+Restrict permissions on both existing primary and recovery files before
+choosing a candidate. A valid primary still requires restricting an existing
+backup, but there is no need to read it. An absent backup is allowed.
+Restriction failure stops startup without replacing either file. Preserve file
+ownership and process privileges. File and process owners can differ, and a
+root process retains normal filesystem access.
+
+Parse the candidate in isolation. Accept one leading UTF-8 BOM only at the
+database boundary and retain the original bytes for archival. Diagnostics
+identify the category, byte offset and account index or durable ID. Do not
+include source strings or credentials.
+
+| Primary condition | Required action |
+| --- | --- |
+| Valid | Publish only the validated candidate. |
+| Absent | Recover only from a fully validated backup. |
+| Structurally malformed or empty | Validate the backup first. Archive the exact primary bytes already read in an exclusively created private sibling file. Require successful flush and close before atomic restoration. |
+| Native, I/O or construction failure, or otherwise valid account beyond the [export allowance](./account-operations.mdx#export-bounds) | Stop startup with both paths and their contents preserved. |
+
+If archival fails, stop before restoration. Failed restoration leaves the
+archive and backup in place. The operator owns the archive's lifetime.
+Exclude it from recovery candidates and history pruning.
+
+## Save the primary and maintain history {#save}
+
+Only skip a periodic save when the store is clean, a successful process-local
+primary checkpoint exists, the primary is a usable nonempty regular file and
+no history slot is due. A skipped tick changes neither recovery bytes nor
+primary-save telemetry. A health-probe failure must be visible.
+
+- Configuration and new statistics commits mark the store dirty. Exact replay
+  and session enrollment leave it unchanged.
+- Confirmed absence at open requires publishing the valid in-memory table
+  without rotating or requiring a recovery backup. Resume ordinary rotation
+  on subsequent saves. An empty previous primary or a read or close failure
+  refuses the save without rotating the backup.
+- Primary success clears dirty state even if optional history fails. The
+  history slot stays due. Back off failed history writes for one minute without
+  delaying dirty primary saves.
+- Normal shutdown forces a final save of a loaded database. Startup rollback
+  releases all resources without saving. No background disk thread persists
+  [producer checkpoints](./authentication.mdx#usage-batches).
+
+Compute weekly slots by subtracting calendar days from `tm_mday` before local
+`mktime`, with `tm_isdst = -1`. Retain the exact snapshot just written even
+when the clock moves backward, then the lexically latest eligible other
+period names. Success advances the period slot even if pruning fails. Retry
+pruning with the next snapshot.
+
+### Record save health {#save-health}
+
+Keep fixed-size, process-local telemetry under the server lock. Record each
+locked save once at the primary failure or commit decision. Loads and reads
+create no attempts. Use monotonic ages with explicit validity bits so zero is
+valid. Retain the previous success after a failure. Optional postcommit backup
+or sync warnings cannot downgrade primary success. Sampling must never change
+save frequency or durability.
+
+### Roll back a producer addition {#producer-add}
+
+Producer `AddNewUser` forces a synchronous save with the candidate present.
+Hold exclusive transaction ownership continuously from insertion through
+rollback and expose no candidate pointer. On success advance revision and
+mark clean. On failure restore prior dirty state.
+
+Only `usersRollbackUnpublishedLastUserByIdentifier()` can reclaim the most
+recent unpublished slot. The helper locks the collection, verifies the same
+candidate is last active and last allocated, removes its indexes and destroys
+it before decrementing the slot count. Treat identity or storage mismatch as
+fatal. Retain capacity for retries. Ordinary removal invalidates pointers and
+never reuses those slots.
+
+## Audit admission and writer lifetime {#audit}
+
+Validate bounded configured and resolved paths and checked suffix formatting
+before creating the writer. Distinguish unsupported paths, failed parent
+resolution and actual canonical or file-identity collisions. Each failure
+refuses startup. The [audit log reference](../../02-noderefs/AuthenticationServer.mdx#administrative-audit-log)
+defines settings, retention, output fields and durability limits.
+
+Record each committed API or producer mutation at its state-locked revision
+boundary before replying. Report rejection only when the attempt did not
+commit. Anonymous refusals consume no slots. Copy bounded actor and gateway
+metadata and permitted field-name bits. Never copy arbitrary bodies, values
+or credentials. Hold only a short metadata mutex for admission. Never wait for
+space, allocate, render or perform file I/O under it.
+
+| Event | Node-local FIFO admission |
+| --- | --- |
+| Commit | Use any free slot out of 256. |
+| Authenticated rejection | Require occupancy below 16 and pass one node-wide five-second monotonic sample gate. Carry the pending suppression count. |
+| Intentional omission | Saturate separate cumulative and pending counters without changing health. |
+| Actual writer failure | Check before sampling. Count loss and report unhealthy status. |
+
+The independent writer serializes bounded JSONL records, checks append, flush
+and rotation and latches file failure before dropping queued and subsequent
+events. Queue saturation and file failure change audit health only. Never undo
+a commit or report its failure because the audit write failed. The redacted
+`audit` status object is sampled independently, even when disabled.
+
+### Drain the writer {#audit-drain}
+
+Finish submitters through global API quiescence and owner-line drain. Then
+node destruction closes audit admission, signals the writer and joins it.
+This also applies to startup rollback. The writer drains accepted records,
+may append one fixed server-sourced rejection summary using the same sequence
+rules and storage, then closes the checked file. The summary adds no timer
+or callback root. Failure to write it loses one record regardless of how many
+attempts it represents. Shutdown cannot recover records dropped after a writer fault.
+
+The writer never borrows a worker pool or posts into an event loop. Free the
+queue, condition, mutex and node storage only after a successful join.
+A failed join is fatal.
+
+Use `waterwall.authenticationserver_storage_unit` for saves and recovery,
+`waterwall.authenticationserver_audit_unit` and
+`waterwall.authenticationserver_audit_writer_unit` for queue and file behavior,
+and `waterwall.api_authentication_audit` for real gateway and producer outcomes.
+See [registered API coverage](../reference/specialized-validation.mdx#registered-api-coverage)
+for selection guidance.

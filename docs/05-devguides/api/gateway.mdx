@@ -1,0 +1,184 @@
+---
+sidebar_position: 3
+title: "APIServer sessions and dispatch"
+sidebar_label: "Gateway internals"
+description: "How the gateway admits a request, bounds memory and time, delivers a result and shuts down without losing job ownership."
+---
+
+# APIServer sessions and dispatch
+
+## APIServer and public operation boundaries {#apiserver-and-public-operation-boundaries}
+
+APIServer terminates a reliable Layer 4 stream. It borrows the normal line,
+blocks splice and opens no listener. Direct TCP, HttpServer body tunneling
+and KcpServer's reconstructed stream can supply the input. Raw UDP cannot.
+The gateway owns the outer envelope. The registered target owns its body schema.
+
+| When changing… | Start here |
+| --- | --- |
+| Framing, authentication order, selectors or errors | [API protocol](./protocol.mdx) and `tunnels/APIServer/common/{codec,access}.c` |
+| Permission configuration and limit values | [APIServer settings](../../02-noderefs/APIServer.mdx) and `tunnels/APIServer/instance/prepair.c` |
+| Frame admission, progress, deadlines and delivery | `tunnels/APIServer/common/{input,flow,output}.c` |
+| Registration or target handlers | [Node operations](./node-operations.mdx) and `ww/api/node_api.h` |
+| Detached execution, completion or cancellation | `ww/api/dispatcher.h` and `ww/api/dispatcher.c` |
+
+### Prepare and authorize {#authorization}
+
+When a gateway is configured, require a unique nonempty logical name for every
+loaded configuration. Preparation resolves each permission to an immutable
+descriptor. After NodeManager freezes registration, reuse those descriptors.
+
+Apply lexical depth and value limits to the small outer envelope before
+constructing its JSON tree. Keep the [wire checks](./protocol.mdx#request-envelope)
+separate from node-body validation. Pass the exact decoded bytes to the handler
+without parsing or reserializing the body.
+
+Authenticate **every** envelope before target lookup. Count all top-level
+nodes when resolving an unqualified name. Permission filtering must never
+resolve an ambiguous name. Apply the exact configuration, node and operation
+allowlist only after resolution. A missing grant returns `forbidden`, even for
+a read-only operation. Never infer permissions from the command text.
+
+## Bound memory before admission {#memory}
+
+Reserve memory before parsing, copying, dispatching and encoding. Include
+temporary overlap between old and new storage. Bound retained allocation
+charge separately from logical input bytes, fragment count, request count,
+session count, unfinished jobs and output.
+
+- **Request frames.** Grow capacity as bytes arrive. A declared length alone
+  never allocates the unread body.
+- **Unverified sessions.** Charge the synchronized `max_unauthenticated_memory`
+  domain in addition to the ordinary line and total budgets, including parsing
+  overlap and error output. Its default is the larger of one line allowance and
+  one quarter of total memory. Configuration must leave enough total headroom
+  for one handler job. Release the extra charge once on credential verification
+  or during cleanup. Ordinary charges remain until their owners release them.
+- **Handler results.** Reserve at least 4,096 body bytes, even with a smaller
+  envelope cap. A valid diagnostic can then become `response_too_large` when
+  encoded. During preparation, after chain padding is final, check that every
+  possible handler worker's actual pool allocation for that result plus 8,192
+  bytes of parsing metadata fits the working allowance. Do not shrink this
+  allowance to reach a nominal job count.
+
+See [limits and deadlines](./protocol.mdx#ordering-connection-closure-and-limits)
+for a worked example of the simultaneous job and memory limits.
+
+### Decide when to pause input {#input-pressure}
+
+The hard byte limit includes older active and queued requests, raw backlog and
+the partial frame. Ordinary byte watermarks subtract the current frame's copied
+header and body. Otherwise an incomplete frame alone could prevent the input
+needed to finish it.
+
+Predictive Pause checks whether older request bytes plus the next complete frame
+would exceed the hard limit. Before the header arrives, use
+`max_request_envelope + 4`. Once known, use the declared complete size. Count
+already buffered bytes once. Completion or output drain must release the hold
+without waiting for new input. Preserve hysteresis, independent fragment and
+memory limits, and the original frame deadline. Late or coalesced input can
+still exceed a hard cap and close the connection.
+
+Pause and Resume may synchronously finish this borrowed line. Protect the line
+and recheck session membership before continuing, following
+[Part 2](../part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks).
+
+## Dispatch one job per connection {#dispatch}
+
+Complete requests wait in FIFO order. Only the connection owner may resolve a
+session and write the response. A different worker can execute the handler.
+
+1. `nodeApiJobCreate()` copies the request, principal and gateway identity into
+   detached storage and reserves working and result capacity. The job carries
+   the owner WID, synchronized cancellation state and non-reused session and
+   request tokens. It must never hold a raw connection line or a pointer to an
+   owner-local session.
+2. Publish the owner's pending job before calling `nodeApiJobSubmit()`. Dispatch
+   and completion always queue, even on the same worker. Refusal cleanup can run
+   inline. The caller retains its owner reference on every submission result.
+3. The selected worker checks admission and the deadline, then runs the bounded
+   handler synchronously under its [buffer ownership contract](./node-operations.mdx#handler-inputs-context-and-result-ownership).
+   It copies result bytes into detached storage and recycles the result locally.
+4. The connection worker resolves both tokens against live inventory, checks
+   the deadline and materializes output from its own pool. The reply view expires
+   when completion returns. If completion cannot be queued, the owner deadline
+   settles the abandoned request.
+
+Disconnect and timeout can abandon a job but cannot interrupt a running handler
+or release the job's reservation early. A line reference alone protects neither
+the session nor the handler's work. A lost reply can conceal an already
+[committed operation](./protocol.mdx#writes-and-uncertain-replies).
+
+## Make progress without new input {#progress}
+
+APIServer gates output on consumer Pause and Resume. Keep deadlines and hard
+limits active while paused. After a bounded turn, use one embedded owner-loop
+deferral if raw input can be parsed, a queued request has no active job or
+response, or unpaused output remains. A callback that services this work first
+cancels the pending continuation and schedules any remainder for a later turn.
+Do not repeatedly wake the loop just to wait for a job or Resume.
+
+Track the earliest absolute frame, request, output or idle deadline with one
+session timer. Refresh owner-loop time before reusing a published timer with
+`wtimerReset()`. Reset suppresses an obsolete pending expiry. On reset refusal
+close locally without retrying with a new timer. The callback clears its slot
+before driving session progress. A required timer or continuation refusal
+settles this session locally and does not require process shutdown.
+
+### Publish a complete reply {#reply}
+
+Measure the encoded response before emitting its prefix. A node failure is
+still a dispatched result. An oversized result receives a bounded gateway
+error. Recheck the request deadline **after encoding and before publication**.
+Securely discard a late unpublished reply and follow the timeout path.
+Publication ends the request deadline and starts the output deadline.
+
+Once output starts, expiry closes the line. Never inject an error into a
+partial response or let a later expired request overtake the current reply.
+Follow the [wire closure rules](./protocol.mdx#ordering-connection-closure-and-limits)
+for framing, authentication, encoding and timeout failures.
+
+## Clear owned data {#cleanup}
+
+Never log credentials, envelopes, bodies or returned user data. Verify bearer
+tokens with the constant-time comparison. Ordinary index lookups retain their
+own comparison rules.
+
+| Owner | Cleanup boundary |
+| --- | --- |
+| Parser and gateway | Clear decoded tokens immediately after verification, including refusal. Clear unused tokens on schema rejection, with release-time clearing as a backstop. |
+| Connection worker | Clear consumed or discarded input before recycling. Clear retained frames, bodies, tokens and output on completion or owner cleanup. |
+| Handler | Consume the request on every path. Dispatch can touch it again only if the handler returns it. For credential-bearing trees, follow [parser cleanup](../protocols/persistence.mdx#parser-cleanup). |
+| Dispatcher | Clear returned response buffers before pool reuse. At final job release, securely clear detached request and response copies before freeing them. |
+
+Ordinary metadata only needs normal cleanup. These management-operation rules
+cover the owned secret buffers and inline tokens. They make no guarantees about
+configuration, parser-internal partial trees, neighboring transports, OS
+copies or unrelated traffic.
+
+## Registered API admission and detached jobs {#registered-api-admission-and-detached-jobs}
+
+Follow the [shutdown sequence](../part7-shutdown-and-signals.mdx#7-ordered-shutdown-sequence).
+
+1. At entry to `nodemanagerQuiesceRequest()`, NodeManager closes global API
+   dispatch before **any** target's quiesce hook. Waiting for APIServer's hook
+   could admit a callback to a target that has already started quiescing.
+   APIServer closes both total and unauthenticated memory domains.
+2. Before acknowledging quiescence, connection workers cancel timers and
+   continuations and mark pending jobs abandoned. Queued work rejected after
+   admission closes cannot mutate. Admitted handlers finish before their
+   worker quiesces. Keep abandoned work charged until execution settles.
+3. Cancellation may run synchronously, on a foreign thread or after logical
+   death. Release only independently synchronized job ownership and reservations.
+   Never access owner-only session state, emit callbacks or start replacement work.
+4. Source owners drain their lines and invoke borrowed-line cleanup. APIServer
+   never calls `lineDestroy()` or maintains a second owner inventory. Keep
+   session lookup, registry, target, job, pool and domain storage alive until all
+   reachable callbacks settle. Destruction requires no sessions, jobs or
+   reservations in either domain. Unregister descriptors before freeing instances,
+   including startup rollback before any worker runs.
+
+Use `waterwall.api_dispatcher_unit` for job lifetime and
+`waterwall.apiserver_session_unit` for progress, deadlines and session closure.
+Select [real gateway cases](../reference/specialized-validation.mdx#registered-api-coverage)
+when the change affects permissions, framing or transport.

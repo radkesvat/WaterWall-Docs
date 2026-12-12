@@ -1,0 +1,194 @@
+---
+sidebar_position: 26
+title: "QUIC"
+description: "Trace the borrowed application or carrier separately from the line created by the QUIC session."
+---
+
+# QUIC
+
+Trace the borrowed application or carrier separately from the line created by the QUIC session.
+
+**Source** [`tunnels/Internals/QuicCommon/context.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/Internals/QuicCommon/context.c) · [`tunnels/QuicClient/common/output.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/QuicClient/common/output.c) · [`tunnels/QuicServer/common/output.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/QuicServer/common/output.c)
+
+**Focused tests** [`tests/unittests/tunnels/quic/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/quic/)
+
+`QuicClient` and `QuicServer` keep their constructors, lifecycle hooks and
+directional callbacks in the [standard layout](../part5-tunnel-anatomy.mdx#directory-layout). Each node selects application or carrier
+input explicitly and maps generated wire data, decoded application data and
+application pressure in `common/output.c`. `Internals/QuicCommon` shares configuration
+validation, framing and the protocol engine, with its C runtime split into
+context/lifetime, input, flow and timer modules. The shared session maps the
+client's borrowed application to its owned carrier, or the server's borrowed
+carrier to its owned service. Driver references defer engine destruction across
+reentrant callbacks; each exact owned line still dies before its Finish handler
+returns. Node callbacks preserve their explicit direction when mapping Init,
+Finish and flow notifications between the two lines.
+
+## Raw QUIC transforms {#raw-quic-transforms}
+
+`QuicClient` borrows its application's normal line and owns a separate carrier
+line. `QuicServer` borrows its carrier's normal line and owns a separate service
+line. Both use the supplied adapters for sockets. Client upstream plaintext
+becomes next-side carrier data; server upstream carrier data becomes next-side
+plaintext on its service line. Outputs preserve these directions even though the
+transforms have opposite roles. One QUIC v1 connection carries one
+client-initiated bidirectional application stream per association. The client sends encrypted opening
+byte `0x00`; the server validates and consumes it before releasing application
+data, including queued server-first output. It is never application data.
+
+Both nodes initialize and publish local state and companion-line linkage before
+forwarding next Init once on that owned line. Copy routing context before that
+handoff. On the client carrier, clear the destination pin and resolver-DNS
+marker so the connector can select its configured QUIC peer. The copied address
+and port remain available to dynamic routing. An owned line receiving Finish
+must be logically dead before its handler returns. Borrowed lines remain their
+creator's responsibility.
+Client handshake startup is independent of Est. Every supported downstream Est
+is relayed, including repeats; authenticated protocol readiness produces no
+extra Est. Application bytes wait under hard budgets until handshake/stream
+readiness, while input and library output are serialized against reentry.
+Neighbor callbacks run after the QUICHE driver call returns. After each callback,
+check exact line life and local attachment. Application Finish may detach one
+line while the independent session and carrier remain active.
+
+Incoming carrier pressure combines with local application pressure; neither
+reason's Resume releases the other. Notifications without a local hold relay,
+including duplicates. Due loss/ACK alarms and ready FIFO output continue through
+Pause. A separate local send-pressure
+latch asks only the application source to pause when any retained byte count,
+entry count or allocation charge exceeds three quarters of its hard limit.
+Resume requires all three below one half; equality preserves its state. The
+allocation limit is twice the configured byte budget. Accepted unacknowledged
+chunks remain charged, so ACK-only input must be able to release pressure. An external Pause reaching a UDP adapter can stop ACK ingress;
+finite pauses recover when deadlines permit, while prolonged pauses can close
+the association.
+
+### Peer FIN and application Finish {#peer-fin}
+
+A received Finish closes its sender's direction before cleanup and never emits
+back toward that side. Application-side Finish detaches the application
+immediately; neither payload nor pressure may reach it again. Destroy an owned
+service line before returning from its Finish callback. The independent carrier
+and engine continue delivering accepted output and stream FIN, including when
+application Finish preceded handshake readiness. Do not admit new application
+input while closing. Carrier Finish aborts the session and destroys an owned
+client carrier before returning.
+
+On local application Finish or ordered peer FIN, publish the closing state and
+detach the application before releasing its carrier-read hold. Resume a live
+carrier while normal dispatch remains open so ACKs can reach the engine during
+the drain. Preserve the exact carrier reference and session lifetime across the
+callback, then recheck attachment and logical life before continuing.
+
+`close-drain-timeout-ms` defaults to 30,000 and accepts integer values
+1–86,400,000. The first local application Finish or peer FIN starts one fixed
+local delivery deadline, including before readiness. Progress, retries and
+duplicate FIN never extend it. Handshake/idle deadlines, carrier loss and process
+shutdown can close earlier. The setting is local, not negotiated.
+
+An ordered PEER_FIN event follows every decoded byte preceding the FIN. Deliver
+those bytes, detach/finish the application, and drain its already accepted
+outgoing bytes before CONNECTION_CLOSE. Application half-close is not exposed.
+After local FIN acknowledgement and peer FIN, retain protocol closing/draining
+state for a separate fixed interval of at most three probe timeouts, capped by
+the configured close-drain timeout. Do not equate acknowledged payload bytes
+with acknowledged FIN. This phase handles late protocol traffic without
+reopening the application; repeated input cannot extend its deadline. Expired
+unconfirmed delivery is logged and retired. Reset or other protocol failure
+aborts the association.
+
+## Raw QUIC carrier and retention {#raw-quic-carrier-and-retention}
+
+`QuicClient.next` and `QuicServer.prev` exchange one complete QUIC datagram
+per carrier Payload. Their application sides carry a byte stream. Use
+`UdpConnector` with `UdpListener` for direct UDP, or place
+`UdpOverTcpClient` and `UdpOverTcpServer` on the QUIC carrier sides when a TCP
+connection carries the datagrams. Startup validates the payload kinds declared
+on those sides. The application stream can be segmented at any callback
+boundary. See the [four working example chains](https://github.com/radkesvat/WaterWall/tree/main/tunnels/QuicClient/examples).
+
+QUICHE borrows input only for the duration of its call. Complete wire packets
+and decoded plaintext are staged in independently bounded owned events and
+delivered after the driver returns. WaterWall buffers use the line's pool and
+full chain padding. Both QUIC nodes advertise zero additional left padding
+and `kNodeFlagBlocksSplice`.
+
+The default per-backlog limits are 2 MiB and 1,024 QUIC resource entries. These
+entry limits remain local to QUIC rather than part of `buffer_budget_t`. Count queued and
+active application retention together with accepted but unacknowledged engine
+send data, including the opening byte. Carrier admission also counts its queued
+and active input buffers and any partially assembled carrier-body allocation. The engine uses at most 16 KiB per send
+chunk and a FIFO ledger of offsets, lengths and allocation charges; only fully
+acknowledged entries at the front release credit. Partial or out-of-order ACKs
+cannot free later entries across a gap. Each documented backlog also caps
+retained WaterWall allocation charge at twice its byte budget. Overflow closes
+the association rather than discarding arbitrary reliable bytes. These are
+storage-accounting limits, not a total QUICHE heap/RSS cap.
+
+### Receive credit and deadlines {#receive-credit}
+
+The fixed stream and connection receive windows are 16 KiB–16 MiB, no greater
+than the configured receive/storage budget, with receive autotuning disabled.
+The engine permits only application stream 0: the server advertises one incoming
+bidirectional stream, the client zero, and both zero application unidirectional
+streams. It bounds undecryptable packets at eight. QUICHE rejects more than
+16 KiB of buffered CRYPTO receive data per encryption level after processing a
+frame. The enabled crypto-send check rejects growth past 16 KiB only when that
+level already has unsent data; it skips an empty unsent buffer and excludes sent
+but unacknowledged data. This is not a 16 KiB cap on total TLS/CRYPTO retention.
+The engine advertises active connection-ID limit two, disables migration, and
+retains strict pre-validation amplification factor three. The pinned library
+separately caps self-issued active plus retiring IDs at ten and may also retain
+the original destination connection ID; the advertised limit does not describe
+total CID storage.
+Fixed descriptor rings require `(max-buffered-buffers + 1) * 24 <= max-buffered-bytes`.
+Send-ledger backing charges 16 bytes per configured entry. Wire backing charges
+`(max-buffered-buffers + 1) * 24` bytes and plaintext/control backing charges
+`(max-buffered-buffers + 2) * 24` bytes, including empty-ring reservations. The
+shared event ring therefore reserves `2 * max-buffered-buffers + 3` descriptors
+for the two payload backlogs and READY/PEER_FIN/CLOSED control events. PEER_FIN
+preserves decoded-byte order; it carries no application payload. Accepted send
+reservations remain owned by the session after its application line detaches,
+until acknowledged or discarded at deadline/abort. Allocate onward buffers from
+the exact surviving destination line's pool with that chain's full padding.
+The configured maximum emitted datagram size is 1,200–1,452 bytes; ordinary QUIC
+packets may be smaller. Both datagram and framed input are independently bounded
+at 1,472 bytes, regardless of local `max-packet-size`. Keep these internal bounds aligned with the production engine when
+changing its pinned library or admission mapping.
+
+## QUIC session ownership and timers {#quic-session-ownership-and-timers}
+
+QuicClient/QuicServer confine each QUICHE engine, carrier parser, paired lines and
+alarm root to their shared owner WID and that worker's loop. Their clocks use fresh monotonic time
+for protocol deadlines/RTT, with wall time reserved for certificate/protocol
+uses. A single owner-loop timer tracks the earliest QUIC alarm, readiness,
+delivery-drain or closing/draining deadline with upward millisecond rounding.
+If the pump uses its work quota or a callback stages more work at the end of
+the pump, it queues one owner-local continuation. The next turn can resume
+immediately while the protocol timer continues to track its absolute deadline.
+A synchronous pump that runs first supersedes the pending continuation.
+Partial input never extends the total handshake/stream-opening deadline.
+
+The per-worker session registry inventories the client's owned carrier lines and
+the server's owned service lines, including sessions whose application already
+detached while delivery remains outstanding. Borrowed application/carrier lines
+remain owned by their original sources. Quiescence closes new admission and
+detaches timers and pump continuations on their owner workers before acknowledgment.
+Session retirement cancels both before releasing the context. Worker drain
+aborts outstanding delivery, detaches the session's links before callbacks,
+finishes still-live endpoints and destroys every owned line while chains and
+pools remain available. It does not wait for network acknowledgment. Drain must
+remain correct regardless of whether the borrowed source or this node's worker
+hook runs first.
+
+Final destruction requires no sessions, timers, owned lines or active driver
+references before shared configuration is released. Reentrant application Finish
+detaches that application immediately while an independently retained carrier
+may continue its bounded delivery. A local application Finish or peer FIN releases
+any application hold on carrier reads after detachment, while the live carrier can
+still dispatch normally. The driver holds a reference to that exact carrier during
+Resume, which may reenter to deliver input, finish the carrier or close admission.
+Reentrant carrier Finish aborts the session. An active driver frame defers C++
+engine deletion until it returns safely. No callback or alarm may survive final
+retirement. A temporary line reference never substitutes for logical line ownership
+or keeps a finished borrowed application alive for ACK processing.
