@@ -15,14 +15,31 @@ Trace the borrowed application or carrier separately from the line created by th
 `QuicClient` and `QuicServer` keep their constructors, lifecycle hooks and
 directional callbacks in the [standard layout](../part5-tunnel-anatomy.mdx#directory-layout). Each node selects application or carrier
 input explicitly and maps generated wire data, decoded application data and
-application pressure in `common/output.c`. `Internals/QuicCommon` shares configuration
-validation, framing and the protocol engine, with its C runtime split into
-context/lifetime, input, flow and timer modules. The shared session maps the
+application pressure in `common/output.c`. In `Internals/QuicCommon`, `config.c`
+reads the node settings, `quic_credentials.cc` validates the engine configuration
+and constructs TLS credentials, and `quic_engine.cc` drives QUICHE. The C runtime
+separates context lifetime, input, flow and timers. The shared session maps the
 client's borrowed application to its owned carrier, or the server's borrowed
 carrier to its owned service. Driver references defer engine destruction across
 reentrant callbacks; each exact owned line still dies before its Finish handler
 returns. Node callbacks preserve their explicit direction when mapping Init,
 Finish and flow notifications between the two lines.
+
+## Client trust and verification {#client-trust}
+
+When verification is enabled, build the client's BoringSSL `X509_STORE`
+once during node configuration, using either the bundled roots or the
+[configured trust bundle](../../02-noderefs/QuicClient.mdx#client-settings).
+Each configuration owns its own store. Adding the parsed roots directly
+avoids decoding the entire bundle on every connection.
+
+Finish populating the store before publishing the configuration to workers.
+Each verifier borrows it for the lifetime of its engine. Use a fresh
+`X509_STORE_CTX` and peer chain for every verification. Set the hostname
+and server purpose on that context so concurrent handshakes cannot change
+one another's checks. Release the configuration after all engines retire.
+`TestSharedClientTrust` in `quic_engine_test.cc` covers simultaneous handshakes,
+retirement and isolation between configurations.
 
 ## Raw QUIC transforms {#raw-quic-transforms}
 
@@ -113,11 +130,12 @@ delivered after the driver returns. WaterWall buffers use the line's pool and
 full chain padding. Both QUIC nodes advertise zero additional left padding
 and `kNodeFlagBlocksSplice`.
 
-The default per-backlog limits are 2 MiB and 1,024 QUIC resource entries. These
-entry limits remain local to QUIC rather than part of `buffer_budget_t`. Count queued and
-active application retention together with accepted but unacknowledged engine
-send data, including the opening byte. Carrier admission also counts its queued
-and active input buffers and any partially assembled carrier-body allocation. The engine uses at most 16 KiB per send
+The default per-backlog limits are 8 MiB and 1,024 QUIC resource entries.
+Entry limits are local to QUIC. Count queued and active application retention
+together with accepted but unacknowledged engine send data. Before the client
+writes the opening byte, reserve one byte of payload, one entry and one byte
+of allocation charge. Once accepted, the send ledger accounts for that byte
+until its ACK. The engine uses at most 16 KiB per send
 chunk and a FIFO ledger of offsets, lengths and allocation charges; only fully
 acknowledged entries at the front release credit. Partial or out-of-order ACKs
 cannot free later entries across a gap. Each documented backlog also caps
@@ -125,10 +143,29 @@ retained WaterWall allocation charge at twice its byte budget. Overflow closes
 the association rather than discarding arbitrary reliable bytes. These are
 storage-accounting limits, not a total QUICHE heap/RSS cap.
 
+Queue each carrier datagram separately. A short UDP read can arrive in a
+128 KiB buffer whose allocation header alone puts it over the charge limit
+for a 64 KiB backlog. Keep the original buffer when it fits. If only its
+charge prevents admission, a nonempty datagram of at most 1,472 bytes may
+be copied once into a [best-fit buffer](../reference/buffer-pools.mdx#best-fit)
+with the chain's padding. Check the remaining budget before allocating.
+Recycle the original after successful replacement or on terminal refusal.
+The byte and entry limits still apply. The TCP framing adapters own any
+partial datagrams. See `testCarrierAllocationCharge` and
+`testOpeningMarkerCharge` in `quic_node_test.c`.
+
 ### Receive credit and deadlines {#receive-credit}
+
+Both roles select BBRv2 on their own QUICHE connection before sending the
+first packet. This keeps the selection local to each sender without changing
+global library flags or advertising extra connection options. The peer can
+choose its own sender independently. `TestRoundtrip` in `quic_engine_test.cc`
+checks both active controllers after data transfer.
 
 The fixed stream and connection receive windows are 16 KiB–16 MiB, no greater
 than the configured receive/storage budget, with receive autotuning disabled.
+Both default to 4 MiB. A smaller byte budget requires an explicit window
+that fits. See [QUIC tuning](../../02-noderefs/QuicClient.mdx#quic-tuning).
 The engine permits only application stream 0: the server advertises one incoming
 bidirectional stream, the client zero, and both zero application unidirectional
 streams. It bounds undecryptable packets at eight. QUICHE rejects more than
@@ -151,23 +188,41 @@ preserves decoded-byte order; it carries no application payload. Accepted send
 reservations remain owned by the session after its application line detaches,
 until acknowledged or discarded at deadline/abort. Allocate onward buffers from
 the exact surviving destination line's pool with that chain's full padding.
-The configured maximum emitted datagram size is 1,200–1,452 bytes; ordinary QUIC
-packets may be smaller. Both datagram and framed input are independently bounded
-at 1,472 bytes, regardless of local `max-packet-size`. Keep these internal bounds aligned with the production engine when
-changing its pinned library or admission mapping.
+The configured maximum emitted datagram size is 1,200–1,452 bytes. Input
+accepts complete datagrams up to 1,472 bytes regardless of local
+`max-packet-size`. Keep these bounds aligned with the production engine
+when changing its pinned library or admission mapping.
 
 ## QUIC session ownership and timers {#quic-session-ownership-and-timers}
 
 QuicClient/QuicServer confine each QUICHE engine, carrier parser, paired lines and
 alarm root to their shared owner WID and that worker's loop. Their clocks use fresh monotonic time
 for protocol deadlines/RTT, with wall time reserved for certificate/protocol
-uses. A single owner-loop timer tracks the earliest QUIC alarm, readiness,
-delivery-drain or closing/draining deadline with upward millisecond rounding.
+uses. A single owner-loop [deadline timer](../runtime/timers.mdx#deadline-timers)
+tracks the earliest QUIC alarm, readiness, delivery-drain or closing/draining
+deadline with upward millisecond rounding. Clear the fired one-shot's handle
+before entering the pump. The pump may retire the session or schedule a
+replacement while the loop still owns the expired timer.
 If the pump uses its work quota or a callback stages more work at the end of
 the pump, it queues one owner-local continuation. The next turn can resume
 immediately while the protocol timer continues to track its absolute deadline.
 A synchronous pump that runs first supersedes the pending continuation.
-Partial input never extends the total handshake/stream-opening deadline.
+
+Measure the handshake and stream-opening deadline from engine creation.
+Check it before opening the client stream, before writing the marker and
+when either role becomes ready. A worker can cross the deadline inside one
+QUICHE call. An expired marker cannot release READY or any plaintext that
+followed it in the same frame.
+
+The pinned QUICHE `SetNetworkTimeouts` subtracts one second from client
+idle intervals above one second. Compensate its local inputs before TLS
+and after transport negotiation so that 1,001 ms still gives 1,001 ms.
+QUICHE requires its pre-handshake idle interval to fit its total timeout.
+Adjust both local inputs together and keep WaterWall's absolute deadline
+unchanged. Advertise the configured idle value unchanged and use the smaller
+negotiated value for the client alarm. The server keeps QUICHE's three-second
+idle grace period. Recheck `TestClientTimeouts` and `TestLateOpening` in
+`quic_engine_test.cc` when updating QUICHE.
 
 The per-worker session registry inventories the client's owned carrier lines and
 the server's owned service lines, including sessions whose application already
