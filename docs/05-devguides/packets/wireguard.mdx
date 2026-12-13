@@ -30,6 +30,13 @@ selection. It neither searches for a named connector nor reads connector-private
 endpoint state. Framing nodes may convert these datagrams to a stream and back.
 The selected transport owns DNS and socket addressing.
 
+Each node admits up to 512 queued handoffs and 8 MiB of buffer allocation
+plus job storage combined. Release the queue reservation on dequeue or
+cancellation. A running callback owns its packet. When it hands the packet
+to another worker, charge the current allocation again at admission.
+Otherwise the last queued reply can consume its own output slot. Keep the
+ingress reference until the callback or cleanup finishes.
+
 ### Node initialization and MTU {#initialization}
 
 Direct engine callers can pass a separate 32-byte private key to
@@ -42,26 +49,44 @@ ceiling is the smaller of core `misc.mtu` and `WIREGUARDIF_MTU` (1420 bytes).
 Direct callers of `wireguardDeviceInit()` get a 1420-byte ceiling. For outbound
 transport data below the ceiling, round the inner packet length up to a multiple
 of 16 and cap the padded length at the ceiling. At or above the ceiling, encrypt
-the original length with zero padding bytes added. In server connection mode an
-explicit `mtu` also configures the embedded PTC netif. With the setting omitted,
-the PTC netif uses core `misc.mtu` in full.
+the original length with zero padding bytes added.
+
+In connection mode the server gives its embedded PTC netif the same resolved
+MTU even when the setting is omitted. Otherwise a 1500-byte core default could
+let PTC produce a 1500-byte reply before WireGuard adds its headers. Leave the
+[standalone PTC default](../runtime/configuration.mdx#instance-mtu) and the
+shared configuration unchanged.
 
 Configured private, public and preshared keys require canonical Base64 encoding
 of exactly 32 bytes. Decode with an explicit 32-byte output capacity. Checking the
 decoded length after an unbounded write cannot protect the destination.
+For static peers, parse `persistentkeepalive` with the
+[exact integer reader](../runtime/configuration.mdx#json-values). Split
+`allowedips` on commas and trim only the edges of each token. Removing spaces
+inside a token could silently change the selected range.
 
 ### Client queue and carrier identity {#client-queue}
 
-The WireGuardClient timer can send handshake datagrams once next Init returns on
-the live current carrier and downstream pressure permits writes. The client
-processes messages from that exact carrier independently of transport Est. The
-client retains up to 128 inner packets and 1 MiB of allocation while waiting for
-a send key. It drains the FIFO before sending fresh packets. If the final send
-check rejects the key, the engine returns the original plaintext and the client
-restores a dequeued packet at the front. The queue expires 90 seconds after the
-last fresh packet accepted into it. Handshakes, queue admission refusals and
-restoring the head leave that deadline in place. The client discards an expired
-queue before admitting fresh packets or draining on a timer tick or handshake.
+After next Init returns on a live, writable carrier, the first routable packet
+can start a handshake without waiting for the 400 ms maintenance tick or
+transport Est. Process incoming messages from that exact carrier even during Pause.
+Check writability before preparing an initiation. A failed carrier open or
+an existing Pause must leave the five-second initiation interval available
+for the next real attempt.
+
+In `tunnels/WireGuardClient/common/pending.c`, route inner packets before
+retaining them. An unmatched destination must consume no space in the FIFO.
+While waiting for a key or writable carrier, hold up to 128 packets and
+1 MiB of allocation. Charge each buffer with `sbufGetAllocationCharge()`.
+Drop the new packet when either limit would be exceeded.
+
+Drain the FIFO before sending fresh data. Resume can restart the drain.
+Recheck writability before each dequeue because a handoff can synchronously
+pause or replace the carrier. If the final send check rejects the key, the
+engine returns the original plaintext and the client restores the dequeued
+packet at the front. The queue expires 90 seconds after the last fresh packet
+accepted into it. Handshakes, refusals and restoring the head leave that
+deadline in place. Discard an expired queue before admission or delivery.
 Worker 0 recycles packets dropped by the queue at admission, expiry or
 worker stop through its own pool, including packets received from other workers.
 
@@ -83,10 +108,18 @@ with a live carrier can trigger a handshake when its send key is unavailable.
 The server may retain the first packet on that binding for up to 90 seconds.
 Each binding retains at most one existing buffer with an allocation charge of
 at most 128 KiB. All bindings share the node's `max-pending-rekey-bytes` budget.
-Charge the allocation on retention and return it on transfer or discard. Further packets while that slot is occupied are
-dropped. A usable send key releases the held packet to the same authorized
-binding and carrier. Expiry, loss of the carrier, binding retirement and
-shutdown release the held buffer.
+Charge the allocation on retention and return it on transfer or discard.
+Drop further packets for that binding while its unexpired slot is occupied.
+If rekey completes during Pause, a fresh reply after Resume can reach
+`tunnels/WireGuardServer/downstream/payload.c` before the next timer tick.
+Service the held packet first and drop the fresh arrival even if it triggered
+that release. A usable send key, a writable carrier, and sufficient space in the
+node's dispatch queue (`wireguardDispatchCanFitPacket()`) allow release to the
+same authorized binding and carrier. Known dispatch queue pressure keeps the held
+packet in its slot with its original 90-second deadline so newer packets cannot
+overtake it. See [advisory capacity checks and final admission](#deadlines).
+Expiry, loss of the carrier, binding retirement and shutdown release the held
+buffer.
 
 ## Deadlines and clock selection {#deadlines}
 
@@ -116,7 +149,13 @@ rejection and session-secret erasure check fresh time. Generating a cookie
 secret during construction uses a thread-independent clock. The on-wire TAI64N
 timestamp uses wall time.
 
-An already paused carrier or refused worker handoff leaves a due keepalive
+Skip preparing timer output when dispatch has no capacity. For a prepared held
+reply, `wireguardDispatchCanFitPacket()` checks both message count and byte
+budget before taking the packet from its binding slot. The final handoff in
+`wireguardDispatch()` still enforces atomic admission because concurrent
+producers or buffer growth during output preparation can change the final charge;
+a refused handoff consumes the already-taken buffer without returning it to the
+slot. An already paused carrier or refused worker handoff leaves a due keepalive
 pending for the next protocol tick. When many peers are due together, the timer
 rotates send opportunities across peers and still checks each peer for expired
 keys on every pass. A datagram admitted before Pause can finish its handoff on
@@ -174,7 +213,7 @@ revocation and terminal continuity still close the binding gate.
 ## WireGuard worker ownership and retirement {#wireguard-worker-ownership-and-retirement}
 
 WireGuardClient owns and drains one worker-0 normal carrier and its bounded
-initial packet FIFO. WireGuardServer borrows ingress lines from UdpListener.
+packet FIFO. WireGuardServer borrows ingress lines from UdpListener.
 Shutdown detaches each handle and requests Finish through the adapter owner.
 Opening an ingress charges an unauthenticated slot. Its first authenticated
 binding returns the slot. A live ingress losing its last binding must obtain
@@ -199,6 +238,9 @@ successful completion plus fresh account validation permits reuse.
 
 **Focused tests**
 
-- `waterwall.wireguard_client_carrier_unit` and `waterwall.wireguard_server_endpoint_unit` cover carrier behavior.
-- `waterwall.wireguard_user_binding_unit`, `waterwall.wireguard_server_retirement_unit` and `waterwall.wireguard_server_capacity_unit` cover owner and capacity decisions.
-- `waterwall.wireguard_server_lifecycle_unit` covers shutdown.
+- `waterwall.wireguard_client_carrier_unit` covers queue admission, carrier recovery and Pause during delivery.
+- `waterwall.wireguard_server_endpoint_unit` covers static peers and endpoint changes.
+- `waterwall.wireguard_protocol_unit` covers receive ordering and timer behavior.
+- `waterwall.wireguard_server_retirement_unit` covers rekey ordering, blocked-dispatch retention and range retirement.
+- `waterwall.wireguard_user_binding_unit` and `waterwall.wireguard_server_capacity_unit` cover owner and capacity decisions.
+- `waterwall.wireguard_server_lifecycle_unit` covers the embedded MTU, dispatch message/byte limits and shutdown.
