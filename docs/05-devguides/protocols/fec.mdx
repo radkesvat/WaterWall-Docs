@@ -1,0 +1,141 @@
+---
+sidebar_position: 25.5
+title: "Datagram forward error correction"
+description: "Trace FecClient and FecServer through framing, timed repair, peer changes and synchronous Finish."
+---
+
+# Datagram forward error correction
+
+`FecClient` and `FecServer` share a Reed–Solomon implementation with KCP.
+The standalone pair wraps complete datagrams, including any inner protocol's
+handshake. Native KCP FEC operates inside the WWKC envelope and lets KCP see
+duplicate originals so it can acknowledge them again. Keep the two formats
+and duplicate policies separate.
+
+## Roles and ownership {#roles}
+
+The usual chain starts at `UdpListener`, which owns a normal line.
+Each FEC node borrows its line, selects UDP from the destination offer,
+and publishes exact UDP before the opposite Init. Neither creates a line.
+Both neighbors must preserve datagram boundaries. The codec needs resident
+bytes, so each node blocks splice.
+
+| Callback | FecClient | FecServer |
+| --- | --- | --- |
+| Upstream Payload | Encode and forward toward next | Decode and forward toward next |
+| Downstream Payload | Decode and forward toward prev | Encode and forward toward prev |
+
+Forward Est, Pause and Resume in their original directions. A partial parity
+block holds copies of already admitted data. Its deadline can still produce
+repair packets under advisory pressure. No protocol handshake or Est gate
+delays the first original.
+
+Codec callbacks copy complete datagrams into the line's bounded output queues.
+Only drain after the library returns. Nested input may enqueue more packets
+while the outer handoff is in progress. Preserve FIFO within each direction.
+Protect each handoff with a temporary line reference and check that the
+association still exists before draining another packet. A nested Finish can
+clear the slot while the owner is still unwinding.
+
+## Standalone wire format {#wire}
+
+All multibyte fields use network byte order. The 30-byte header precedes
+one coded row. Never cast the datagram to a C structure.
+
+| Offset | Bytes | Field |
+| ---: | ---: | --- |
+| 0 | 4 | ASCII `WWF1` |
+| 4 | 8 | Nonzero random sender ID |
+| 12 | 4 | Block number, wrapping modulo 2³² |
+| 16 | 1 | Configured data count K |
+| 17 | 1 | Configured parity count R |
+| 18 | 1 | Zero on an original, actual data count A on a repair |
+| 19 | 1 | Original index starting at zero, or parity index starting at K |
+| 20 | 2 | Exact byte length of the coded row |
+| 22 | 8 | Client sender ID echoed in replies, otherwise zero |
+
+An original row contains a two-byte payload length followed by the exact
+payload, including a possible empty datagram. Encode lengths along with
+payloads so recovered trailing zeros remain unambiguous. Zero-pad rows
+to the maximum width only for coding. Validate the packet against the
+protocol size limit independently of the local outgoing MTU.
+
+Send each original as it arrives. The first original fixes the flush
+deadline. At K originals or deadline, generate `ceil(A × R / K)` repair rows
+using the matrix for the actual counts. A singleton repair is identical
+to the coded original. Parity always begins at wire index K even on a
+shortened block. Compact these indices to begin at A for reconstruction.
+
+## Peer changes and recovery {#recovery}
+
+Use one peer per line. Each direction generates an independent sender ID.
+Requests use a zero reply field. Before sending its first request, a client
+can receive unaddressed service-first data. Once it sends, accept only
+replies that echo its own ID. These fields identify FEC peers and provide
+no authentication.
+
+Changing to a new sender ID retires the previous receive history. Remember
+the last eight retired IDs so delayed packets cannot switch back immediately.
+When a client restarts on a surviving UDP line, discard old staged output
+and incomplete reverse parity before binding any replies to the new client.
+Otherwise the new client can use parity to reconstruct the previous client's
+response. Skip a discarded partial block number before resuming transmission.
+
+The service receives plain UDP datagrams. `FecServer` stamps each reply with
+the current client ID when it encodes the reply. A service response to an
+earlier request that arrives after the switch therefore carries the new ID.
+Applications that need to distinguish these replies must correlate requests
+and responses across restarts.
+
+Track seen indices in a 64-block window using unsigned sequence distances
+across wrap. Deliver each original or recovered index once, without waiting for
+earlier missing packets. A repair can be the first indication that a short
+block has already received all originals. Release that block immediately.
+Expiration or eviction closes the repair opportunity but preserves the
+duplicate record. An unseen original can still pass within the window.
+
+## Bounds, timers and shutdown {#retention}
+
+Each worker lazily shares the full and most recent shortened coding matrices
+across the standalone node's lines. Both standalone and built-in KCP FEC
+reconstruct only missing originals. Rebuilding missing parity would allocate
+rows that neither receiver uses. Discard the inverse matrix after each repair.
+Caching one inverse per combination of missing shards would let memory use
+grow with the number of distinct loss patterns.
+
+Each active sender retains at most one partial block. Temporary padded
+working storage scales with the total shard count and largest row. Each row
+is bounded by the protocol packet size.
+
+Enforce the per-line RAM profile limits in the node references. Track
+incomplete blocks in arrival order with a fixed deadline per block.
+Apply the retained byte limit to stored receive rows. The two output queues
+share a separate budget for logical bytes and allocation charges. Drop an
+oversized or unadmittable datagram whole. Never split it into smaller
+application packets.
+
+Use one [deadline timer](../runtime/timers.mdx#deadline-timers) on the owning
+worker for the earlier of the pending parity flush and oldest receive expiry.
+Read fresh monotonic milliseconds with `getHRTimeUs() / 1000U` before admitting
+each datagram and when the timer fires. The loop's cached time can lag during
+a busy turn. Process due deadlines before accepting new input, then read the
+clock again when arming the timer so coding time counts toward the deadline.
+Clear the executing one-shot slot before further work. Keep idle lines
+timer-free.
+
+On worker quiescence cancel each tracked timer. The line creator still owns
+its drain. On Finish, unlink the line, cancel its timer, recycle pending
+datagrams, release the codec state and clear the slot before forwarding Finish
+synchronously. No parity is owed after Finish.
+
+## Verification
+
+- `tests/unittests/tunnels/fec/fec_session_test.c` controls loss, timing,
+  duplicate arrivals, wrap, restart, nested Finish and worker shutdown.
+  `caseBusyTurn` advances the clock without dispatching timers.
+  `caseRestartReplies` checks that old parity and replies cannot reach
+  the new client once they have been encoded for the previous one.
+- `tests/cases/fec_roundtrip/` checks both directions through UDP sockets.
+- `tests/cases/fec_kcp_roundtrip/` checks KCP over the standalone pair.
+- `tests/unittests/tunnels/kcp/kcp_fec_test.cc` and the paired KCP fixture
+  exercise the native KCP adapter independently.
