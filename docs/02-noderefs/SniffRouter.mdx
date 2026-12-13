@@ -14,10 +14,10 @@ Sync note: Any change to this file must also be applied to WaterWall/tunnels/Sni
 
 ## Overview
 
-`SniffRouter` is primarily a simple, convenient layer-4 routing node for common
-domain-sniffing setups. It waits for the first upstream payload of a connection,
-sniffs visible bytes, and sends that whole connection to the first matching
-route.
+`SniffRouter` routes a layer-4 connection using its first visible bytes.
+With routes configured, it waits for client data and sends the entire
+connection to the first matching route or the fallback `next`. Without routes,
+it starts `next` immediately.
 
 Most HTTP/1 Host and TLS ClientHello SNI configurations can also be expressed
 with the more flexible [`Router`](./Router.mdx) node. Use `SniffRouter` when you
@@ -89,14 +89,15 @@ Top-level fields:
 | `type` | string | Must be exactly `"SniffRouter"`. |
 | `next` | string | Required. This is the fallback route when no configured route matches. |
 
-`settings` may be omitted or empty. With no routes, all connections use
-top-level `next`.
+`settings` may be omitted or empty. Without `routes`, SniffRouter starts
+top-level `next` during `Init`, so the server can speak first.
 
 ### Settings
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `routes` | array | unset | Ordered list of sniff routes. If present, it must be a non-empty array. |
+| `sniff-timeout-ms` | integer | disabled | Fixed [classification deadline](#first-payload-buffering) in milliseconds, `1..2147483647`. Omit to disable. |
 
 ### Route Object
 
@@ -104,11 +105,11 @@ Each route object accepts:
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `domains` | string or array | Required. Domain patterns used by HTTP/1 Host and TLS SNI detection. |
-| `domain` | string | Alias for a single `domains` entry. Cannot be used together with `domains`. |
-| `detection` | string or array | Optional. Omitted means both `["http1", "tls"]`. |
-| `next` | string | Required. Target node name for matching connections. |
-| `target` | string | Alias for route `next`. |
+| `domains` | string or array | For HTTP/1 or TLS | Domain patterns to match against Host or SNI. |
+| `domain` | string | Alternative to `domains` | A single pattern. Use only one of these two fields. |
+| `detection` | string or array | No | Omitted means both `["http1", "tls"]`. |
+| `next` | string | Yes | Target node name for matching connections. |
+| `target` | string | Alternative to `next` | Alias for route `next`. |
 
 Detection values:
 
@@ -151,8 +152,9 @@ catch `api.example.com` only if the wildcard pattern matched it; note that
 
 ### Domain Matching
 
-Domain matching is case-insensitive. Configured domain patterns are normalized
-to lowercase and trailing dots are removed.
+Domain matching is case-insensitive. SniffRouter lowercases configured patterns
+and removes trailing dots. Only a literal `*` matches every name. A wildcard
+such as `*.example.com.` must still have a suffix after removing trailing dots.
 
 Supported patterns:
 
@@ -165,7 +167,7 @@ Supported patterns:
 Invalid domain patterns:
 
 - empty strings
-- `*.` without a suffix
+- `*.`, `*..` or any wildcard with only dots after the asterisk
 - wildcard forms other than `*.example.com`
 - URLs such as `https://example.com`
 - host:port values such as `example.com:443`
@@ -191,12 +193,14 @@ HTTP Host routing:
           "a.example.com",
           "b.example.com"
         ],
+        "detection": "http1",
         "next": "example_backend"
       },
       {
         "domains": [
           "*.static.example.com"
         ],
+        "detection": "http1",
         "next": "static_backend"
       }
     ]
@@ -217,12 +221,14 @@ TLS SNI routing:
         "domains": [
           "site-a.example.com"
         ],
+        "detection": "tls",
         "next": "tls_site_a"
       },
       {
         "domains": [
           "site-b.example.com"
         ],
+        "detection": "tls",
         "next": "tls_site_b"
       }
     ]
@@ -298,7 +304,7 @@ Read the [`Router` documentation](./Router.mdx) when:
 
 ### Mental Model
 
-`SniffRouter` is a deferred branch selector:
+With `routes` configured, SniffRouter defers branch selection.
 
 - It does not forward upstream `Init` immediately.
 - It waits for the first upstream payload.
@@ -317,9 +323,8 @@ flowchart LR
 ```
 
 :::warning
-`SniffRouter` needs client-side bytes before it can choose a route. Protocols
-where the server must speak first cannot be routed until upstream payload
-arrives.
+Domain routing needs bytes from the client. If the server must speak first,
+omit `routes` to start the default branch immediately.
 :::
 
 ### HTTP Host Detection
@@ -336,9 +341,9 @@ field is omitted.
 }
 ```
 
-With `http1`, `SniffRouter` expects the first visible payload to be an HTTP/1
-request and reads the `Host` header. It then matches that host against the route
-domain patterns.
+With `http1`, SniffRouter recognizes the case-sensitive HTTP/1 methods supported
+by HttpClient and HttpServer, including `PROPFIND` and `M-SEARCH`. It waits for
+the complete request header block before matching `Host` against the domain patterns.
 
 Use this after TLS termination if the inbound wire traffic is HTTPS:
 
@@ -351,20 +356,21 @@ to `next` unless some other route detection matches.
 
 ### TLS SNI Detection
 
-TLS ClientHello SNI detection is also enabled by default when `detection` is
-omitted:
+Omitting `detection` enables both TLS ClientHello SNI and HTTP/1 Host matching.
+For a TLS-only route, select `tls` explicitly.
 
 ```json
 {
   "domains": [
     "*.example.com"
   ],
+  "detection": "tls",
   "next": "tls_branch"
 }
 ```
 
-Use `"detection": "tls"` when this route should inspect only TLS and should
-not also accept an HTTP/1 Host match.
+Plaintext HTTP skips this route even when its `Host` matches the domain.
+It goes to `next` unless another route matches.
 
 This mode is useful before TLS termination:
 
@@ -378,26 +384,30 @@ of reassembly storage; incomplete input still uses the sniff-window cutoff.
 Complete single-record ClientHellos use direct parsing. If no SNI is found, or
 the SNI does not match any route, the connection uses top-level `next`.
 
-### First-Payload Buffering
+### First-Payload Buffering {#first-payload-buffering}
 
-SniffRouter buffers initial upstream bytes until it can classify the connection.
+SniffRouter checks for complete HTTP headers or a complete
+single-record ClientHello before applying the 8,192-byte cutoff. If the input
+still needs more bytes at that point, the connection uses `next`. For example,
+a complete 9,000-byte HTTP header block can match in one delivery. If the first
+8,192 bytes arrive without the final blank line, the connection takes `next`
+even when `Host` is already visible. A ClientHello split across TLS records has
+an 8,192-byte reassembly limit.
 
-HTTP Host and TLS SNI sniffing can ask for more bytes while the first request or
-ClientHello is incomplete. The shared sniff window is bounded:
+Set `sniff-timeout-ms` to limit the time spent waiting for more input.
+For example, `"sniff-timeout-ms": 10000` allows ten seconds from the first
+inconclusive payload. Later fragments do not extend this deadline. If the
+timer expires or cannot start, the connection closes without initializing a
+branch. Selecting a route cancels the timer.
 
-```text
-8192 bytes
-```
+Omitting the setting disables the classification deadline. Listener idle limits
+apply independently. For example, even a partial read on [TcpListener](./TcpListener.mdx)
+refreshes its active idle timeout (default 600 seconds). Its initial timeout
+(default 60 seconds) covers the wait for the first bytes.
 
-Exact classification and buffering rules:
-
-- Complete single-record ClientHellos are parsed and classified first, even if larger than 8192 bytes. Fragmented handshakes have an 8192-byte reassembly limit.
-- If an input is incomplete and the accumulated prefix reaches 8192 bytes, SniffRouter stops waiting and selects the default `next` branch.
-- Incomplete ClientHellos below 8192 bytes remain unassigned; SniffRouter has no classification timer, so listener idle timeouts (e.g. `TcpListener`) govern the unassigned timeout.
-- Initial stream bytes buffered during sniffing are replayed intact to the selected branch in FIFO order; callback and TCP packet segmentation are not preserved. UDP replay preserves each datagram, including empty datagrams.
-
-After a route is selected, later payloads are forwarded directly to the selected
-target or to the default `next`. The connection is not reclassified.
+SniffRouter delivers the original stream bytes in order. Callback
+and TCP packet boundaries can change. Later payloads use the same branch
+without reclassification.
 
 Branch initialization and initial replay preserve FIFO order: input received
 reentrantly during those callbacks waits behind the already accepted first bytes.
@@ -406,8 +416,9 @@ logical-byte limit; exceeding it closes the line. The limit does not reject a
 previously accepted complete first delivery merely because it exceeds the sniff
 window. SniffRouter selects a transport during `Init`, preferring TCP when the
 line offers both. The selected branch receives that exact protocol. For UDP,
-SniffRouter keeps each delivery, including empty datagrams, in a FIFO and copies
-the bytes into a sniffing view. The FIFO admits at most 2 MiB of payload,
+SniffRouter keeps each delivery, including empty datagrams, in a FIFO. It
+inspects the first datagram directly and combines bytes only if it needs more
+input. The FIFO admits at most 2 MiB of payload,
 4 MiB of buffer capacity charge, and 1,024 deliveries, including startup reentry.
 Exceeding any limit closes only initialized sides. Replay preserves each
 datagram's contents, boundaries and order even if the branch changes the
@@ -552,17 +563,18 @@ Source-backed behavior:
 
 | Callback | Behavior |
 | --- | --- |
-| upstream `Init` | Initializes line state and selects the destination transport before sniffing and branch selection. |
-| first upstream `Payload` | Buffers bytes, classifies routes, initializes selected target or default `next`, replays buffered bytes. |
+| upstream `Init` | Selects the destination transport. With no routes, initializes `next` immediately. |
+| first upstream `Payload` | With routes configured, buffers input until it can select and initialize a branch, then replays those bytes. |
 | later upstream `Payload` | Goes directly to the selected target or default `next`. |
-| upstream `Pause` / `Resume` | Forwarded to the selected branch, including duplicates; ignored before selection. They do not gate payload replay. |
+| upstream `Pause` / `Resume` | Before selection, remembers a pending `Pause`. A `Resume` clears it. After selection, forwards every signal, including repeats. |
 | upstream `Est` | Forwarded only to the default branch. Route targets are often adapter/server nodes where upstream `Est` is not valid. |
 | upstream `Finish` | Destroys local line state and finishes the selected target/default branch if one exists. |
 | downstream `Payload` / `Pause` / `Resume` / `Est` | Forwarded back to the previous node. |
 | downstream `Finish` | Destroys local line state before forwarding finish to the previous node. |
 
-Pause/Resume are advisory in both directions. SniffRouter keeps no consumer-pause
-state and does not wait for Resume to finish branch startup or deliver ready input.
+SniffRouter delivers any pending `Pause` after branch `Init` and before replay.
+A newer `Pause` or `Resume` during `Init` supersedes it and passes through
+immediately. Replay proceeds without waiting for `Resume`.
 
 After default-branch Init returns and initial replay settles, SniffRouter destroys
 and zeros its line state and permanently bypasses itself on that line. Configured
