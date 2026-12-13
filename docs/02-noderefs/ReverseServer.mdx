@@ -164,7 +164,7 @@ machine's public egress address, not the gateway's own address.
   accepts reverse links from the `ReverseClient` machine.
 - Use `Bridge` to connect the user/local traffic side cleanly.
 - Invalid reverse-link handshakes are dropped.
-- Large unpaired payloads are dropped once the buffering limit is exceeded.
+- If waiting data exceeds either buffering limit, the server closes the waiting connection.
 - `ReverseServer` is tightly coupled to `ReverseClient`; do not pair it with a
   generic client that does not send the expected reverse handshake.
 
@@ -234,6 +234,11 @@ fragment was incorrect:
 | reverse-link half | A connection from `ReverseClient` that passed the reverse handshake. |
 | local/user half | A connection from the other side of the topology that needs a reverse link. |
 
+Within each worker, the oldest waiting user gets the newest available
+reverse link. For example, if users A and B arrive in that order on the
+same worker and a link becomes available, A gets it. Workers have separate
+queues, so users on different workers may connect in a different order.
+
 When payload arrives on an unpaired reverse-link half:
 
 1. handshake bytes are compared incrementally
@@ -250,6 +255,11 @@ is also held while unpaired. Pairing sends activation and drains eligible older
 bytes before releasing these holds. Consumer Pause keeps its source held; clearing
 a waiting hold never overrides it. Holds and consumer pressure survive migration.
 
+When a waiting TCP peer closes with no unread input, `TcpListener` can
+report EOF while paused. The server removes that half from matching.
+If data precedes the peer's FIN, the listener preserves it and delivers
+the data before EOF when reading resumes.
+
 After pairing:
 
 | Incoming side | Forwarding behavior |
@@ -257,7 +267,7 @@ After pairing:
 | reverse-link payload | forwarded toward the local/user side with upstream payload |
 | local/user payload | forwarded toward the reverse-link side with downstream payload |
 | finish from one side | drains accepted bytes, then closes the peer half |
-| pause/resume | reflected to the paired peer half |
+| pause/resume | controls the paired source together with waiting and backlog holds |
 
 ### Variable-Size Activation
 
@@ -327,7 +337,7 @@ Source-backed callback behavior:
 | upstream `Payload` | Processes the `ReverseClient` handshake before pairing; after pairing forwards to the local/user side with `tunnelNextUpStreamPayload()`. |
 | downstream `Init` | Initializes and registers the local/user half, reports upstream establishment, and attempts pairing without payload. |
 | downstream `Payload` | Waits for or pairs with a reverse-link half; after pairing forwards to the reverse side with `tunnelPrevDownStreamPayload()`. |
-| `Pause` / `Resume` | Forwarded only after a pair exists. |
+| `Pause` / `Resume` | Tracks consumer pressure even before pairing. The paired source resumes only after all holds clear. |
 | `Finish` | Removes an unpaired waiting half or drains accepted bytes before finishing the paired peer. |
 
 After an orderly paired Finish, the surviving half owns queued application bytes
@@ -343,23 +353,25 @@ forwarding useful payload.
 
 ### Cross-Worker Pairing
 
-A new user can notify the owner worker of an idle reverse peer. Either arrival order therefore initiates pairing without further payload. Notifications carry no foreign line pointer.
+Matching starts when a user arrives or a reverse link completes its
+handshake. If a worker has no local match, it can request a link from
+another worker. If that worker has already assigned its last spare, the
+request continues through the remaining workers once. The user can stay
+silent throughout the search.
 
-Waiting lists are per worker. If a reverse-link half arrives on one worker and a
-local/user half is waiting on another worker, `ReverseServer` can move the
-reverse-link half through an internal pipe tunnel layer and then complete the
-pair on the target worker.
-
-This is why a reverse setup can work even when the two halves are not accepted
-by the same worker thread.
+Local and remote spares count against the same waiting demand. If a
+reverse link is already on its way through PipeTunnel for the only waiting
+user, a new local spare stays available for another worker. This matters
+because each link can move only once.
 
 ### Buffering Limits
 
-Each half has one application FIFO with inclusive limits of **2 MiB logical bytes
-and 8 MiB queue charge**, independent of the RAM profile. Waiting data and retained
-startup replay share that budget. A replay dispatch separately limits cumulative
-nested input to 2 MiB and 1,024 deliveries. Empty TCP input is recycled; handshake
-comparison state and the separate activation prefix are protocol metadata.
+Each half has one application FIFO with inclusive limits of **2 MiB of
+logical payload and 8 MiB of queue charge**, independent of the RAM profile.
+Waiting data and startup replay share this budget. Each activation or replay
+dispatch also limits cumulative nested input to 2 MiB and 1,024 deliveries.
+Empty input consumes no entries. Handshake state and the separate activation
+prefix are outside the application budget.
 
 A refused admission closes the waiting half, or both halves if already paired.
 Ready direct payloads do not acquire a backlog or inherit its size limit.

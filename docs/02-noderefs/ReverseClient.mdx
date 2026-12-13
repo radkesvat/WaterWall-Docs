@@ -73,7 +73,8 @@ replace `shared-secret` and the named transport/service nodes for your deploymen
   "name": "reverse-client",
   "type": "ReverseClient",
   "settings": {
-    "minimum-unused": 16,
+    "minimum-unused": 4,
+    "unused-timeout-ms": 30000,
     "reverse-secret-length": 640,
     "reverse-secret": "shared-secret"
   },
@@ -95,6 +96,22 @@ Top-level fields:
 | `next` | string | Required in practical configs. This is the outbound peer path toward `ReverseServer`. |
 
 `settings` may be omitted or empty. If present, it must be an object.
+
+### Optional Settings {#optional-settings}
+
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `minimum-unused` | integer | `4` | Target number of spare links **per worker**, including links still connecting. |
+| `unused-timeout-ms` | integer | `30000` | Base lifetime of a spare in milliseconds, measured from opening. Each lifetime varies by up to 15% in either direction. |
+| `reverse-secret-length` | integer | `640` | Length of the reverse-link handshake. Must be in `1..1024`. |
+| `reverse-secret` | ASCII string | unset | XORs the default handshake bytes with this secret, repeated over the handshake length. Must be non-empty ASCII when set. |
+
+`minimum-unused` and `unused-timeout-ms` accept JSON integers from `1`
+through `2147483647`. Omit a setting to use its default. For example, `4`
+is valid. Values such as `"4"`, `4.5`, `4e0` and `true` fail validation.
+
+`ReverseClient`, `ReverseServer`, and any `SniffRouter` reverse detector in
+front of them must use the same `reverse-secret-length` and `reverse-secret`.
 
 ## Usage and troubleshooting
 
@@ -167,10 +184,13 @@ machine's public egress address, not the gateway's own address.
 
 ### Practical Notes
 
-- `minimum-unused` is a latency/capacity tradeoff. Higher values keep more idle
-  outbound connections ready.
-- Idle pre-opened links are intentional. Do not treat them as leaked
-  connections.
+- With eight workers, the default target is 32 spare streams in total.
+  Without Mux each normally uses its own transport connection. With Mux
+  several streams can share a parent. Allow capacity for active users too.
+- A higher target helps absorb bursts while replacement links open. It
+  also increases idle resource use and the number of links to replace.
+- Set `unused-timeout-ms` long enough for connection setup and activation.
+  A short deadline can cause repeated failures before a link becomes usable.
 - Keep the reverse secret settings identical on both peers.
 - Use `Bridge` to attach the local target side cleanly without inventing custom
   chain fields.
@@ -219,7 +239,11 @@ depend on that direction reversal and the [required adjacency](#required-chain-a
 
 ### Reverse-Link Handshake
 
-Each spare reverse connection starts by sending an internal handshake.
+After the outbound Init returns with the transport line alive, the client
+sends the handshake once, without waiting for Est. If Init returns with a
+Pause still in effect, the handshake waits for Resume. Closing the link
+before Resume cancels the pending handshake. The client closes a link if
+it receives nonempty input before handing the handshake to the next node.
 
 Default handshake:
 
@@ -236,23 +260,34 @@ pre-opened reverse links from the local/user side of the reverse topology.
 
 ### Startup And Pool Behavior
 
-At startup, `ReverseClient` queues a refill command on each worker. Each worker
-creates its own outbound reverse links until its spare target is met.
+At startup, each worker counts queued opens, connecting links and
+established unused links toward its own `minimum-unused` target. During
+normal refill, up to four opens can be queued or connecting per worker at
+once. As they complete, the worker can start more to reach its target.
+Activation removes the link from the spare pool and triggers refill.
 
-For each worker it tracks:
+Est moves a connecting link to unused. Activation can arrive before Est and
+move the link directly to active. Late or repeated Est changes neither
+the active count nor the number of replacements.
 
-- connecting reverse links
-- established but still unused reverse links
+If an opening fails or a link closes before activation, the worker backs
+off to avoid constant retries. After outstanding opens settle, it tries
+one link at a time. The base delay starts at 500 ms and doubles after each
+retry up to 30 seconds. Each delay varies by up to 25% around its base.
+Successful activation or normal expiry of a healthy spare restores normal
+refill. Est alone does not reset the delay.
 
-If the sum is below `minimum-unused`, the node schedules more outbound reverse
-connections on that worker. Once the worker's loop closes normal admission,
-pending starts are canceled or refused and existing pairs are drained.
+#### Spare lifetime {#spare-lifetime}
 
-After the next side reports downstream establishment for a reverse link, that
-link becomes part of the unused pool if it is still connecting. Activation may
-also arrive after transport Init but before Est; completing it moves the link
-directly from connecting to active. Late or repeated Est marks transport readiness
-without changing an active pair's counters or creating another replacement spare.
+The client starts the `unused-timeout-ms` clock when it opens a link.
+It varies each deadline by up to 15% to spread out replacements. With the
+default, the selected lifetime is 25.5 to 34.5 seconds. The idle sweep may
+run later. The same deadline covers connection setup, a paused handshake
+and an incomplete activation prefix. Active links have no spare deadline.
+
+A link that reaches its deadline after Est and handshake handoff, with no
+activation bytes received, expires normally. If setup is still incomplete
+or only part of the prefix arrived, the expiry counts as a failure.
 
 ## Implementation details
 
@@ -260,54 +295,37 @@ without changing an active pair's counters or creating another replacement spare
 
 - Creates outbound reverse links through the next node.
 - Sends a private reverse-link handshake on every spare connection.
-- Keeps a minimum number of unused, established reverse links per worker.
-- Tracks connecting links separately from established-but-unused links.
-- Waits for the remote side to send real payload on a spare reverse link.
+- Tracks connecting and unused links against each worker's target.
+- Waits for `ReverseServer` to assign a link with an activation prefix.
 - When a spare link is consumed, initializes the paired local-facing line toward
   the previous node.
 - Forwards payload, finish, pause, and resume across the paired lines.
-- Replenishes the spare pool whenever a link is consumed or closed.
-- Closes and replaces idle spare links that remain unused for too long.
+- Replenishes the spare pool on activation and healthy expiry, with backoff after failures.
 
 `ReverseClient` is not a normal listener and not a normal connector. It creates
 internal lines itself and uses the ordinary next/previous WaterWall callbacks to
 join the reverse peer path to the local target path.
 
-### Optional Settings
-
-| Setting | Type | Default | Description |
-| --- | --- | --- | --- |
-| `minimum-unused` | integer | `workers * 4` | Minimum spare reverse links to keep ready per tunnel. Must be greater than `0`. |
-| `reverse-secret-length` | integer | `640` | Length of the reverse-link handshake. Must be in `1..1024`. |
-| `reverse-secret` | ASCII string | unset | XORs the default handshake bytes with this secret, repeated over the handshake length. Must be non-empty ASCII when set. |
-
-`ReverseClient`, `ReverseServer`, and any `SniffRouter` reverse detector in
-front of them must use the same `reverse-secret-length` and `reverse-secret`.
-
-Older documentation said changing the reverse handshake required editing the
-source. That is no longer accurate: the current implementation exposes
-`reverse-secret-length` and `reverse-secret` in node settings.
-
 ### Activation Flow
 
-A spare reverse link remains unused until the complete one-time activation
-prefix from ReverseServer has arrived. Its four-byte big-endian total length
-includes the header and must be in `4..65536`. Random padding is discarded
-incrementally with a four-byte header cache and 256-byte scratch, without
-allocating the advertised total length. Split headers/padding and a prefix
-coalesced with application bytes are accepted. Malformed lengths close the pair;
-the existing 30-second idle deadline also covers incomplete activation.
+The client waits for the complete one-time activation prefix from
+`ReverseServer`. Its four-byte big-endian length includes the header and
+must be in `4..65536`. Only the server configures the size range. The
+client caches the header and skips padding in chunks of at most 256 bytes.
+A malformed length closes the pair. Fragments share the original spare deadline.
 
-After consuming the prefix, the client decrements the connecting or unused count,
-removes the idle entry, increments the active count, schedules a replacement
-spare, and initializes the local paired line toward the previous node. A destination greeting can flow immediately,
-even when the user has sent nothing. The activation never reaches the destination.
-Remaining application bytes are forwarded in order, and all later deliveries pass
-through directly. There is no further activation framing and no client setting for
-the server's size range. Nested application input during destination Init/initial
-handoff stays behind older bytes in a FIFO. The original initial body and queued
-input share a 2 MiB logical-byte / 8 MiB queue-charge budget. Nested input across
-one initial dispatch also has a cumulative 2 MiB / 1,024-delivery limit. Empty input is recycled; overflow closes the pair. Ready direct payloads do not use this backlog.
+Once the prefix is complete, the client removes the spare deadline, moves
+the link from connecting or unused to active, requests a replacement and
+initializes the local destination through Bridge. The destination can send
+a greeting before the user writes anything. Only application bytes reach
+the destination, including bytes received alongside the prefix.
+
+During destination Init and the initial handoff, nested input waits behind
+older bytes. The initial body and waiting input share limits of 2 MiB of
+logical payload and 8 MiB of queue charge. One initial dispatch also limits
+cumulative nested input to 2 MiB and 1,024 deliveries. Empty input consumes
+no entries. Overflow closes the pair. Once replay ends, application data
+flows directly without further activation headers or these backlog limits.
 
 After that, payload flows both ways:
 
@@ -317,30 +335,20 @@ After that, payload flows both ways:
 | remote side to local side | next node -> `ReverseClient` -> previous node |
 
 Pause and Resume are forwarded across the paired lines, including repeats.
-Before destination Init, the latest transport Pause is remembered; Resume cancels
-it. An outstanding Pause is relayed after Init returns, before the initial body.
+Before destination Init, the client remembers a transport Pause until Resume.
+It relays any outstanding Pause after Init returns, before the initial body.
 Already admitted application bytes still drain in FIFO order through Pause.
 The node remains active because every delivery maps between two different lines.
 
 ### Finish And Replacement Behavior
 
-If an active paired link closes from either side:
-
-- both internal line states are destroyed
-- the peer side is finished
-- the internal lines are destroyed by `ReverseClient`, because it created them
-- the active counter is decremented
-- a replacement spare link is scheduled
-
-If an unused reverse link closes before pairing:
-
-- connecting or unused counters are updated
-- its idle-table entry is removed
-- both internal lines are destroyed
-- a replacement is scheduled
-
-If a spare link remains unused for about `30 seconds`, the idle timeout closes
-and replaces it.
+When either side closes, `ReverseClient` removes the pair from its
+worker's inventory, updates the counters and clears any spare deadline.
+It finishes the other side if that side has started, then destroys both
+owned lines. Activation already requested a replacement, so closing an
+active pair does not by itself create another spare. At shutdown the worker
+cancels retries, settles queued opens and closes its connecting, unused
+and active links.
 
 ### Direction And Lifecycle Notes
 
@@ -354,9 +362,9 @@ Source-backed callback behavior:
 | upstream `Init` | Disabled; treated as a fatal misuse. |
 | downstream `Init` | Disabled; treated as a fatal misuse. |
 | downstream `Est` from next side | Marks transport established; moves a still-connecting link to unused once. |
-| downstream `Payload` from next side | Activates an unused reverse link or forwards to the paired previous-side line. |
+| downstream `Payload` from next side | Parses the activation prefix on a connecting or unused link, then forwards application bytes to the destination line. |
 | upstream `Payload` from previous side | Forwards local payload to the paired outbound reverse link. |
-| `Finish` | Closes both internal lines for paired links; cleans counters and replaces capacity. |
+| `Finish` | Closes both owned lines and settles their counters. |
 
 ### Node Metadata
 

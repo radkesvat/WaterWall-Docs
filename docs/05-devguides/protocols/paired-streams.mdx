@@ -8,7 +8,7 @@ description: "Use the role of each transport to decide who can send the next cal
 
 Use the role of each transport to decide who can send the next callback and what can survive a close.
 
-**Source** [`tunnels/ReverseClient/common/helpers.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/ReverseClient/common/helpers.c) · [`tunnels/HalfDuplexServer/common/close.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/HalfDuplexServer/common/close.c) · [`tunnels/ConnectionFisherClient/upstream/init.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/ConnectionFisherClient/upstream/init.c)
+**Source** [`tunnels/ReverseClient/common/`](https://github.com/radkesvat/WaterWall/tree/main/tunnels/ReverseClient/common/) · [`tunnels/ReverseServer/common/`](https://github.com/radkesvat/WaterWall/tree/main/tunnels/ReverseServer/common/) · [`tunnels/HalfDuplexServer/common/close.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/HalfDuplexServer/common/close.c) · [`tunnels/ConnectionFisherClient/upstream/init.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/ConnectionFisherClient/upstream/init.c)
 
 **Focused tests** [`tests/unittests/tunnels/reverse/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/reverse/) · [`tests/unittests/tunnels/halfduplex/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/halfduplex/) · [`tests/unittests/tunnels/connectionfisher/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/connectionfisher/)
 
@@ -22,13 +22,39 @@ Use the role of each transport to decide who can send the next callback and what
 
 ## Reverse activation and pairing {#reverse-activation-and-pairing}
 
-ReverseServer borrows both normal halves. The local/user half enters its owner
-worker's waiting list in downstream Init, before establishment can reenter;
-pairing must not require a first application Payload. Reverse handshake validation
-still precedes admission of the reverse half. Either arrival order initiates
-local or cross-worker matching; notifications resolve live peer lists on their
-owner worker and never carry a foreign line pointer. PipeTunnel owns any normal
-companion it creates for migration.
+ReverseServer borrows both normal halves. In downstream Init, append the
+user to its worker's FIFO before Est can reenter. Admit a reverse link
+only after its full handshake passes. Match the oldest waiting user to the
+newest available link on that worker. Always select from the current lists,
+including on nested Payload or after Est or Pause. A callback can have
+paired the caller or moved it to a close drain.
+
+Either arrival order must initiate matching without a first user Payload.
+For a cross-worker match, resolve waiting lists only on their owners and
+never send a foreign line pointer in a matching request.
+[PipeTunnel](./pipe-tunnel.mdx#pipetunnel-worker-handoff) owns the companion
+it creates on the user's worker. A migrated link may serve a local user
+but cannot migrate again. Exclude it from remote availability.
+
+Two workers can observe the same last spare before its owner processes
+either request. If the first request consumes it, continue the second
+request through the remaining workers in one bounded pass. Local and remote
+spares reserve demand against the same waiting user count. A reservation
+never binds a specific line. Recheck demand after claiming a slot.
+
+- For a local spare, remove both halves from their lists and release the
+  reservation before callbacks. If incoming transfers already cover all
+  users, keep the local spare available for another worker. A migrated
+  companion needs no new reservation.
+- For a remote spare, release the reservation if migration fails. Otherwise
+  queue its release after PipeTunnel Init and handshake replay in the
+  receiving worker's FIFO. Recheck local and remote availability on release
+  because another user may have arrived. Cancellation only releases the
+  shared reservation.
+
+Without this coordination, two workers could send their last links for one
+user, leaving an extra companion unable to serve a user elsewhere. Exercise
+both arrival orders with `waterwall.reverseserver_matching_unit`.
 
 After Est returns, hold an unpaired user source with Pause. After validating the
 complete reverse handshake and owning its accompanying application tail, hold
@@ -39,6 +65,11 @@ consumer pressure. Drain eligible older application buffers before releasing a
 source with Resume, and preserve both the waiting hold and consumer pressure
 through PipeTunnel migration. A source may pair, close or admit bounded input
 reentrantly from any notification.
+
+An idle user or reverse link can close while the source is held. Preserve
+[TcpListener's EOF detection](./adapters.mdx#transport-pressure) during
+this wait so a departed peer cannot consume a later match. If unread data
+precedes FIN, preserve its delivery order through Resume.
 
 A pair emits exactly one length-bearing activation prefix before user bytes.
 ReverseClient owns both of its normal lines and opens its destination only after
@@ -53,24 +84,51 @@ application forwarding is direct when the destination has no hold or backlog.
 
 ### Reserve and retire a pair {#pair-lifetime}
 
-ReverseClient queues an initial refill command to each worker. The owner
-reserves a connecting slot before queuing each open. Worker-message admission
-and cancellation own that handoff; the open callback does not resample the
-process request. It transfers the reservation to the pair on success. A refused
-or canceled open returns the reservation once. The shared idle index must
-accept the deadline before the owner allocates either line. Worker Stop drains
-published pairs after effective normal admission closes.
+ReverseClient queues an initial refill on each worker. Count connecting
+reservations and established unused links against the
+[per-worker target](../../02-noderefs/ReverseClient.mdx#optional-settings).
+Reserve each slot on its owner before queuing the open. Keep at most four
+queued or connecting per worker during normal refill. A queued open
+transfers its reservation to the pair or returns it exactly once on
+refusal, cancellation or entry into recovery before dispatch.
+Follow [worker admission](../part7-shutdown-and-signals.mdx#5-run-or-cancel-ownership)
+without resampling the process shutdown request in the callback.
 
-An orderly paired Finish settles the exact departing line synchronously, removes the pair from matching
-and transfers the departing side's pending output to the distinct surviving half. Only a half still on its worker's
-waiting list can match after a reentrant Est or Pause. A draining half completes
-its original pair. Output addressed to the
-finished peer is released. The surviving half receives accepted data under its
-own Pause and then receives Finish. Detached output expires 30 seconds from the
-first Finish. See the [activation prefix](#reverse-activation-prefix).
+Each worker lazily creates its own [indexed idle table](../runtime/idle-tables.mdx#choosing-an-idle-table)
+on the first open. Register the [idle deadline](../runtime/idle-tables.mdx#deadline-clock)
+before allocating either line. Draw each spare's lifetime once on opening
+to spread out replacements. The deadline covers setup, a paused handshake
+and partial activation. Est and prefix fragments never extend it.
 
-Neither reverse node can permanently bypass itself: every paired delivery maps
-between two different normal lines, and Finish still needs that association.
+Send the handshake exactly once after transport Init returns alive and
+unpaused. If Pause still applies, wait for Resume. A Resume during Init
+can clear Pause but cannot send early. Clear the pending send before the
+Payload callback because that callback may resume or close the pair.
+Use [best-fit ordinary storage](../reference/buffer-pools.mdx#best-fit)
+with the pool's onward padding. The server's
+[activation exception](#reverse-activation-prefix) applies only to its
+prefix.
+
+A failed connection or premature Finish must not cause another attempt on every
+worker turn. Let outstanding opens settle and use a single delayed trial
+with jittered exponential backoff. Advance the base delay once per trial,
+so several failures in the same batch share the first delay. An expiry
+before Est, before handshake handoff or during partial activation also
+counts as a failure. Est alone cannot confirm a healthy spare. Successful
+activation or normal expiry of an established spare with the handshake
+sent and no partial activation restores normal refill. Cancel the worker's
+retry timer during quiescence. See `waterwall.reverseclient_owner_drain_unit`.
+
+On an orderly paired Finish, ReverseServer settles the departing line
+synchronously. Discard output addressed to that line and
+[transfer its pending FIFO](../reference/buffer-budgets.mdx#moving-a-queue)
+to the surviving half's budget before clearing the old state. The survivor
+drains only its original pair's output, respecting Pause, then receives one
+Finish. Its [drain deadline](#detached-paired-stream-output) starts at the
+first Finish.
+
+Every paired delivery maps between two different normal lines. Both nodes
+must stay on the path through Finish to preserve that association.
 ReverseServer retains its combined waiting/FIFO/consumer holds as an exact-line
 endpoint. ReverseClient forwards every Pause/Resume once destination Init has
 started. Before that Init, it remembers only an outstanding transport Pause;
@@ -80,20 +138,26 @@ application body. Clear the pending flag before notification so nested signals
 supersede it. Keep the activation FIFO guard and bounds through this
 callback; Pause does not gate the admitted body or nested replay.
 
-ReverseClient accepts activation after transport Init even if Est has not yet
-arrived. Completing activation moves the pair from its current connecting or
+Before handshake handoff, reject nonempty input and close the pair.
+Activation can arrive during the handoff itself, even before Est.
+Completing activation moves the pair from its current connecting or
 unused count to active exactly once. A late or repeated Est marks transport
 readiness without returning an active pair to the spare pool or replenishing it
 again. Est during a partial activation may still move connecting to unused; it
 does not reset the prefix parser or clear pending Pause.
 
-ReverseClient keeps every pair it creates in a per-worker owner registry from
-publication until close, including connecting, unused, and active pairs. Its
-shared idle table is only a starvation timeout index; activation removes an item
-from that index without removing ownership. Expiry, adjacent Finish, reentrant
-Init failure, and worker drain all use one pair-close path that unregisters
-before neighbor callbacks and makes both created lines dead. Worker drain first
-settles idle items, then closes every pair still present in the owner registry.
+ReverseClient keeps each pair in its owner's registry from publication
+through close. The same worker expires its own spares. Activation removes
+the idle item but keeps the active pair in the registry. Expiry, adjacent
+Finish, reentrant Init failure and worker drain all use one close path
+that unregisters the pair before neighbor callbacks and destroys both
+owned lines.
+
+In `onWorkerQuiesce`, stop the local idle timer. In `onWorkerStop`,
+[drain the local table](../runtime/idle-tables.mdx#idle-table-shutdown),
+close any pairs still in the registry, then destroy the table on that
+worker. The drain callback clears the stored handle because the table has
+already detached the item. Never remove the same item again.
 
 ## Reverse activation prefix {#reverse-activation-prefix}
 
@@ -134,6 +198,13 @@ must not produce different connection behavior from an incorrect one. Cross-work
 behind a synthetic handshake, without outward callbacks during preparation.
 
 ### Parse the prefix and release retained input {#reverse-prefix-parsing}
+
+The ReverseClient parser reports incomplete, complete or invalid input.
+It advances the input cursor without dispatching callbacks, recycling the
+buffer or closing the pair. The caller owns the buffer on all three outcomes.
+Recycle an incomplete delivery and await more input. On invalid input,
+recycle and close. On completion, activate the pair and hand off the remaining
+application bytes in order.
 
 ReverseClient caches four header bytes and discards padding incrementally through
 `sbufReadRangeToMemory()` using at most 256 bytes of scratch. Never interpret pipe
