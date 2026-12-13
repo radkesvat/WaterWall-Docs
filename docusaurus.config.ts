@@ -1,6 +1,7 @@
 import { themes as prismThemes } from "prism-react-renderer";
 import type { Config } from "@docusaurus/types";
 import type * as Preset from "@docusaurus/preset-classic";
+import { resolveFallbackLinks } from "./scripts/localeLinks";
 
 // This is a public endpoint, never an API key. An empty value disables the widget.
 const assistantApiUrl = process.env.DOCS_ASSISTANT_API_URL || "";
@@ -83,6 +84,7 @@ const config: Config = {
       {
         docs: {
           sidebarPath: "./sidebars.ts",
+          beforeDefaultRemarkPlugins: [resolveFallbackLinks],
           sidebarItemsGenerator: ({ defaultSidebarItemsGenerator, docs, ...args }) => {
             // Use stable node names so English and Persian share the same order.
             const nodes = docs

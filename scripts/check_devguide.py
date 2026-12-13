@@ -1,4 +1,4 @@
-"""Check English developer guide links after a Docusaurus build.
+"""Check developer guide links after an English or bilingual Docusaurus build.
 
 From WaterWall-Docs, run python3 scripts/check_devguide.py PATH_TO_WATERWALL.
 The source checkout can be sparse. Only its Git index is read.
@@ -49,6 +49,25 @@ errors = []
 guide = Path("docs/05-devguides")
 pages = list(guide.rglob("*.mdx"))
 article = lru_cache(maxsize=None)(Article)
+
+
+def check_article(route):
+    html = args.build / (route + ".html")
+    if not html.is_file():
+        errors.append(f"Missing built page {html}")
+        return
+    for href in article(html).links:
+        url = urlsplit(urljoin("/WaterWall-Docs/" + route, href))
+        if url.scheme or url.netloc:
+            continue
+        target = unquote(url.path.removeprefix("/WaterWall-Docs/")).rstrip("/")
+        # Locale homepages are directory indexes. Docs use flat HTML files.
+        dest = args.build / target / "index.html" if target in ("", "fa") else args.build / (target + ".html")
+        if not dest.is_file() or (url.fragment and unquote(url.fragment) not in article(dest).ids):
+            errors.append(f"{html} broken link {href}")
+
+
+has_persian = (args.build / "fa/docs").is_dir()
 for page in pages:
     for number, line in enumerate(page.read_text(encoding="utf-8").splitlines(), 1):
         for literal, url in source.findall(line):
@@ -56,23 +75,15 @@ for page in pages:
             if path not in tracked:
                 errors.append(f"{page}:{number} missing WaterWall path {path}")
 
-    # The English site strips the numeric directory prefix and uses flat HTML files.
     route = "docs/devguides/" + page.relative_to(guide).with_suffix("").as_posix()
-    html = args.build / (route + ".html")
-    if not html.is_file():
-        errors.append(f"{page} missing built page {html}")
-        continue
-    for href in article(html).links:
-        url = urlsplit(urljoin("/WaterWall-Docs/" + route, href))
-        if url.scheme or url.netloc:
-            continue
-        target = url.path.removeprefix("/WaterWall-Docs/").rstrip("/") or "index"
-        dest = args.build / (unquote(target) + ".html")
-        if not dest.is_file() or (url.fragment and unquote(url.fragment) not in article(dest).ids):
-            errors.append(f"{page} broken link {href}")
+    check_article(route)
+    if has_persian:
+        # A Persian page can link to an English section outside its locale router.
+        check_article("fa/" + route)
 
 if not pages:
     parser.error(f"No English guide pages found under {guide}")
 if errors:
     raise SystemExit("\n".join(sorted(errors)))
-print(f"Verified links and WaterWall source paths in {len(pages)} English guide pages.")
+locales = "English and Persian" if has_persian else "English"
+print(f"Verified WaterWall source paths and {locales} links for {len(pages)} guide pages.")
