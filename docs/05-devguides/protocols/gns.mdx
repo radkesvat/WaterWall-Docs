@@ -24,6 +24,15 @@ client selects TCP from that line's destination offer and the server selects
 UDP. An incompatible offer closes the line before a companion is opened.
 Only a line's creator destroys it.
 
+The client starts the native handshake once carrier Init has returned alive
+and the carrier permits writes. A Resume during Init updates the hold but
+cannot start the handshake. A later Resume can reenter the application,
+so recheck the carrier and its current hold before starting. Queued bytes
+can still need a handshake after application Finish. Check the original
+connection and close deadlines even before startup. Carrier Est is optional.
+See `caseClientStartupPressure` and `caseClientStartupInterrupted` in
+`gns_pair_test.c`.
+
 The server publishes the service association before calling Init. It consumes
 any pending carrier Est before that call and delivers it once if the service
 survives. The first carrier Est received during service Init or Pause can be
@@ -43,11 +52,54 @@ admission open, release the detached application's carrier read hold so ACKs
 for already accepted bytes can arrive. Preserve any independent holds. Carrier
 Finish ends that outgoing drain and retires the exact carrier. Before notifying
 the still-attached application of Finish, hand off the staged receive batch
-followed by complete messages already queued by the native engine. Stop the
-handoff if the application finishes during delivery. A TCP carrier adapter
+followed by complete messages available in the native queue and the
+contiguous reliable stream. Stop the handoff if the application finishes
+during delivery. A TCP carrier adapter
 handles its accepted writes under the [TCP close policy](./adapters.mdx#tcp-socket-close-lingering).
 
+## Reliable delivery and send limits {#reliable-delivery}
+
+The build applies `ww/cmake/dependencies/gns_snp.cmake` to the pinned GNS
+sources. Keep the same connection declaration across the library, external
+transport and stock socket fixture.
+
+- A packet filling a gap can make more complete messages available than
+  the native receive queue can hold. The sender may already have ACKs for
+  the later packets. When a read drains that queue, resume decoding from
+  the stream cursor before reporting a short batch. Take the global lock
+  before reacquiring the connection lock because decoding can change
+  connection state. Keep both queue limits and stop at the next gap.
+- The worker may combine stream bytes already in one receive batch. Release
+  native messages before calling the application and keep the remaining
+  staged buffers available to reentrant carrier Finish.
+- A refused datagram never enters the native in-flight map. Queue its
+  reliable segments for retry and drop the failed packet's references.
+  Otherwise the acknowledged messages can keep the producer paused.
+  Keep retries in stream order within each lane. An ordered retry can
+  append directly after the same lane's tail, avoiding repeated scans
+  of the list under the global service lock during a burst of timeouts.
+- Byte and message budgets apply before submitting a write. They cannot
+  bound packet numbers or retained segment handles. A large message can
+  span many small segments and a retry can retain several references.
+  The serializer checks actual sequence distance and segment count under
+  the connection lock. Reserve room for ACKs and retries, then stop before
+  the peer's 16,384-packet forward jump limit. Do not infer the distance
+  from ping and a packet rate sampled at another time.
+
+See `caseRecoveredBurst`, `caseCarrierQueueRefuses` and `caseSequenceLimit`
+in `gns_session_test.c`. For settings and thresholds see
+[GnsClient](../../02-noderefs/GnsClient.mdx#flow-control-and-memory)
+and [GnsServer](../../02-noderefs/GnsServer.mdx#flow-control-and-memory).
+
 ## GNS port admission and shutdown {#gns-port-admission-and-shutdown}
+
+Install native logging and the lock warning threshold before
+`GameNetworkingSockets_Init` starts the service thread. That thread reads
+the settings at startup without taking the engine user-count lock.
+Join the service thread before clearing logging callbacks, including in
+the process-exit fallback. The thread can flush logs outside the global
+lock, so the flush flag shared with log writers must be atomic.
+`testNativeDiagnostics` exercises the first start and a restart.
 
 GNS sessions and their lines are confined to their owner workers. The native
 service thread publishes datagrams through synchronized port state. The port
@@ -59,9 +111,10 @@ The worker samples fresh monotonic time when a connected GNS session first
 has outstanding bytes and when checking its ACK deadline. Only ACK progress
 renews an active deadline. The session clears it when outstanding bytes reach
 zero. One owner-loop timer tracks the earliest active deadline and periodic
-native status poll. A due one-shot leaves the owner slot before driving the
-session, returns to the slot on successful reset, and leaves reclamation to
-the dispatcher if reset is refused. A refused reset aborts the session.
+native status poll. Keep an existing wakeup that is already early enough.
+A due one-shot leaves the owner slot before driving the session, returns
+to the slot on successful reset, and leaves reclamation to the dispatcher
+if reset is refused. A refused reset aborts the session.
 
 Each worker closes its own GNS session admission and disarms its session
 timers in `onWorkerQuiesce`. A worker whose event loop fails can reach this hook
