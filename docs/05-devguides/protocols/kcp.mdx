@@ -12,6 +12,10 @@ The client owns its transport and the server owns each service line. Follow deli
 
 **Focused tests** [`tests/unittests/tunnels/kcp/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/kcp/)
 
+The [standalone FEC pair](./fec) shares the coding library but wraps entire
+datagrams with its own header. Keep KCP’s internal FEC disabled when using
+that pair and reserve the outer framing in each KCP send budget.
+
 ## KCP node ownership, sessions and pressure {#kcp-node-ownership-sessions-and-pressure}
 
 KcpClient borrows its application line and creates an owned UDP transport
@@ -56,16 +60,28 @@ the shared carrier survives. Carrier loss and worker shutdown abort the drain.
 Advisory pressure never stops protocol updates, acknowledgements,
 retransmissions, due pings or ready wire output.
 
-A ready, open session arms its worker timer for the earliest of the next KCP
-update, the next eligible ping and receive-idle expiry. Ping and expiry are
-measured from the last valid receive. At equality expire before sending a ping
-or accepting input. The driver flushes a due ping or segment retransmission
+A ready, open session wakes for the earliest pending KCP work, eligible ping
+or receive-idle expiry. Keep periodic updates while there are queued or outstanding
+segments, pending ACKs or probes, or a zero remote window. Otherwise the session
+can sleep until ping or expiry. Incoming packets and application writes enter the
+driver immediately. Only a flush can schedule a new segment retransmission.
+Cache the next KCP update after a flush. An ACK may remove a segment and leave
+an early wakeup, so recheck what is due before flushing.
+
+Set KCP's current time to the owner clock before processing an incoming
+datagram, including every ACK recovered through FEC. Otherwise the RTT sample
+can use the previous update tick. A clock refresh must never flush ahead of
+input. Ping and expiry are measured from the last valid receive. At equality
+expire before sending a ping or accepting input. The driver flushes a due ping or segment retransmission
 even when the next periodic KCP flush is later. Ignored input leaves those
 deadlines in force.
 
-Each peer selects its own `kcp-ack-batch` for ordinary data. A value above one
-triggers a flush when the pending ACK count reaches that threshold. An interval
-update or a control flush can send a smaller batch. A large batch can span
+Each peer selects its own `kcp-ack-batch` for ordinary data. For automatic
+batching, check the negotiated close interval before enabling delivery. If
+that interval fits inside one update, acknowledge immediately so a partial
+batch cannot consume the entire drain. Explicit settings keep their semantics.
+A value above one triggers a flush when the pending ACK count reaches that
+threshold. An interval update or a control flush can send a smaller batch. A large batch can span
 several outgoing datagrams according to the sender's KCP MTU.
 KCP updates its fast-retransmit counters at most once per KCP packet carrying
 ACKs. With FEC enabled, one incoming shard can yield several such packets.
@@ -78,7 +94,10 @@ Both nodes negotiate `D = min(close-drain-timeout-ms)` with default 30000 and
 integer range `1..INT_MAX`. The first local or peer closing event fixes the send
 deadline at that event plus D; later packets and handshake progress never restart
 it. An earlier application Finish keeps its original timestamp when negotiation
-shortens D. Previously accepted data drains before exactly one CLOSE is queued.
+shortens D. Request a flush on local Finish through the serialized driver.
+Waiting for the next update can expire a short drain before the first send.
+The flush still waits for readiness and respects the send window. Previously
+accepted data drains before exactly one CLOSE is queued.
 Only KCP acknowledgment of that CLOSE confirms local sending; a flush, empty
 queue before CLOSE, deadline, transport failure or shutdown does not.
 
@@ -91,6 +110,8 @@ until confirmation plus D.
 These fixed obligations bound retention by 2D from the first closing event.
 Expiration wins at deadline equality. Expired local PUSH output is suppressed,
 including within mixed ACK/PUSH datagrams, while required duplicate ACKs survive.
+The output filter relies on `ikcp_flush` emitting all ACKs and window probes
+before the first PUSH. Preserve that order or update the filter together.
 ACK-only retention uses a deadline wakeup rather than continuous KCP ticks.
 
 ### Datagram staging and application holds {#application-holds}
@@ -116,9 +137,13 @@ During ordinary operation, relay carrier Pause/Resume, including repeats, only
 when that session's local hold is absent. Local hold transitions notify the
 application only while the carrier is not paused. Neither reason's Resume may
 release the other's hold.
-After a new server service's Init, deliver any pending carrier Pause even if Init
-also created local KCP pressure: that local notification may have been suppressed
-by the carrier hold, so startup must still establish the service's initial Pause.
+Record the last combined signal delivered to each service before calling it.
+After service Init, deliver a missing Pause if either hold remains. For example,
+Init can queue enough data to trigger local pressure while the carrier is
+paused. A carrier Resume before Init returns clears only the carrier hold.
+During fan-out retain each session through its engine and recheck both holds
+and service attachment after earlier sibling callbacks. The same missed Pause
+can occur when a sibling callback fills another service's queue.
 Notify only a live, attached application whose Init has begun; callback-driven
 Finish must prevent later signals to that retired association.
 
@@ -152,14 +177,26 @@ FEC geometry are checked before decoder access. Handshake settings are an
 8-byte body: network-order 32-bit close interval, data/parity shard bytes and two
 zero reserved bytes. Golden fixtures live in `kcp_session_test`.
 
+Both constructors use the same parser for the settings in the `KcpClient`
+and `KcpServer` node references. Validate exact JSON integers and booleans
+before narrowing.
+Initialize the first retransmission timeout with the configured floor and
+seed congestion credit in bytes after applying the MTU. The peer can advertise
+at most 65,535 segments, so this also bounds the initial congestion window.
+
+Keep the configured receive window as the ACK batch limit before applying
+KCP's 128-segment receive minimum. The minimum lets a fragmented message fit.
 The 16-bit KCP receive-window field advertises available receive segments up to
-65,535. The configured local receive capacity remains in effect. A full queue
+65,535. Larger local receive capacities remain in effect. A full queue
 advertises zero and reports newly available space when the receiver drains it.
 
 ### Application input and FEC retention {#fec-retention}
 
 Application framing still advertises one byte of left padding and blocks splice.
-Forwarding transfers an entire ordinary sbuf. Completed KCP records use the
+Forwarding transfers an entire ordinary sbuf. KCP copies each DATA record
+synchronously. Use the available headroom for its flag, or copy just the first
+chunk if the buffer has no headroom. Once KCP owns that copy, consumed bytes
+provide headroom for the next flag. Completed KCP records use the
 smallest fitting ordinary pool tier while preserving the large tier's reserved
 left padding; the large-buffer receive-size bound still applies.
 This avoids charging a large allocation per small record against the next node's
@@ -168,6 +205,37 @@ there is no second pre-handshake stream queue. Retained nested input uses the
 ordinary budget helpers with 2 MiB logical and 8 MiB allocation-charge bounds,
 without a buffer-count cap. An outer application call copies its complete input
 into KCP before any pressure callback.
+
+In a direct pair the opposite engine can emit an entire flight during a
+single handoff. Size the default send window for the outgoing packet budget
+and the fraction of data shards in each FEC block. A 1024-segment flight with
+4+2 FEC can emit 1536 datagrams and exceed the nested-input budget. This is
+a sizing heuristic. A custom window, a large parity burst or an uncooperative
+producer can still exceed admission. Keep the queue bounds independent of
+the tuning settings.
+
+Check allocation charge as well as payload size before retaining a nested
+datagram. At an IPv4 send budget of 4125 bytes, a full 4097-byte datagram
+crosses the [small buffer boundary](../reference/buffer-pools.mdx#payload-capacities).
+Retaining a 32 or 64 KiB allocation for each packet can close a direct pair
+even when the entire flight fits the byte limit. Both the server carrier and
+the session call `kcpCompactWireInput()` before admitting reentrant wire input.
+Divide the 6 MiB difference between the two limits over the 1024 datagrams
+in a default flight. If a packet's allocation costs more than its length
+plus that 6 KiB allowance, copy it into dedicated ordinary storage and
+recycle the original. These bytes are decoded locally and need no headroom.
+Charge the retained buffer against both limits as usual. Exercise
+`caseDefaultBidirectionalFlight` at both sides of the tier boundary and the
+direct `kcp_fec_roundtrip` case when changing this policy.
+
+An FEC block becomes decodable at the data-shard count, including a single
+parity shard for a 1+1 block. Evict incomplete shards in arrival order. The
+encoder wraps sequence numbers at a block boundary, so numeric sorting can
+otherwise evict new blocks first. Retain a bounded history of completed block
+IDs to skip redundant parity reconstruction. Direct duplicates still reach
+KCP for ACK recovery. The [shared codec](./fec#retention) releases each
+inverse matrix after repair. See `kcp_fec_test` for wrap, reordering and
+retained allocations across distinct loss patterns.
 
 KCP/FEC output callbacks stage exact owned encoded datagram bytes. One batch
 covers an update and optional explicit flush for ACKs, pings, CLOSE or due
