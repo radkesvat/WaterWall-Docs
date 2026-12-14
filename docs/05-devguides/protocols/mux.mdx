@@ -121,7 +121,8 @@ the local association before assigning a CID or sending `Est`.
 A new parent publishes its TCP destination, initialized state, owner inventory
 entry and selection slot before calling upstream `Init`. A slot is a candidate
 for new children. The inventory also contains parents that have stopped
-accepting children but still own work.
+accepting children but still own work. Both count against an optional
+[node memory budget](#node-memory-budget).
 
 MuxClient reserves its trailing worker-state array as part of the checked
 tunnel allocation. Each slot holds the selectable timer or counter parent,
@@ -155,7 +156,8 @@ exercise this ordering.
 
 ## MuxServer admission {#server-admission}
 
-The server initializes a borrowed TCP parent and sends downstream `Est`.
+The server checks the [node memory budget](#node-memory-budget) before
+initializing a borrowed TCP parent and sending downstream `Est`.
 A duplicate Open on a live CID closes the parent. For a fresh CID, check
 worker admission, the per-parent child limit and the memory gate before
 allocating a child.
@@ -599,12 +601,14 @@ See [Part 3's quantity table](../part3-buffers-and-padding.mdx#choosing-the-righ
 | `parent-write-buffer-pause-threshold` | 1–128 MiB charge | Reaching it on the Reactive Mux FIFO pauses all attached open child producers. |
 | `parent-write-buffer-resume-threshold` | 256 KiB–4 MiB charge | Release Reactive Mux FIFO holds at or below it while transport is writable. |
 | `parent-write-buffer-limit` | 4–512 MiB charge | Reactive Mux accepts complete batches up to and including the limit. Overflow closes that parent. Credit Mux uses this limit for [staging and encoding](#sending-and-feedback). |
+| [`memory-budget`](#node-memory-budget) | Disabled | Total reserved buffer capacity across all workers of one node. An exact fit admits the parent. |
 | `detached-buffer-limit` | 2–256 MiB charge | Per instance and worker. Reaching it rejects the newly blocked detached child. L2 defaults to 256 MiB. |
 | `detached-child-limit` | 4,096–12,000 children | Same scope and rejection rule for blocked children. L2 defaults to 12,000. |
 
 The named queue settings accept JSON overrides. Zero disables either detached
-limit independently. Only Reactive Mux allows zero to disable the combined
-receive limit. Individual child and protocol limits still apply.
+limit independently. Only Reactive Mux with `memory-budget` omitted allows
+zero to disable the combined receive limit. Individual child and protocol
+limits still apply.
 The outgoing thresholds have [separate ordering
 requirements](#mux-outgoing-parent-queues).
 
@@ -612,6 +616,41 @@ Mux has no worker-wide pipe quota or cross-parent pipe reservation. The shared
 splice inventory has its own limits. More retained splice data can consume more
 descriptors and kernel capacity under the same queue budget. A decrease in
 charge cannot establish that pipes closed or RSS fell.
+
+### Node memory budget {#node-memory-budget}
+
+When `memory-budget` is set, each MuxClient or MuxServer instance uses
+one [atomic counter](../runtime/workers.mdx#shared-atomic-state) across its workers.
+`MuxCommon/src/mux_memory.c` handles reservations and detached queue charges.
+Keep the queues and their [buffer budgets](../reference/buffer-budgets.mdx#shared-limits)
+on their owner workers. The counter tracks reserved buffer capacity. It excludes
+transient callback and encoding work, metadata, pool caches and other nodes.
+
+Reserve the effective `parent-buffer-limit + parent-write-buffer-limit` in
+one operation before opening or accepting a parent. Reject settings that
+cannot cover one complete reservation. Reserve capacity before advertising
+the [Credit Mux offer](#credit-controlled-parent) so that concurrent parent
+starts cannot promise the same bytes twice. Allocate buffers on demand.
+Child queues share the receive allowance. Credit staging and encoding share
+the write allowance.
+
+- If reservation fails, MuxClient skips that fixed slot and can select an
+  eligible parent on the same worker. In any mode, finish the incoming
+  borrowed child downstream if no parent is available. MuxServer refuses
+  the borrowed carrier with downstream Finish before Est.
+- Keep retired and closing parents charged through cleanup. If a carrier
+  callback destroys its parent during `muxCreditPump()`, the independent
+  credit record still owns staged output until the pump unwinds.
+- On [parent loss](#parent-loss), transfer the charge of each surviving
+  child queue from the reservation. Keep both paused and deferred writable
+  queues charged even when the [detached limits](#detached-queues) are
+  disabled. Release each charge once on discard or before handing off a
+  popped buffer. A change of worker-local queue binding alone frees no
+  node capacity.
+
+Check for zero remaining reservations at instance destruction. A worker
+stop hook can return while a neighboring owner still has borrowed lines
+to [drain](#shutdown).
 
 ### Receive pressure {#receive-pressure}
 
@@ -622,10 +661,16 @@ parent_receive_charge = incoming_stream_charge
 
 Keep `splicestreamCharge()` separate from the mutable child aggregate. Each
 child queue binds to the stable parent budget while attached. Both protocols
-use `SIZE_MAX` for its logical byte limit. Reactive Mux uses `SIZE_MAX` for
-charge and applies policy limits separately. Credit Mux caps attached queue
-charge at `parent-buffer-limit - 1` and [checks the stream against the remaining
-space](#packed-receive-queues). A pop releases queue and aggregate usage before callbacks.
+use `SIZE_MAX` for its logical byte limit. A pop releases queue and aggregate
+usage before callbacks.
+
+- Credit Mux caps attached queue charge at `parent-buffer-limit - 1` and
+  [checks the stream against the remaining space](#packed-receive-queues).
+- Reactive Mux normally uses `SIZE_MAX` for charge and checks combined pressure
+  after parsing. With a [node budget](#node-memory-budget), also cap attached
+  queue charge at `parent-buffer-limit - 1`. Close the child whose next entry
+  would exceed this cap. Otherwise parent loss inside a callback could detach
+  more data than the parent reserved before pressure recovery runs.
 
 Only the queue may modify its [ordinary tail](#packed-receive-queues).
 Reconcile the mutable active head after every consumption. Consuming a
@@ -957,6 +1002,7 @@ affected roles in both directions.
 | --- | --- |
 | Protocol selection | Exercise both constructors with `mux_selector_cases.h`. Check omissions, explicit choices, aliases, conflicts, invalid values, selection source and the independent adaptive setting. |
 | Profile defaults | `caseProfileConfiguration` in `mux_parent_output_cases.h` checks both constructors and protocols across all six profiles, independent overrides and infeasible Credit Mux slot counts. The wire probe checks the actual M1 offers. |
+| Node memory budget | `mux_selector_cases.h` checks exact JSON input. `muxclient_capacity_dispatch_test.c` exercises partial fixed pools and rotation. `muxserver_admission_concurrency_test.c` races workers for one reservation and checks reuse after release. Check detached charges and reentrant teardown in `mux_credit_pair_test.c`. |
 | Credit and storage | `muxcommon_credit_test.c` checks boundaries and a reference sum. `mux_packed_cases.h` and `mux_credit_wire_cases.h` cover fragmented input, queue charges and the wire codec. |
 | Sender window | `muxcommon_credit_test.c` checks feedback timing, growth caps and debt after shrink. In `muxcommon_credit_parent_test.c`, check late payloads, duplicate Pause, idle restart and sibling progress. `independentSenderWindows` in `mux_credit_pair_test.c` pairs a fixed client with an adaptive server. |
 | Credit and line lifetime | `muxcommon_credit_parent_test.c` checks residual credit, closing slots and sparse progress. `mux_credit_pair_test.c` drives both nodes synchronously. Check both TLS close fixtures with blocked output. |
