@@ -109,7 +109,7 @@ Important defaults:
 | Field | Default | Description |
 |---|---|---|
 | `host` | none | Optional expected host. Mismatches are rejected. |
-| `path` | `/` | Expected request path. |
+| `path` | `/` | In single mode, match the entire request path including any query string. Split mode uses path templates and separate field checks. |
 | `method` | `POST` | Expected request method for non-WebSocket HTTP transport. |
 | `status` | `200` | Integer from `200` through `599`, excluding `204`, `205` and `304`. WebSocket accepts `100` through `599` but generates its own handshake status. |
 | `headers` | none | Extra response headers. Values must be strings. |
@@ -117,7 +117,12 @@ Important defaults:
 | `no-split-upload-buffering-limit` | `false` | Test-oriented option that disables the normal upload buffering limit before the download half joins. |
 
 A `HEAD` response cannot carry tunnel data. Only the upload half of a split
-connection can use `HEAD`. WebSocket supplies its own handshake method.
+connection can use `HEAD`.
+
+For HTTP body transport, `HttpServer` rejects `method: "CONNECT"` at startup
+when `http-version` is `2` or `"both"`. Even with a custom upgrade token,
+`"both"` allows direct HTTP/2. Use `POST` on both nodes. WebSocket chooses
+its own handshake, including extended CONNECT over HTTP/2.
 
 `content-type` is selected from Waterwall's built-in content-type table. For a custom response value that is not in the table, set it through `headers`.
 Content types match the complete media type, so `font/woff2` remains distinct from `font/woff`.
@@ -160,7 +165,7 @@ applies to data held at one time, so transfers may exceed it in total.
 
 | Field | Default | Description |
 |---|---|---|
-| `close-drain-timeout-ms` | `30000` | Fixed HTTP/2 response-drain deadline after backend Finish, in milliseconds. Integer range: `1` through `86400000`. |
+| `close-drain-timeout-ms` | `30000` | Maximum time in milliseconds to finish a response in `2` or `"both"` mode, including pending handshakes and HTTP/2 WebSocket Close replies. Integer from `1` through `86400000`. |
 | `verbose` | `false` | Enables more protocol, handshake, and framing logs. |
 
 ### HTTP Version Modes
@@ -172,6 +177,10 @@ applies to data held at one time, so transfers may exceed it in total.
 | `1`, `1.1`, `http1`, `http1.1` | Force HTTP/1.1. |
 | `2`, `2.0`, `http2`, `h2` | Force direct HTTP/2. |
 | `both`, `any`, `auto`, `1.1+2` | Detect direct HTTP/2 or handle HTTP/1.1, including optional upgrade. Detection waits for a complete HTTP/2 preface while the bytes match its prefix. |
+
+Omit `http-version` for `"both"`. Numeric values must equal `1`, `1.1` or
+`2` (including `2.0`). Other numbers such as `1.5`, unsupported strings
+and other JSON types fail at startup.
 
 ## Usage and troubleshooting
 
@@ -214,7 +223,7 @@ In `http1-mode: "single"`, one HTTP/1.1 request carries the upload side and one 
 - request body bytes are forwarded to the next node as Waterwall payload
 - response payload from the next node is emitted as the HTTP response body
 - the response uses `Transfer-Encoding: chunked`
-- downstream `Finish` sends the final response chunk before the real Waterwall finish is forwarded
+- if the backend finishes during a write, `HttpServer` completes the active response and queued body bytes in order before sending the final zero-length chunk and forwarding `Finish`
 
 The request parser supports chunked bodies, `Content-Length`, and requests with no body. Chunked trailers are consumed internally.
 
@@ -232,6 +241,10 @@ Split mode pairs two HTTP/1.1 requests into one Waterwall line:
 
 `HttpClient` supplies a fresh 128-bit CSPRNG pairing ID made from two `fastRand64()` values (16 bytes from the thread's ChaCha20 stream) and formatted as 32 lowercase hexadecimal characters. The server uses it as ordinary routing metadata to match the upload and download halves. Add `TlsServer`, `EncryptionServer`, or another security node if the deployment needs protected transport.
 
+The main line inherits the upload connection's source address, peer port,
+listener port, line mark and user entries, whichever half arrives first.
+For example, a Router after `HttpServer` matches `source-port` against the
+upload listener port even if the download used a different port.
 The separate upload body's end propagates upstream `Finish` on the logical main line.
 
 This mode is designed to match `HttpClient` split mode on the other side.
@@ -353,7 +366,13 @@ the connection. The separate startup queue allows **2 MiB** of payload and
 `TcpListener` has separate 16 MiB limits for retained write payload and capacity charge; exceeding either closes the
 connection. Its `large-send-buffer` / `large-recv-buffer` settings affect kernel buffers, not these queue limits.
 
-When the next node finishes, accepted response bytes can still be waiting for the client's flow-control credit.
+If the backend sends a greeting and closes before the request headers arrive,
+`HttpServer` keeps the greeting until it can validate the request and send the
+response. In `"both"` mode this wait also covers protocol detection and an
+incomplete upgrade request. With no response data to send, a backend failure
+before the HTTP/2 request stream opens closes the connection without waiting.
+
+Accepted response bytes can also be waiting for the client's flow-control credit.
 `HttpServer` keeps its HTTP/2 state and borrowed carrier line available, processes control frames such as WINDOW_UPDATE,
 and discards further request-body data, including already decoded queued events. If the service paused carrier
 reads, including before an h2c upgrade, HttpServer arms the deadline and resumes the carrier so it can read
@@ -367,14 +386,15 @@ A disconnect inside an active final-byte callback also clears wire state immedia
 The suspended output frame holds allocation storage only and stops when the callback returns.
 
 `close-drain-timeout-ms` bounds this wait, with a default of 30000 milliseconds and an integer range of 1 through
-86400000. The deadline starts at the first backend Finish. Incoming traffic, WINDOW_UPDATE and partial response
+86400000. The deadline starts when the backend finishes or the peer initiates a WebSocket Close over HTTP/2,
+whichever comes first. Incoming traffic, WINDOW_UPDATE and partial response
 progress do not restart it. If response DATA and END_STREAM have not reached the previous node by expiry, the node
 discards the remaining response, frees HTTP state and finishes only the still-live carrier direction. It sends no
 callback toward the finished backend. Completion, carrier closure and stream cancellation cancel the timer;
 process shutdown aborts the wait immediately.
 
-This setting applies to direct HTTP/2, h2c-upgraded HTTP/2 and WebSocket over HTTP/2. HTTP/1.1, split HTTP/1.1 and
-custom raw upgrades keep their existing final-output format and do not wait for HTTP/2 flow-control credit.
+HTTP/1.1-only configurations, including split mode, have no such wait.
+Once the protocol is known, only HTTP/2 responses need flow-control credit.
 The `http2-data-limit` setting and transport idle timeout apply independently of the drain deadline.
 The deadline covers HTTP response work up to handoff or expiry. In either case `HttpServer` sends `Finish` to the
 live carrier. A TCP adapter applies its [TCP close policy](../05-devguides/reference/line-protocols.mdx#tcp-socket-close-lingering)
@@ -438,6 +458,11 @@ After the handshake:
 - ping and pong are handled internally
 - a close frame is sent before the real Waterwall finish
 
+Over HTTP/2 the Close reply consumes DATA credit. If the peer's window
+allows only part of the frame, `HttpServer` waits for `WINDOW_UPDATE` within
+`close-drain-timeout-ms`. The last DATA frame carries both the end of the
+reply and the `END_STREAM` flag.
+
 ## Implementation details
 
 ### Finish And Lifecycle Behavior
@@ -450,10 +475,11 @@ After the handshake:
 
 In an HTTP/1-only same-line path, the implementation marks the sender finished,
 settles final bytes and HTTP state, then forwards the required Finish synchronously.
-In H2-capable configurations the service is already logically dead before final
-wire output begins. HTTP/2 credit and the fixed deadline belong only to that
-surviving wire. Neither path reflects pressure, payload or Finish toward a closed
-service, and no response continuation retains the retired service slot.
+In HTTP/2-capable configurations, backend `Finish` destroys the service line
+before the wire completes the response. A peer WebSocket Close over HTTP/2
+detaches the service and queues its notification before replying. Only the
+wire needs credit and the fixed deadline. The response can finish without
+calling the detached service.
 
 Split mode creates and manages the logical Waterwall line that joins the upload and download HTTP halves. The transport halves are closed without treating them as independent service connections.
 
