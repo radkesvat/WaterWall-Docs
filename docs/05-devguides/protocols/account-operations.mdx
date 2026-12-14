@@ -21,10 +21,12 @@ and `change-user-password`.
 | Operation | Inputs and preconditions | Maximum JSON bytes / depth / lexical values |
 | --- | --- | --- |
 | [Read views](#read-views) | `status`, `get-user`, `get-user-with-password`, `list-users` | 4,096 / 2 / 16 |
+| [Public changes](#public-changes) | `get-user-changes`, optional reader position or part token | 4,096 / 2 / 16 |
 | [Update configuration](#update-user) | `id`, `if_match`, nonempty sparse `patch` | 32 KiB / 4 / 64 |
 | [Create account](#create-user) | `id`, `password`, optional `config` | 32 KiB / 4 / 64 |
 | [Replace password](#change-user-password) | `id`, `if_match`, `password` | 32 KiB / 1 / 16 |
 | [Reset traffic](#reset-user-traffic) | `id`, `if_match` | 4,096 / 2 / 16 |
+| [Delete an account](#delete-user) | `id`, `if_match` | 4,096 / 2 / 16 |
 
 Count keys in lexical limits. Apply limits before constructing a JSON tree.
 Require canonical nonzero unsigned decimal strings for IDs and exact nonempty
@@ -65,7 +67,7 @@ without another sizing pass.
 
 | Value | Canonical lowercase hexadecimal fields | Purpose |
 | --- | --- | --- |
-| `edit_token` | 32 instance characters + 16 configuration revision characters | Server-wide optimistic edit precondition sampled with every successful read. |
+| `edit_token` | 32 instance characters + 16 configuration revision characters | Server-wide optimistic edit precondition sampled by status, detail and list reads. |
 | List cursor | Same 48 characters + 16 position characters | Stateless position in current collection order. |
 
 Both refer to a random process-local server instance. Neither grants authority.
@@ -78,6 +80,51 @@ Check instance, revision and count under the state read lock before indexing.
 Advance only past emitted rows. A budget can shorten a page to a nonempty
 prefix. Timeout or contention cannot issue a partial-success cursor. Producer
 pages follow a separate [immutable snapshot contract](./authentication.mdx#producer-snapshot).
+
+### Freeze public changes separately {#public-changes}
+
+Use the [changes reader schema](../../02-noderefs/AuthenticationServer.mdx#get-user-changes)
+for cursor, timing, budget and error semantics. No edit token or credential
+projection belongs in this operation. The API handler authenticates no user
+and creates no subscription on a producer line.
+
+1. Under exclusive state ownership, record each committed change through
+   `authenticationserverFeedChangedLocked()`. Supply the durable ID and exact
+   membership, with `profile` for changes to summary fields such as first use,
+   or `removed` for a retired membership. Ordinary counters and activity only
+   need a metric update. Reserve ID zero for target coverage. The hook takes
+   no collection or statistics lock and the first baseline starts the ring.
+2. On the calling worker, try the state write lock to manage the independent
+   read leases. Freeze paired clocks, coverage and a finite watermark. A
+   baseline copies bounded summary pages. A delta coalesces the retained
+   interval by ID and membership, combining profile changes and removals,
+   then uses indexed lookups. Keep removals distinct across recreation.
+   Both paths use nonblocking collection and user reads. A reader gap can
+   invalidate only that reader.
+3. Derive account eligibility from the public summary, using wall time for
+   absolute expiry and accounting time for relative expiry. Never feed an
+   observed connection count or speed back into the decision. Copy scalar
+   activity from the same completed [grid window](./live-measurements.mdx#coverage)
+   as coverage. Empty polls
+   cannot advance that window.
+4. Keep immutable public projections for multipart reads within the shared
+   byte and lease limits. Freeze part boundaries based on escaped name bounds,
+   gateway allowance and pool charge. Copy only one part into handler storage
+   and unlock before measuring and rendering. Repeat requests can recover
+   the final part after lost delivery. Reclaim expired leases at the next
+   read and release all storage after API jobs have settled at destruction.
+
+The cursor's random scope and keyed tag are private to the feed and retired
+when the target or lineage changes. Verify authority on every request through
+the [gateway](../api/gateway.mdx#authorization). Reject malformed or mixed
+continuation and committed tokens. Never expose a producer epoch or use the
+edit-token prefix as a reader identity.
+
+`waterwall.authenticationserver_api_unit` freezes a baseline across edits,
+traffic and creation, then covers same-ID retirement and recreation, lost
+terminal delivery, capacity refusal, expiry and history loss. The real
+[server views case](../reference/specialized-validation.mdx#gateway-edits)
+verifies independent grants and a live producer commit.
 
 ## Preserve object and index ownership {#objects}
 
@@ -143,8 +190,8 @@ as an independent check.
    overlap and actual result-pool allocation. Reserve the 256-byte success
    buffer before mutation. The compact acknowledgement must fit the minimum
    1,024-byte gateway envelope even with maximum correlation-ID escaping.
-2. Try the operation's locks without waiting. Return `busy` on contention.
-   Under the state write lock, compare the instance and revision in
+2. Try the [store writer and state locks](./persistence.mdx#transactional-store)
+   without waiting. Return `busy` on contention. Under the state write lock, compare the instance and revision in
    `if_match` before resolving the target, except for creation. A mismatch
    returns `conflict` without a fresh token.
 3. Guard revision exhaustion before mutation. Advancing from `UINT64_MAX - 1`
@@ -155,10 +202,16 @@ as an independent check.
    uniqueness, overlap, capacity, scratch and deadline checks. Use the shared
    ACK formatter for this ID, next revision and token. Finish rendering and
    check the deadline before publication.
-5. Commit without failure and advance configuration revision once under state
-   ownership. [Record the audit outcome](./persistence.mdx#audit) at the same
-   boundary. Return that transaction's prepared ACK. No allocation, rendering,
-   new snapshot, late deadline refusal or rollback may intervene after commit.
+5. Keep the candidate private through the synchronous
+   [journal commit](./persistence.mdx#transactional-store). For replacements,
+   the storage layer has separate working space for the prior account and
+   its exported replacement. [Deletion](#delete-user) journals the identity
+   before removing the account. Return `storage_unavailable` only after a
+   definite refusal and any required rollback. On success advance
+   configuration revision once, publish
+   policy and [record the audit outcome](./persistence.mdx#audit) under the
+   same state ownership. Return the prepared ACK. Never change that outcome
+   because publication, delivery or a deadline check came late.
 
 A precommit refusal may leave privately reserved capacity. Preserve all logical
 fields, memberships, counts, pointers, revisions and accounting. Treat missing
@@ -175,10 +228,11 @@ preparation, preflight and nonfailing commit. The typed `user_config_patch_t`
 contains a presence bit per editable leaf. It carries no credentials, counters,
 runtime state, creation or first-use timestamps.
 
-Acquire **server state write → collection write → target configuration write**.
+Acquire **writer → server state write → collection write → target configuration write**.
 Pin the account through validation and commit. Apply selected leaves under
-`user->lock`, shared with first-use updates. Never acquire the statistics lock
-or merge a copied whole time, limits or statistics structure. Such a merge
+`user->lock`, shared with first-use updates. The journal captures the
+affected account with statistics, using separate ordered locks. The patch
+itself must never merge a copied whole time, limits or statistics structure. Such a merge
 could overwrite concurrent accounting or omitted fields. Disabled and expired
 accounts remain editable by durable ID. Preserve credentials, creation, usage,
 statistics revision, reservations and producer checkpoints.
@@ -186,7 +240,8 @@ statistics revision, reservations and producer checkpoints.
 - Rename with non-advancing erase and reserved insertion without growth. Never
   reserve `count + 1` and rehash for one edit. Only when renaming, inspect the
   old name up to 32 KiB plus terminator detection. Refuse larger names unchanged.
-  Other edits must avoid hashing or inspecting that name.
+  Other edits skip this index check. Journaling and policy publication
+  also serialize the affected account after validation.
 - Reuse Allowed-IP tree nodes when possible. Check new growth against both
   1 MiB and the remaining working allowance before allocation or copy. No
   second index or full-user scan is needed. Hash cluster probing and shifting
@@ -211,7 +266,7 @@ Start statistics, first use, runtime and client-local observations empty.
 Wipe password staging and destroy unpublished users on refusal. Release owned
 preparation resources after transfer. A prepared creation remains reusable, including for a duplicate-ID attempt after success.
 
-Try **server state write → collection write** without locking any existing
+Try **writer → server state write → collection write** without locking any existing
 user's configuration or statistics. Check revision under state and prioritize
 duplicate ID over other collisions under collection ownership. Share indexed
 preflight and reserved insertion with blocking load and add callers while
@@ -239,12 +294,13 @@ Prepare an unpublished stable slot, handling lock and string failures first.
 Publish all indexes, active pointer, active count and monotonic slot count
 once without further allocation or rehash. Preserve other accounts,
 statistics revision and producer checkpoints. An offline client cannot admit
-an unknown account until refresh, which must preserve pending accounting.
+an unknown account until policy catch-up or a replacement image. Preserve pending accounting in either case.
 
 ### Change a password {#change-user-password}
 
-`change-user-password` uses the patch lock order without a statistics lock,
-I/O or worker wait. Disabled, expired and quota-exhausted users remain
+`change-user-password` uses the patch lock order. The credential-index
+transaction needs no statistics lock. The storage layer also captures the
+account and flushes the journal before publishing the replacement. Disabled, expired and quota-exhausted users remain
 editable. Even a same-password assignment advances revision once.
 
 Derive one owned password and its fixed hashes, UUID and key material outside
@@ -267,7 +323,7 @@ collisions and `password_change_failed` for backend failure.
 Preserve address, ID, count, order, stable slots, configuration and Allowed-IP
 indexes, creation, expiry, first use, traffic, statistics revision, checkpoints
 and reservations. A connected or offline client may accept the previous
-credential until its own valid refresh. Rotation leaves current connections
+credential until it installs the policy change. Rotation leaves current connections
 alive. [Refresh](./authentication.mdx#install-table) migrates their reservations,
 observations, pending batches and traffic produced during a pull by durable ID.
 
@@ -279,10 +335,41 @@ revisions even on a zero-to-zero reset. Preserve first-use history and producer
 sequence and digest checkpoints. Replaying a previously accepted batch must
 still succeed without charging it again. A new report counts in full.
 
+### Delete an account {#delete-user}
+
+[`delete-user`](../../02-noderefs/AuthenticationServer.mdx#delete-user)
+and `reset-user-traffic` share the strict request parser and prepared
+acknowledgement in `tunnels/AuthenticationServer/api/conditional_account.c`.
+Register them separately. Only the deletion handler can retire the membership.
+
+1. Under the [writer and state locks](./persistence.mdx#transactional-store),
+   check the edit token and revision capacity. Resolve the current account
+   by ID and copy its membership without copying the name or credentials.
+2. `authenticationserverStoreRetire()` journals the ID and membership together.
+   The writer serializes mutations while readers can still observe the old
+   committed account during the flush. Keep no borrowed user pointer across
+   this boundary. Recovery must match both fields before removing a record.
+3. After the commit, remove the indexed account exactly once. Failure at
+   this point indicates corruption. Advance the configuration revision and
+   preserve the statistics revision and producer checkpoints. Publish the
+   retired pair through `authenticationserverPolicyRetireLocked()` to
+   subscribers and the [public reader](#public-changes). The audit field
+   marker is `account`.
+
+A recreated ID receives a new membership. Preserve the old removal even
+when the replacement falls in the same reader interval. Check exact
+[usage replay](./authentication.mdx#usage-batches) before resolving current
+memberships. An accepted attempt for the retired account can still be
+confirmed. Never return the successor's balances for that attempt.
+The [two-location case](../reference/specialized-validation.mdx#account-sync)
+holds a baseline and a usage reply through deletion and recreation, then
+checks the old and new credentials, live connections and independent balances.
+
 ## Handle lost delivery {#uncertain-delivery}
 
-An API success acknowledges memory. It triggers no immediate save or client
-refresh. A returned node failure means this invocation did not commit.
+An API success acknowledges a [store commit](./persistence.mdx#transactional-store).
+Delivery to connected locations happens independently. A returned node failure
+means this invocation did not commit.
 [Gateway cancellation](../api/gateway.mdx#registered-api-admission-and-detached-jobs),
 shutdown or a late timeout can conceal a successful commit. Follow
 [uncertain reply handling](../api/protocol.mdx#writes-and-uncertain-replies).
@@ -296,6 +383,9 @@ Never obtain a fresh token and replay a mutation automatically.
 - For password changes, a new revision alone cannot prove the stored password.
   An explicitly chosen resubmission with a current token establishes the
   desired value at that new commit point.
+- For deletion, the same ID can already refer to a successor. Reread and
+  verify the intended account before considering another deletion. A new
+  edit token would apply to the current membership.
 
 Use `waterwall.authenticationserver_api_concurrency_unit` for competing writes
 and `waterwall.api_authentication_server_views` for real gateway permissions

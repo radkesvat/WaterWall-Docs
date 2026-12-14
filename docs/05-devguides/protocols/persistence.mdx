@@ -7,13 +7,15 @@ description: "Database import, startup recovery, save boundaries, producer rollb
 
 # AuthenticationServer persistence and audit
 
-An [account API transaction](./account-operations.mdx#commit) commits in memory.
-A primary save records that state on disk. A successful audit write records
-a separately admitted event. Each has its own outcome. Only producer
-[`AddNewUser`](#producer-add) requires a synchronous save as part of insertion.
+An [account API transaction](./account-operations.mdx#commit) and a producer
+usage ACK both require a [store commit](#transactional-store). A primary
+save checkpoints that state. An [audit write](#audit) separately records an
+admitted event. [Stopped operations](#offline-maintenance) use the same
+recovery and exclusive ownership as the server.
 
 | Change | Source under `tunnels/AuthenticationServer/` |
 | --- | --- |
+| Order commits and recover the journal | `common/store.c`, `../Internals/AuthenticationCommon/journal.c` |
 | Load, recover, save and rotate | `common/database.c`, `common/private_file.c` |
 | Roll back a producer addition | `modules/add_new_user/add_new_user.c` |
 | Record a change or sample a rejection | `common/audit.c` |
@@ -61,7 +63,85 @@ For Allowed-IP entries trim only surrounding whitespace and require a complete
 overlap rules. IPv4-mapped IPv6 stays IPv6. For example, `::ffff:10.0.0.1/128`
 and `10.0.0.1/32` are distinct for lookup and overlap.
 
+## Commit account changes and usage {#transactional-store}
+
+Treat the primary and journal as one store. Acquire the sibling lock before
+reading either file and hold it through the final save. The lock spans
+atomic replacements of the data files. Reject links and nonregular journal
+files. Keep credentials, producer names, checkpoint digests, backups and
+staging files private. The checksum detects damage and cannot authenticate
+a file supplied by an untrusted source.
+
+The checkpoint contains a store lineage, a monotonically increasing commit
+revision, configuration and statistics revisions, user memberships and
+producer checkpoints keyed by configured name. Enrollment journals a
+new epoch before invalidating an earlier session. Removing a producer
+from the configuration leaves its last checkpoint in the store. A
+configuration change or reset journals one complete affected account.
+Create a new membership from the commit revision and ignore external
+membership hints on import and producer creation.
+
+1. Acquire the writer mutex **before** the state write lock. Use
+   `authenticationserverStoreTryWriteLock()` on the calling API worker.
+   A producer write envelope, checkpoint save, session expiry and session
+   removal take the blocking pair. The writer mutex pins collection
+   membership and the authoritative sessions through a transaction.
+2. Before the first journal entry, checkpoint a newly imported table with
+   its generated lineage and creation times. Also checkpoint at the 128 MiB
+   threshold before accepting a new operation. Refuse admission if the store
+   cannot accept another bounded transaction.
+3. For billing, validate the entire original batch. Append its exact digest,
+   body, producer, receipt clamp, lineage and next commit together. Release
+   the state lock during the synchronous enrollment or usage journal flush,
+   keeping the writer mutex. Readers, policy delivery and disposable live
+   observations can use the preceding committed image. They must never
+   retire a session, mutate the account table or acquire the writer mutex
+   under the state lock. Reacquire the state lock before publishing balances,
+   earliest use, the checkpoint, revisions and notifications.
+4. For [retirement](./account-operations.mdx#delete-user), journal the ID
+   and membership under the same writer ownership as usage. Readers see
+   the previous account during the flush. Remove exactly that membership
+   from the indexes after commit and publish the removal to both histories.
+   Replay must verify the same pair. A replacement at that ID has its own
+   membership and cannot inherit an old report.
+5. For management and producer edits, preserve one affected before-image.
+   The state lock hides provisional values, including indexed credentials,
+   until the journal flush succeeds. A definite refusal restores the same
+   indexed user, or reclaims an unpublished insertion. Never acknowledge or
+   publish a failed edit. [Producer additions](#producer-add) checkpoint
+   synchronously instead. Never render a late timeout as a definite refusal
+   after a commit.
+6. The synchronous caller owns completion. No callback, background queue
+   or worker message is needed for a disk result. A slow filesystem can
+   delay an event worker. Do not retry an uncertain administration request
+   automatically. A failed append truncates and flushes the failed suffix.
+   If a definitive rollback fails, terminate immediately without a final
+   save. Only recovery can resolve the result.
+
+The shared journal uses the four-byte magic `WWJ1`, a big-endian unsigned
+32-bit body length and its bitwise complement, 32 SHA-256 bytes and the
+body. Bound each record to 64 MiB and the file to 256 MiB. Verify the header,
+body length, digest and domain-specific payload before replaying a record.
+A matching but incomplete final record can be truncated and flushed before
+reuse. A corrupt complete record stops recovery. Atomic replacement writes
+the new checkpoint before removing its covered suffix. If the old suffix
+survives a crash, skip covered commits and require the exact next revision
+and lineage for every subsequent record. See `testJournalReplay()` in
+`waterwall.authenticationserver_storage_unit` for torn input, failed flush,
+reset, producer replay and checkpoint rotation. Flush the journal directory
+on recovery and after replacement. A successful rename followed by a failed
+directory flush leaves the new file visible, with its durability uncertain.
+Leave appends disabled until a complete replacement succeeds. Server
+compaction only replaces a suffix already covered by a durable primary.
+
 ## Recover a database at startup {#recovery}
+
+Require the managed checkpoint's journal even when it contains no records.
+An invalid store checksum, malformed metadata, mismatched lineage or
+nonempty journal without a usable primary stops startup. Never replay a
+journal against a historical backup. If recovery can use an older primary
+image, generate a new lineage and clear the checkpoints. Quarantine old
+uncertain reports for operator reconciliation.
 
 Restrict permissions on both existing primary and recovery files before
 choosing a candidate. A valid primary still requires restricting an existing
@@ -88,13 +168,18 @@ Exclude it from recovery candidates and history pruning.
 
 ## Save the primary and maintain history {#save}
 
+Capture the checkpoint under the state lock. Hold the writer mutex through
+file replacement and release the state lock while staging immutable bytes.
+A provisional producer addition keeps both locks through its private save.
+A primary directory-sync warning leaves the covered journal in place.
+
 Only skip a periodic save when the store is clean, a successful process-local
 primary checkpoint exists, the primary is a usable nonempty regular file and
 no history slot is due. A skipped tick changes neither recovery bytes nor
 primary-save telemetry. A health-probe failure must be visible.
 
-- Configuration and new statistics commits mark the store dirty. Exact replay
-  and session enrollment leave it unchanged.
+- Configuration, fresh enrollment and new statistics commits mark the
+  checkpoint dirty. An exact replay leaves it unchanged.
 - Confirmed absence at open requires publishing the valid in-memory table
   without rotating or requiring a recovery backup. Resume ordinary rotation
   on subsequent saves. An empty previous primary or a read or close failure
@@ -103,8 +188,8 @@ primary-save telemetry. A health-probe failure must be visible.
   history slot stays due. Back off failed history writes for one minute without
   delaying dirty primary saves.
 - Normal shutdown forces a final save of a loaded database. Startup rollback
-  releases all resources without saving. No background disk thread persists
-  [producer checkpoints](./authentication.mdx#usage-batches).
+  releases all resources without a shutdown save. In either case release
+  the journal lock after all producer and API work settles.
 
 Compute weekly slots by subtracting calendar days from `tm_mday` before local
 `mktime`, with `tm_isdst = -1`. Before restricting permissions or pruning,
@@ -117,6 +202,23 @@ retention. See `checkHistoryPeriodNames()` in `waterwall.authenticationserver_st
 Retain the exact snapshot just written even when the clock moves backward,
 then the lexically latest eligible other period names. Success advances the
 period slot even if pruning fails. Retry pruning with the next snapshot.
+
+### Maintain a stopped store {#offline-maintenance}
+
+The [offline operations](../../02-noderefs/AuthenticationServer.mdx#offline-maintenance)
+use the same exclusive store and recovery functions as AuthenticationServer.
+Keep the lease through validation, mutation and publication. A stale primary
+timestamp cannot prove that the journal has no new commits. Compare both the
+lineage and commit revision under that lease before modifying a private table.
+Only publish a successful edit through the store save operation. On refusal,
+destroy the private table without a shutdown save.
+
+Reuse the indexed account transactions, export ceiling, public projections and
+JSON renderers. The process has no event worker, so it cannot use a registered
+handler's buffer pool. Never copy a credential-bearing export into a public reply.
+Test stopped edits, cursor invalidation, exclusive ownership, redaction and
+restore with `waterwall.authentication_offline`. The fixture launches a fresh
+process per command so each observation requires a real reopen.
 
 ### Record save health {#save-health}
 
@@ -131,8 +233,9 @@ save frequency or durability.
 
 Producer `AddNewUser` forces a synchronous save with the candidate present.
 Hold exclusive transaction ownership continuously from insertion through
-rollback and expose no candidate pointer. On success advance revision and
-mark clean. On failure restore prior dirty state.
+rollback and expose no candidate pointer. Stage both resulting revisions
+with the account. On failure restore the previous revisions and dirty state.
+Only a successful checkpoint can publish the new membership.
 
 Only `usersRollbackUnpublishedLastUserByIdentifier()` can reclaim the most
 recent unpublished slot. The helper locks the collection, verifies the same
@@ -144,7 +247,9 @@ never reuses those slots.
 ## Audit admission and writer lifetime {#audit}
 
 Validate bounded configured and resolved paths and checked suffix formatting
-before creating the writer. Distinguish unsupported paths, failed parent
+before creating the writer. Compare every candidate against the primary,
+recovery file, journal and journal lock. A new journal can be an empty file
+that would pass the audit writer's append checks. Distinguish unsupported paths, failed parent
 resolution and actual canonical or file-identity collisions. Each failure
 refuses startup. The [audit log reference](../../02-noderefs/AuthenticationServer.mdx#administrative-audit-log)
 defines settings, retention, output fields and durability limits.

@@ -17,6 +17,7 @@ local cache can each become ready at different times.
 | Open, close or retry the control line | `tunnels/AuthenticationClient/common/control_line.c`, `pending.c` and `progress.c` |
 | Assemble pages, publish tables or report traffic | `tunnels/AuthenticationClient/common/sync.c`, `table.c` and `accounting.c` |
 | Admit a producer request or retain a snapshot | `tunnels/AuthenticationServer/common/protocol.c`, `session.c`, `sync.c` and `tunnels/AuthenticationServer/modules/dispatcher.c` |
+| Measure raw rates, occupancy and coverage | [Live account measurements](./live-measurements.mdx) |
 | Change account state through APIServer | [Account operations](./account-operations.mdx) |
 | Save, recover or audit the server store | [Persistence and audit](./persistence.mdx) |
 
@@ -39,7 +40,7 @@ A validated `Session` enables synchronization independently of Est.
 
 Every credential family and new connection reservation checks
 `started && !stopping`, a valid installed table and clock basis, no terminal
-continuity error and no explicit Authenticate rejection. Acquire locks in
+continuity error, a healthy configured journal and no explicit Authenticate rejection. Acquire locks in
 `control_mutex → users_lock → collection/user locks` order. An availability
 precheck is a snapshot. Recheck under these locks at lookup or reservation.
 
@@ -49,6 +50,7 @@ precheck is a snapshot. Recheck under these locks at lookup or reservation.
 | Outage, session expiry, reauthentication or malformed refresh | Keep the installed RAM cache without an age timeout. |
 | Correlated `authentication-failed` on the current Authenticate | Block new admissions until a validated successful Session. |
 | Correct producer credentials but session capacity, token or epoch refusal | Return `session-unavailable`. Preserve the previous session, checkpoint, usable cache and pending batch. Reconnect through the bounded RemoteError path. |
+| Configured local usage journal failed | Block new admissions and usage submissions until durable writes resume. Continue accounting for existing work. |
 | Correlated nonterminal stats permission refusal | Keep cached admission and preserve the unresolved batch. Follow the [retry deadlines](#retry-deadlines). |
 | Lost epoch continuity, sequence or replay inconsistency | Stop new admissions and automatic synchronization. Keep `accounting-continuity-lost` distinct from credential rejection. |
 
@@ -58,8 +60,8 @@ admission for each subsequent request. Credential eligibility and handle
 liveness use cached enabled state, expiry and cumulative traffic quota. Live
 capacity requires a separate atomic local reservation. Persisted IP, device,
 connection and speed gauges cannot reject credentials. Disconnected clients can
-collectively overshoot global quotas. Changes arrive on a valid refresh, and
-usage produced before an edit remains reportable.
+collectively overshoot global quotas. Apply [ordered account changes](#install-table)
+even at idle locations. Preserve traffic produced before an edit.
 
 ### Bound candidate work and credential copies {#candidate-copies}
 
@@ -91,9 +93,9 @@ staging or caller rollback need an explicit contract redesign.
 
 ### Sample status without changing admission {#status}
 
-The status handler runs on worker 0. Pin active and baseline tables, check their
-immutable collection counts before allocating a detailed scan and copy owned
-scalars before rendering. Acquire `control_mutex → users_lock → collection/user
+The status handler runs on worker 0. Pin the active table and sample the
+membership ledger, including retired accounts, without allocating an account
+array. Copy owned scalars before rendering. Acquire `control_mutex → users_lock → collection/user
 → stats` in order. Aggregates describe a sampling interval while traffic
 continues. Diagnostics never change admission, observations, baselines, batches
 or scheduling.
@@ -106,8 +108,10 @@ state lock and handlers. Parse the envelope once into borrowed frame views.
 The session at entry governs all siblings. An Authenticate success cannot
 authorize an adjacent frame in the same envelope.
 
-Execute mutations first, then reads under one state lock. Authenticate changes
-session state only. Page requests need exclusive ownership for snapshot
+Execute mutations first, then reads. Select one envelope lock mode. A
+[store writer](./persistence.mdx#transactional-store) pins identities across
+an enrollment or usage flush while readers can observe the previous committed
+image. Enrollment persists the producer epoch. Page requests need exclusive ownership for snapshot
 bookkeeping. Point reads and unauthenticated envelopes without Authenticate use
 shared ownership. Resolve the session again after reacquiring exclusive
 ownership. Unknown operations receive bounded refusals. Failed Authenticate
@@ -124,8 +128,9 @@ malformed UTF-8, duplicate decoded keys and NUL. Keep the
 
 | Operation | Maximum container depth | Maximum values | Additional rule |
 | --- | ---: | ---: | --- |
-| `Authenticate` | 2 | 8 | At most 16,375 data bytes. Configured credentials must fit the exact escaped handshake including a resume epoch. Use strict quiet parsing. |
-| `PushUserStats` | 3 | `7 + 9 * 4096` | Validate the complete batch before mutation. |
+| `Authenticate` | 2 | 11 | At most 16,375 data bytes. Configured credentials must fit the exact escaped handshake including a resume epoch and capabilities. Use strict quiet parsing. |
+| `PushUserStats` | 3 | `7 + 11 * 4096` | Validate the complete batch before mutation. |
+| [`Live`](./live-measurements.mdx#interval) | 3 | `15 + 8 * 4096` | At most 1 MiB per part. Publish a complete, aligned grid only. |
 | `UpdateUser` | 4 | 64 | Validate the full payload independently of host configuration limits. |
 | `AddNewUser` | 4 | 256 | Validate the full import bytes and preserve synchronous [save and rollback](./persistence.mdx#producer-add). |
 
@@ -135,6 +140,30 @@ collection ownership through a bounded full-row copy. Check exact compact JSON
 size against the response payload allowance less the frame header before copying
 arbitrary strings. Return `response-too-large` for oversized rows or
 `user-json-serialize-failed` for invalid stored encoding.
+
+### Negotiated compression {#producer-codec}
+
+Both endpoints enable Brotli by default. Negotiate it for each session.
+Setting `"compression": "none"` on either peer disables compression in both
+directions. Each sender can still send raw frames when compression is enabled.
+Each endpoint validates one to 64 raw frames or exactly one
+[compressed frame](../../02-noderefs/AuthenticationServer.mdx#producer-compression)
+before dispatch. Validate the token and its subscribed line before allowing bulk
+input or decoder work. On the server, release the read lock during decoding,
+then revalidate the token and capability under the dispatch lock. Encode
+only after releasing shared locks.
+Authenticate, session tokens and control messages never enter a Brotli stream.
+The digest covers the original usage JSON, so retries can change encoding.
+
+Bound each codec operation separately from retained input and queued output.
+Allow 8 MiB of workspace, one encoded or expanded body up to 1 MiB plus
+framing and the existing owned message. Each operation wipes and releases its
+private workspace. Limit the decoder window to 256 KiB, require exact
+output and reject a truncated or trailing stream. A sender can fall
+back to raw delivery when the encoder exceeds its budget. The ingress fixture
+checks both peers' opt-outs, fragmented negotiation, malformed streams,
+byte order, the maximum expanded size and a raw retry of a compressed batch.
+See the [shared Brotli build](../reference/platform-builds.mdx#brotli).
 
 ### Preserve input order and response capacity {#producer-buffers}
 
@@ -157,8 +186,12 @@ Allow for overlap between old and new allocations.
 
 AuthenticationServer is the endpoint for replies. Queued and active responses
 share 16 MiB plus the 20-byte envelope in logical bytes and 32 MiB allocation
-charge. Keep the active reservation after a pop. One bounded frame, growing
-message, serialized text and output chunk are separate construction scratch.
+charge per line. All lines on a server also share 256 MiB of response
+allocation charge. Hold both reservations through the final delivery callback.
+A nested callback can enqueue work or retire the borrowed endpoint. Release
+the charge only when delivery returns to a live endpoint or during Finish.
+One bounded frame, growing message, serialized text, codec workspace and
+output chunk are separate construction scratch.
 Publish the guarded drain's cursor before callbacks and emit at most 16 KiB
 per stream chunk with full chain padding. On refusal settle retained state and
 close the borrowed line toward its owner. Finish settles remaining input.
@@ -176,85 +209,158 @@ release this barrier. Local traffic continues to accumulate.
 
 ### Server snapshot {#producer-snapshot}
 
-Check the token, pull permission and producer checkpoint on each request.
-Give every successful cursorless request a fresh 16-byte traversal ID, even
-when sessions share the encoded rows. Use that ID for the producer page's
-`instance` and the cursor prefix, followed by the configuration revision and
-next position. A replacement can have the same configuration, total and
-producer checkpoint after another producer updates statistics. Reject an
-old traversal's cursor with `stale_cursor` before reading or releasing the
-replacement. The cursor grants no authority. Administrative
-[list cursors](./account-operations.mdx#cursors) retain their server instance
-and refer to live state.
+The [handshake](../../02-noderefs/AuthenticationServer.mdx#authenticate-module)
+binds the producer to a connection, a durable lineage and an accounting epoch.
+The token belongs to this line. Never attach a second line's callbacks to it.
+A worker-0 client may ask to resume after its installed policy revision only
+if the server run still matches. This permits replay of a lost usage ACK
+before either the new image or subscription is chosen.
 
-Capture and read pages under server state ownership, then unlock before
-transport callbacks. Sessions may share a snapshot only at the same
-configuration and statistics revisions. A new acquisition must never reuse
-pre-ACK counters. Subsequent edits leave acquired records and revisions intact.
-Report current wall and accounting timestamps per page. Install only validated
-snapshot revisions and record newer envelope revisions separately.
+One request starts the whole stream. Check the token, pull permission and
+producer checkpoint. Retained history covers an inclusive interval from
+the revision preceding the oldest event through the latest revision. At
+either boundary, send `Resumed` with the current high-water mark. Then
+deliver every event after the installed revision in order. With a missing
+cache, changed run, explicit image request or history gap, start an image.
+Never advance an installed revision across a missing record.
 
+- Give every traversal a fresh 16-byte `instance`, even when multiple
+  sessions share encoded rows. Its cursor appends the configuration
+  revision and next position. The client verifies the cursor locally.
+  [Management list cursors](./account-operations.mdx#cursors) have a separate
+  instance and refer to live state.
+- Capture the image under exclusive server state ownership. Share only at
+  the same configuration and statistics revisions. The session separately
+  freezes its checkpoint, policy position and commit. A new capture cannot
+  reuse pre-ACK totals. Acquisition walks all accounts and can delay other
+  requests. Pages reuse immutable rows, each with a fresh pair of clocks.
 - Snapshot offsets, rows and construction scratch share `snapshot-max-bytes`
   (default 256 MiB). Refusal never publishes a partial snapshot.
-- Ordinary pages target 256 KiB and at most 128 users. One exceptional first
-  row may use the hard response cap after exact metadata overhead. Check
-  [row size](./account-operations.mdx#export-bounds) before copying strings.
-- The terminal cursor requires one final validation under the same state lock.
-  Paging never acknowledges usage.
+  Ordinary pages target 256 KiB and at most 128 users. One exceptional
+  first row may use the hard response cap after exact metadata overhead.
+  Check [row size](./account-operations.mdx#export-bounds) before copying strings.
+- Send terminal validation with a finite policy high-water mark under
+  the same lock. Replay any changes since the image revision, including
+  changes sent early during the transfer. Local production continues
+  while new billing submissions wait for publication. Paging cannot
+  acknowledge usage.
 - Terminal validation, replacement, expiry, session destruction and the
   renewable idle lease (default 60 seconds) release references. Securely clear
   credential-bearing snapshot storage before freeing it.
 
+### Ordered policy delivery {#policy-delivery}
+
+`AuthenticationServer/common/policy.c` owns the run-local history. Each
+successful account change publishes the resulting membership. A
+[retirement](./account-operations.mdx#delete-user) carries only its ID and
+membership. A later creation at the same ID has a distinct membership.
+Other events carry one complete account projection.
+The record stores the commit revision and the accepted sequence of each
+configured location **at that commit**. Sampling those sequences at delivery
+could hide a later report behind a reset. An ordinary change in counters
+updates only the feed and the producer's confirmation. Publish policy on
+first use, changed first-use origin, quota exhaustion, timed expiry and
+administrative changes. Keep the edit token independent of ordinary usage.
+Index absolute dates against wall time and relative deadlines against
+accounting time. An edit replaces both deadlines for the ID. The first
+expiry removes both entries and publishes once. Each timer tick processes
+up to 64 due entries per clock without scanning the roster. Local expiry
+remains independent of this notification.
+
+Keep at most `policy-history-entries` records (100,000 by default) and 64 MiB
+of record data. On eviction or an unretainable transaction, a missing suffix
+forces an image. Policy history can disappear at restart. The durable
+checkpoint must still resolve uncertain billing. A public reader's
+[history gap](./account-operations.mdx#public-changes) never changes a
+producer position.
+
+The server holds a physical reference and protects the subscription with
+`state_lock`. Detach before returning Finish. Schedule one owner-worker
+[line task](../runtime/line-tasks.mdx#scheduled-line-tasks) under this gate.
+The task resolves the token again and checks the local association. On
+idle expiry or session replacement, wake the previous owner to return
+Finish. A silent producer with all optional timers disabled must still
+reconnect and resume its subscription. For a current session the task sends
+one page or event, alternating when both are due. A paused writer retains
+its cursor and any active chunk. Resume schedules the exact remainder.
+The server closes a stalled writer at 60 seconds and bounds the image
+transfer at 120 seconds. Release the state lock before codec work and
+transport callbacks. Shutdown cancels pending tasks through the line
+scheduler and releases the subscription through ordinary owner drain.
+
+A policy event has correlation zero and cannot consume an outstanding request.
+Coalesce installed-revision notifications. An `Installed` response affects
+only the control exchange. Use `status` with `include_sync` for image counts,
+the retained floor and lag for the first 64 configured locations in order.
+A null lag means the server has no current installation acknowledgement.
+See the [wire fields](../../02-noderefs/AuthenticationServer.mdx#policy-events-and-installed).
+
+
 ### Client validation and publication {#install-table}
 
 1. Require exact decimal-string metadata, instance and configuration revision,
-   total, contiguous positions, bounded count, canonical advancing cursor,
-   completion flags and checkpoint. Count exact received user-object spans
-   before construction. Positive host-representable `sync-max-users` and
-   `sync-max-bytes` default to 100,000 and 268,435,456. Check the declared
-   total early without reserving it all.
-2. Complete structure, ID and index validation, baseline copying, clock-range
-   coverage and debt checks before moving runtime state. An incremental
-   required-ID import rolls back only its own appended rows. Derive each
-   imported credential once. Trusted baseline copies keep the derived values.
-   Never recopy the accumulated table on each page.
-3. Under the table lock merge local deltas and observations. For each
-   direction, add **the larger of** the visible local delta and retained
-   catch-up debt to the new server baseline. They can overlap. A lower
-   baseline after reset can expose debt previously hidden by saturation.
-4. Migrate reservations, shaping, carry and accounting state by durable ID
-   into unpublished staging users. Acquire ordered collection locks, both user
-   locks, then both stats locks. The destination must have no live reservations
-   or waiters because migration retires its previous runtime storage. A
-   self-move is a no-op. Keep fresh policy and time information.
-5. Reapply **each user's own** page wall, accounting and receipt samples after
-   migration replaces its clock state. Rebuild projections, publish active and
-   baseline together and increment generation once. Migration and publication
-   must complete without failure. Require terminal validation before publication.
+   policy revision, commit, total, contiguous positions, bounded count,
+   canonical advancing cursor, completion flags and checkpoint. Count exact
+   received user-object spans before construction. Positive host-representable
+   `sync-max-users` and `sync-max-bytes` default to 100,000 and 268,435,456.
+   Check the declared total early without reserving it all.
+2. Keep the table private through terminal validation. The terminal
+   `high-water` freezes how far the client must catch up. Require every policy
+   revision from the image through that mark in order. Preserve a row's
+   original page wall, accounting and receipt samples until a replacement
+   supplies its own clock pair, receipt and commit. A change to a row
+   already sent must take effect before cold admission opens.
+3. Validate structure, nonzero IDs and memberships, all indexes, the baseline
+   copy and ledger capacity before moving runtime state. An incremental import
+   rolls back only its own appended rows. Derive each imported credential once.
+   Trusted baseline copies keep the derived values.
+4. Under exclusive table ownership migrate reservations, shaping, carry and
+   accounting state for **matching ID and membership**. Use both user locks
+   in address order followed by both stats locks. The destination must have
+   no live reservations or waiters because migration retires its previous
+   runtime storage. A self-move is a no-op.
+5. Apply outstanding local usage to each authoritative balance using the
+   producer checkpoint represented by the image. Reproject expiry with each
+   row's own samples after migration. Publish active and baseline tables,
+   policy position and generation together. A stale cursor, malformed page,
+   disconnect, timeout or capacity refusal discards staging. Keep the usable
+   cache and every pending charge.
 
-A stale cursor, malformed page, disconnect, timeout or capacity refusal releases
-staging only. Preserve the active cache, debt, clocks and generation.
+For a warm event, `authenticationclientApplyPolicy()` in
+`tunnels/AuthenticationClient/common/table.c` checks revision order and
+prepares just the affected active and baseline rows. An installed duplicate
+has no effect. A gap requires replay or a replacement image. During warm
+replacement apply contiguous events to the cache as they arrive. Across a
+gap, use revocations to block the matching cached membership, retain the
+previous committed position and require the frozen mark to cover those
+events. Earlier coverage cannot undo a revocation.
+
+The replica transaction in `ww/objects/users_index.c` checks keys against
+every owner except the row being replaced. Reserve all slots and indexes
+before retiring a row. Its slot can be reused only because this table exposes
+handles and copy-outs under the outer lock. General collection removal
+preserves the [pointer ownership contract](./account-operations.mdx#objects).
+The active array uses swap-with-last removal and append. Apply the same
+permutation to byte charges and clock metadata. Limit the resulting image
+size and invalidate unfinished candidate enumeration on every replacement.
+See `testIncrementalPolicy` in `waterwall.authentication_sync_unit`.
 
 ### Missing accounts and old handles {#orphan-debt}
 
-Before publishing, transfer absent accounts' traffic and first-use evidence
-to a retained ledger. Include local origin, report timestamp and strongest
-elapsed-age sample, even for an observation acknowledged before later traffic.
-The ledger and replacement overlap have a finite allowance derived from
-`sync-max-bytes`. On refusal preserve the old table and every obligation.
-Never prune debt to complete a traversal. Report `orphan_debt_count` and
-include these entries in detailed accounting.
+Before publishing, transfer absent memberships' pending traffic and first-use
+evidence to a retained ledger. The ledger and replacement overlap have a
+finite allowance derived from `sync-max-bytes`. On refusal preserve the old
+table and every obligation. Report `orphan_debt_count` and include these
+entries in detailed accounting.
 
-Exclude absent IDs from runnable batches and new admission. They do not block
-installation of other accounts. Reattach debt once when the same durable ID
-returns. Restore evidence after runtime migration and before clock projection
-so absence cannot restart duration expiry.
-
-Each newly appearing account receives a handle-generation floor. Continuous
-membership migrates that floor. Reappearance after removal establishes a new
-one. Old handles cannot become active again or release new reservations. Live
-handle cleanup retains its ownership rules and independent shaping tickets
-settle by their own tokens.
+Exclude absent memberships from runnable batches and new admission. They do
+not block reports for other accounts. Reusing an ID with a different
+membership leaves the retired debt isolated. Each new membership receives
+a handle-generation floor. Continuous membership migrates that floor across
+credential changes and table replacement. Reject future generations as well
+as generations below the floor. An old handle cannot release a replacement
+account's reservations. Independent shaping tickets settle by their own
+tokens. For idle connections see [owner-worker rechecks](./limits.mdx#usercontroller-shaping-settlement).
 
 ## Account configuration and accounting ownership {#account-configuration-and-accounting-ownership}
 
@@ -272,29 +378,44 @@ For example, if a 100-byte account receives 10 bytes during a name-only edit,
 it must retain all 110 bytes and its first-use timestamp. Use separate
 management operations to [change credentials](./account-operations.mdx#change-user-password) or
 [reset traffic](./account-operations.mdx#reset-user-traffic). A reset becomes
-visible to a client on installation of a snapshot captured after that reset.
+visible through the ordered policy event or an image that includes the reset.
+A later ACK for an older balance cannot resurrect cleared traffic.
 
 ### Meter raw traffic once {#metering}
 
-Both public AuthenticationClient traffic entry points take raw measured bytes.
-Apply `traffic-multiplier` before counters and quota checks, with fixed-point
-scale 1,000. The startup JSON number defaults to 1, accepts 0.001 through 1,000
-and allows at most three effective decimal places. Track a separate fractional
-remainder per user and direction so fragmentation cannot change the charge.
-Update that remainder, saturated counters and first-use evidence together.
-Never let unsigned counters wrap.
+Both public AuthenticationClient traffic entry points accept raw bytes.
+`userChargeTrafficLocked()` records delivered upload and download bytes for
+[live measurement](./live-measurements.mdx#interval) before applying
+`traffic-multiplier`. UserController observes first use on arrival, then charges
+on a successful ordinary or final delivery. A queued packet waiting for
+bandwidth has produced no delivered bytes yet.
 
-Pulls, baselines, immutable retries, catch-up debt and API totals already use
-charged quota bytes. The server and direct import paths accept them unchanged.
-Bandwidth, speed, reservations and timestamps keep their own units. See
-[statistics ownership](../../02-noderefs/AuthenticationServer.mdx#statistics-ownership).
+Use the [client multiplier](../../02-noderefs/AuthenticationClient.mdx#traffic-multiplier)
+with fixed-point scale 1,000. Keep separate fractional remainders for each
+direction. Under the user's configuration and statistics locks, add each
+charged increment separately to the visible balance and `runtime.unsent`.
+Both sums saturate independently. Subtracting a baseline from a saturated
+display would lose a charge when a later reset lowers the balance. Generic
+account JSON excludes the remainders. The client journal stores them per
+membership. Server balances, retries and catch-up already use charged bytes.
 
-Migrate fractional remainders by durable ID even across credential changes.
-Reconnect and ACK preserve them. Removal and destruction discard them. Ordinary
-copies, JSON and sync batches exclude these local fractions. Generic copies and
-JSON also exclude local clock, observation and ACK state. Explicit accounting
-snapshots capture counters and observations together and retain only owned
-values across replacement.
+#### Track active memberships {#active-memberships}
+
+Bind one activity slot per installed user before opening the table to
+traffic. Each slot contains an owned identity and separate queue links for
+dirty accounting and live measurements. The first observation marks dirty
+even before the first charged byte. Admission and release update occupancy
+under the reservation lock. The tracker mutex links a newly marked slot once.
+Subsequent packets for that job need only the existing per-user locks.
+
+Worker 0 takes the exclusive client table lock to detach a finite dirty set
+and transfer its counters. A later charge queues the member again. Capturing
+a live window clears only its raw bytes, retaining connected memberships for
+the next window. Unlock before serialization or callbacks. Migrate the slot,
+reservations, fractional remainders and local clocks only when both durable
+ID and membership match. Destroy retired users before the tracker so their
+queued slots unlink safely. `waterwall.users_runtime_migration_unit` covers
+concurrent charges, saturation, membership replacement and occupancy.
 
 ### Preserve first-use evidence and expiry {#expiry}
 
@@ -325,79 +446,126 @@ clock retains its platform's suspend behavior.
 
 ## Usage batches and replay {#usage-batches}
 
-Every page request binds the current epoch and last acknowledged sequence
-and digest. Only matching enrollment or ACK changes those local facts. The
-authenticated producer's checkpoint outlives session expiry and replacement.
+The [producer schema](../../02-noderefs/AuthenticationServer.mdx#usage-accounting)
+binds the configured producer and its accounting epoch to a durable store
+lineage. Authenticate before accepting a report. A transport replacement
+must preserve the producer checkpoint. Treat a conflicting lineage, epoch
+or replay as a reconciliation failure. Never guess whether a report committed.
 
-`PushUserStats` requires exactly `epoch`, `sequence` and `users` at the root,
-and `id`, `up`, `down` and `first-usage-at-ms` on each entry. Repeat the
-same immutable observation even after an ACK. A zero-delta entry can report
-unacknowledged first use at saturation.
+### Charge and freeze a reporting pass {#charge-and-freeze}
 
-- **Replay.** Compare original bytes before checking current account existence.
-  An accepted batch remains acknowledgeable after an edit or removal.
-- **New batch.** Validate all entries before mutation. Sample accounting time
-  once, clamp future estimates, merge the smallest nonzero canonical observation
-  and publish a checkpoint and one statistics revision. Keep configuration,
-  creation metadata, local reservations and missing-only observation helpers
-  separate.
-- **ACK.** Validate bounded strict JSON before releasing retry storage or
-  changing accounting. Settle only included totals and observation markers.
-  Preserve local origins and age.
-- **Missing account.** Only `usage-accounts-missing` can prove rejection
-  without an ACK. Require the current epoch, exact attempted sequence and
-  payload digest, unchanged previous checkpoint sequence and digest, and unique
-  missing IDs from this batch. Only then release immutable attempt storage and
-  reuse the uncommitted sequence for surviving accounts. Preserve debt, baseline
-  and checkpoint. Never rewrite an uncertain batch after a lost or malformed reply.
+The client keeps three disjoint parts of a membership's local production.
 
-For ordinary reporting, finish the unsent accounts in a pass before revisiting
-busy accounts. When a batch overflows, continue in increasing durable ID order
-after the last included ID. A collection position can change on refresh.
-An unresolved batch always replays before the continuation. If an account
-disappears, keep its obligation under the [missing-account rules](#orphan-debt).
-An empty remainder ends the pass. A fresh trigger can then revisit lower IDs.
+| Owner | Charge |
+| --- | --- |
+| Traffic workers | `runtime.unsent` receives the scaled increment even when the displayed balance saturates. |
+| Worker 0 ledger | Each slot coalesces captured but unsent increments and first-use evidence for one ID and membership. |
+| One immutable attempt | Exact uncompressed JSON bytes and the included slot values survive send refusal, timeout, malformed replies and disconnect. |
 
-After reconnect, replay the unresolved batch before pulling. Authentication
-and ACK request a full refresh. At the end of replay and required refresh,
-capture owed **relative** deltas and unacknowledged observations through that
-refresh. Drain a finite pass in bounded batches with requested post-ACK pulls.
-Never retain a rebased total as an absolute recovery target. Keep the captured
-debt until a matching ACK even when saturation hides it. Later traffic follows
-ordinary push and first-use triggers. Disconnect preserves both the immutable
-batch and the remaining relative debt. A successful whole-table capture
-includes any unsent part of an online pass. Only starting a fresh ordinary
-scan consumes an independent push request. Replaying a batch or finishing a
-captured set must preserve first use for accounts outside that set.
+Under the outer cache write lock, take the dirty markers and move their
+increments together. No writer can fall between removal of its marker and
+the cut. Preserve a mark for first use even if fractional charging produces
+zero. Build JSON and flush the journal after unlocking. See
+`tunnels/AuthenticationClient/common/ledger.c` and `ww/objects/user_activity.c`.
+
+A report captures a FIFO upper bound. Send at most 4,096 entries per
+attempt and continue to the captured bound before revisiting busy accounts.
+An entry already waiting retains its place. A later charge to an account
+in flight belongs to its next report. Reconnect also initiates a pass with
+periodic pushes disabled. A stalled accounting attempt does not own the
+live measurement clock.
+
+### Settle only a proven outcome {#settlement}
+
+1. Check the digest of the original request body and sequence before
+   checking current membership. An accepted batch remains acknowledgeable
+   after a reset, removal or recreation. For the next sequence validate
+   every entry before applying any. Clamp observations to the sampled server
+   accounting clock and merge the smallest nonzero time.
+2. Commit the checkpoint with accepted balances and first use. A matching
+   replay reports the current balances for surviving memberships without
+   applying the deltas again. Validate every ACK row against the retained
+   attempt before releasing it. A retired row carries no balance.
+3. For each new balance, add unsent and coalesced local traffic. Add the
+   pending attempt only when its sequence lies beyond the balance's producer
+   checkpoint. Never subtract displayed totals to reconstruct debt. Reject
+   rollback to an older balance revision even when its ACK validly settles
+   the attempt. An ACK schedules no replacement image.
+4. Only a verified `usage-accounts-missing` proof releases a rejected attempt.
+   Verify the exact attempted sequence and digest, epoch, unchanged preceding
+   checkpoint and unique missing IDs from the attempt. Keep the missing
+   memberships' obligations isolated and return surviving entries to the
+   queue at the same uncommitted sequence. See [retired identities](#orphan-debt).
+
+For example, after a balance of 100, a location sends 10 and charges another
+3 while it waits. Another location contributes 7. An ACK reporting 117
+leaves 120 visible locally and 3 still owed. If a reset covering that ACK
+arrives first, only 3 remain visible and owed.
+
+### Recover the local journal {#client-journal}
+
+With [journal-path](../../02-noderefs/AuthenticationClient.mdx#usage-journal),
+`common/ledger_store.c` uses the shared exclusive journal. All writes are
+synchronous on worker 0 outside the control and cache locks. The local
+transaction records changed unpaid slot values and fractional carry, the
+exact pending body and the last confirmed sequence and digest. A transition
+to a pending body must persist before transmission. The checkpoint advance
+and retirement of that body persist together before RAM settlement. If the
+process exits first, it either recovers the earlier attempt for replay or
+finds the complete newer checkpoint. No sample or reservation is restored.
+
+Recover the journal before opening the control line. Replay the uncertain
+attempt before requesting an image. Hold recovered unsent slots apart until
+a complete image confirms the same membership. Use the paired accounting
+and receipt samples to estimate the age of an unreported observation.
+Monotonic timestamps from an earlier process cannot serve as new anchors.
+
+The independent 500 ms maintenance timer captures local usage through
+outages. Worker scheduling and disk time add to the crash exposure.
+A failed flush blocks new admissions and submissions while preserving RAM
+obligations. Retry at the maintenance interval. If truncation or its flush
+also fails, forbid further appends until a complete replacement succeeds.
+The client still owns the original attempt, its preceding checkpoint and
+every newer unsent slot, so replacing the whole file preserves replay
+identity even when settlement was interrupted. The server has a different
+[commit boundary](./persistence.mdx#transactional-store).
+Successful persistence reopens admission subject to the other gates.
+Keep the journal and lock through the final post-drain flush. A volatile
+client has no restart guarantee. See the failed-flush and replacement
+reopen cases in `waterwall.authenticationclient_ledger_unit`.
 
 ## Schedule requests and retries {#retry-deadlines}
 
-Worker 0 tracks separate monotonic deadlines for enabled periodic pulls and
-pushes. Arm the earlier with [a deadline timer](../runtime/timers.mdx#deadline-timers)
+Worker 0 tracks separate monotonic deadlines for initial table recovery
+and usage reporting. Start with a 500 ms billing interval and no periodic
+image requests. A positive pull interval checks for a missing initial table.
+A connected client with a valid image receives policy changes on its subscription. Arm the earlier with [a deadline timer](../runtime/timers.mdx#deadline-timers)
 and advance each due job to its next future interval. This keeps late callbacks
 from shifting the schedule and avoids skipping a period after an early wake.
-Record both jobs before dispatching either. A synchronous push ACK can finish
-its refresh before the push returns, satisfying the simultaneous periodic pull.
-If the push has no rows or debt capture is waiting for its retry, let a due
-pull proceed independently.
+Record both jobs before dispatching either. An installed table does not need
+a new image for periodic reporting. Keep any explicitly requested image
+independent from a synchronous ACK and its balance updates.
 
 Pending capacity under `control_mutex` gates requests and short progress
 continuations. Preserve desired pulls, pushes, catch-up and first-use flags at
 capacity without rebuilding batches, warning or polling. A recognized response
 completes validation and enrollment, ACK or error processing before waking work.
+A fresh billing pass clears its coalesced first-use wakeup before
+detaching dirty markers. Otherwise a later first use on a different account
+can wait forever when periodic reporting is disabled.
 Never send on raw pending removal while locked. A stale correlation releases
 nothing. Local send rollback defers continuation until capacity is released.
 
 | Situation | Next action |
 | --- | --- |
 | Active traversal | Periodic ticks join it. An explicit `authenticationclientRequestPull()` remembers one later traversal across installation. Defer first-use reports and all new batches. |
-| Nonfinal page | Schedule a nonzero worker-0 continuation before requesting the next page. This prevents a synchronous neighbor from importing the whole table in one drain. Resume and explicit demand respect it. The last data page may validate immediately. |
+| Nonfinal page | Keep the correlation outstanding. Only another validated page renews the page progress deadline. The server schedules the continuation on its own worker. |
 | Non-accounting refresh failure after initial installation | Back off the pull. Between attempts the installed active and baseline pair can report. Give due pull retries a turn under continuous traffic. Include ordinary `pull_requested` even after an empty batch attempt. |
-| Request in flight | Keep separate absolute deadlines for each page, terminal validation and each Ping. Progress never extends them. An independent timer tracks the earliest enabled deadline even with optional jobs disabled. With zero timeout, wait without polling. |
+| Request in flight | Keep separate deadlines for image progress, accounting, Installed and Ping. Unsolicited events and unrelated replies never renew a deadline. An independent timer tracks the earliest enabled deadline even with optional jobs disabled. With zero timeout, wait without polling. |
 | Reconnect | Preserve the first positive monotonic due time. For zero delay, force-queue work and publish its mutex-protected pending flag before submission. Run or cancellation clears it once. |
-| Repeated incomplete synchronization | The first ordinary failure uses the configured reconnect interval. Further failures start at `max(reconnect-interval-ms, 1000)` ms, double up to `max(base, 60000)` ms and add jitter of at most one quarter of the computed delay. Only a complete validated installation resets this process-local streak. |
+| Repeated incomplete synchronization | The first ordinary failure uses the configured reconnect interval. Further failures start at `max(reconnect-interval-ms, 1000)` ms, double up to `max(base, 60000)` ms and add jitter of at most one quarter of the computed delay. Only a complete validated installation or successful policy resume resets this process-local streak. |
 | Nonterminal stats-push refusal | Retain the exact batch and baseline. Reconnect and reauthenticate no sooner than the larger of 30 seconds and the configured interval. Session success alone cannot clear refusal recovery. Require a matching ACK. |
-| Catch-up capture budget refusal | Preserve the work and wait at least one monotonic second. Never poll unchanged capacity every millisecond. |
+| Local journal refusal | Wait for the independent journal timer. Keep the exact pending attempt and later local production. |
 
 Use the latest applicable retry deadline. Opening a line, direct requests,
 first use, Resume and periodic ticks must all respect it. Keep pull and report
@@ -419,16 +587,17 @@ categories and remaining delay without remote error text.
 - On the server, detach save and expiry timers on worker 0. Settle borrowed
   lines through their owners. Release every session snapshot reference and
   charge before freeing the server state. See [final save and audit drain](./persistence.mdx).
-- An ACK records acceptance in server memory. Database saves exclude producer
-  checkpoints. Client restart may lose unreported traffic. Server restart
-  loses retry checkpoints and may lose acknowledged usage since the last save.
-  Shutdown cannot guarantee final delivery. Preserve continuity refusal across
-  an uncertain batch. Neither a permission change nor a new process restores
-  its checkpoint.
+- Persist a usage ACK's checkpoint with its accepted traffic. Detach the
+  client journal timer during worker quiescence. After every traffic owner
+  drains, flush remaining local production before releasing the journal,
+  activity tracker and accounts. A failed final flush can lose the latest
+  volatile changes. Shutdown cannot guarantee network delivery.
 
 ## Verify the boundary {#verification}
 
-Use `waterwall.authenticationclient_profile_unit` for profile handling,
+Use `waterwall.authenticationclient_ledger_unit` for crash recovery at the
+unsent, immutable attempt and ACK boundaries, refusal, retirement, saturation
+and resets. Use `waterwall.authenticationclient_profile_unit` for profile handling,
 `waterwall.authenticationclient_progress_unit` for scheduling and
 `waterwall.authentication_ingress_unit` for framing. For publication and
 accounting changes, include `waterwall.authentication_sync_unit` for busy online
