@@ -33,7 +33,8 @@ or [registered node handlers](./api/node-operations.mdx).
 
 ## The runtime model {#the-runtime-model}
 
-Consider a configuration with four nodes. Draw the chain from the listener
+For a working example, start with [the TCP adapters](./protocols/adapters.mdx#tcp-dispatch).
+The following four-node example illustrates roles and directions. Draw the chain from the listener
 at the Down-end to the connector at the Up-end.
 
 ```text
@@ -71,8 +72,8 @@ adapters own sockets.
 
 | Role in this tunnel | What happens at close |
 | --- | --- |
-| Owned normal line | Its creator detaches producers, cleans up and calls `lineDestroy()` before its close returns. |
-| Borrowed normal line | Clean up this tunnel's state. Deliver any owed owner-facing `Finish` before returning. If the owner initiated close, let its original frame destroy the line as it unwinds. Never reflect a callback toward the side that finished. |
+| Owned normal line | Its creator detaches producers and cleans up. The [dispatcher](./part2-lines-and-callbacks.mdx#managed-close) releases the initial reference. |
+| Borrowed normal line | Request local close with the tunnel's cleanup routine. On received Finish clean up and never reflect a callback toward the sender. |
 | Chain-owned packet line | A worker reuses it across many packets. Classify the handler and direction using [Part 4](./part4-packet-tunnels.mdx). Only chain teardown releases the line. |
 
 One connection can use multiple lines. For example, an HTTP/2-capable client
@@ -101,7 +102,8 @@ my_lstate_t *ls = lineGetState(line, t);   // This tunnel's slot on this line
 `tunnelCreate()` fixes both sizes. During indexing, `tunnelDefaultOnIndex()`
 reserves `lstate_size` bytes for this tunnel in every line. `lineGetState()`
 uses `lstate_offset` as a byte offset into the line's `tunnels_line_state[]`
-array. The separate `chain_index` selects a [bypass bit](./part2-lines-and-callbacks.mdx#permanent-per-line-tunnel-bypass).
+array. The separate `chain_index` selects that tunnel's
+[participation and protocol bits](./part2-lines-and-callbacks.mdx#normal-line-slots).
 
 Initialize the slot in `Init`. Release resources once, then use
 `lineZeroState(ls, sizeof(*ls))` for a single slot. The helper clears its padding
@@ -113,13 +115,15 @@ for composite layouts and construction.
 
 ## Callback directions {#callback-directions}
 
-Every tunnel has six events in two directions. Constructors assign handlers
-to the corresponding fields.
+On [normal lines](./part2-lines-and-callbacks.mdx#the-six-flow-callbacks),
+`Init` travels upstream and `Est` travels downstream. Only worker packet
+lines can use the two other directions. Constructors assign handlers to
+the corresponding fields.
 
 | Event | Upstream | Downstream |
 | --- | --- | --- |
-| Initialize | `fnInitU` | `fnInitD` |
-| Transport established | `fnEstU` | `fnEstD` |
+| Initialize | `fnInitU` | `fnInitD` (packet only) |
+| Transport established | `fnEstU` (packet only) | `fnEstD` |
 | Deliver bytes | `fnPayloadU` | `fnPayloadD` |
 | Request a pause | `fnPauseU` | `fnPauseD` |
 | Release pressure | `fnResumeU` | `fnResumeD` |
@@ -133,8 +137,10 @@ to the corresponding fields.
 | Downstream toward `prev` | `tunnelPrevDownStream*` | `tunnelDownStream*` |
 
 Resolve a route, fallback or helper branch with `tunnelGetBranchEntry()`.
-Dispatch helpers skip tunnels bypassed on this line. Never invoke or capture
-another tunnel's callback fields directly, including for a
+Keep one entry for each ordered stream. On a normal line, even a
+[transparent relay](./part2-lines-and-callbacks.mdx#permanent-per-line-tunnel-bypass)
+remains in the route. Only worker packet lines can skip bypassed hops.
+Never invoke or capture another tunnel's callback fields directly, including for a
 [reference guard or scheduled callback](./part2-lines-and-callbacks.mdx#dispatch-through-helpers).
 
 For example, a handler that has finished processing an upstream buffer can
@@ -145,11 +151,21 @@ tunnelNextUpStreamPayload(t, line, buf);
 return;
 ```
 
-The receiver owns `buf` from that point. The callback can synchronously close
-the line. If you need the line again, protect it across the call and check
-logical life afterward. A surviving line can still have a retired association
-or a bypassed tunnel. [Part 2](./part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks)
-shows how to check both.
+The helper takes ownership of `buf` at handoff.
+[Directional dispatch](./part2-lines-and-callbacks.mdx#directional-dispatch)
+runs one line at a time on each worker. The current line can continue
+inline in the same direction when the receiver has no older work there.
+Reversals, sends to backlogged receivers and all calls to a different
+line wait in the worker FIFO. Even a fresh companion's Init waits for
+the current traversal to end. These rules cover normal and packet lines.
+
+On a normal line, the dispatcher protects the outermost callback using
+a tunnel's slot. A nested request cannot destroy that slot underneath it.
+An outermost caller can see the line close before the helper returns.
+Each normal tunnel [retires only its own slot](./part2-lines-and-callbacks.mdx#managed-close).
+Other participants can continue until Finish reaches them.
+[Part 2](./part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks)
+shows when to hold a reference and when to check a local resource.
 
 Encoding and decoding follow the actual chain. For example, `PingClient`
 decodes downstream and `PingServer` decodes upstream. Each forwards the
@@ -235,12 +251,11 @@ tunnel_t *keepaliveserverTunnelCreate(node_t *node)
 ```
 
 The constructor leaves `Pause` and `Resume` at their forwarding defaults.
-`tunnelCreate()` rejects upstream `Est` and downstream `Init` with `LOGF` and
-`abortProgramNow(1)` unless overridden. Its other flow defaults forward in
-the same direction. `packettunnelCreate()` forwards lifecycle events both
-ways and requires payload overrides. Adapter constructors reject disabled
-edge callbacks. See [Part 5](./part5-tunnel-anatomy.mdx) for file layout and
-constructor cleanup.
+`tunnelCreate()` forwards the supported normal events in the same direction.
+`packettunnelCreate()` also forwards packet lifecycle events both ways
+and requires payload overrides. Adapter constructors reject disabled edge
+callbacks. See [Part 5](./part5-tunnel-anatomy.mdx#callback-overrides) for
+handler selection.
 
 ## Read these files first {#read-these-files-first}
 
@@ -314,7 +329,8 @@ The `ww/bufio/` source map groups each implementation with its header.
 | `tstate` / `lstate` | Shared state of one tunnel instance / that tunnel's slot on one line. |
 | Logical lifetime | The period during which a line is alive. `lineDestroy()` ends it immediately. |
 | Physical lifetime | The period during which the allocation exists. Outstanding references can extend it past logical death. |
-| Bypass | Permanent exclusion of a tunnel from flow dispatch on one line after retiring its local state. |
+| Transparent relay | A normal-line hop whose protocol work has ended. The dispatcher forwards through it until Finish. |
+| Packet bypass | Permanent exclusion of a tunnel from flow dispatch on one worker packet line. |
 | Reentrancy | A callback enters the tunnel again before an earlier call returns. |
 | Reflection | Sending a callback back toward a side that has already finished. |
 | WID / `kInvalidWID` | Registered worker slot index / the unregistered sentinel `UINT8_MAX`. |

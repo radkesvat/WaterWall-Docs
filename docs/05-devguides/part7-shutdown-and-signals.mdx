@@ -127,6 +127,9 @@ A worker publishes **`Quiesced`** only after all of the following hold.
   including recording any native operations that still need cancellation.
 - Queued and timed worker messages have settled. The worker has detached its
   component timers and watchers.
+- The [directional dispatcher](./part2-lines-and-callbacks.mdx#directional-dispatch)
+  has closed ordinary admission and canceled its wakeup. Undelivered events
+  and required slot cleanup remain in the worker inventory until drain.
 - The worker still has its loop, queue, tunnel, line and pool resources for drain.
 
 See [wake setup and backend failure](./runtime/event-dispatch.mdx#wake-setup)
@@ -202,7 +205,7 @@ second shutdown solely because quiescence canceled a task.
 ### Public line-task settlement {#public-line-task-settlement}
 
 The scheduler maps worker cancellation reasons to `line_task_cancel_reason_e`
-and adds `LineDead` when dispatch finds a retained but logically dead line.
+and distinguishes [retirement, forced cleanup and logical death](./runtime/line-tasks.mdx#exactly-one-terminal-outcome).
 It releases its scheduling record before reentrant user code. The physical
 reference survives notification, then the scheduler settles any buffer and
 finally releases the line.
@@ -293,7 +296,7 @@ Only the coordinator advances through the remaining process phases.
 | `ClosingAdmissions` | Close global API dispatch admission before any tunnel request hook. Issue all component stop requests without waiting. Request quiescence from the other workers. |
 | `QuiescingWorkers` | Perform worker 0's quiescence directly. Wait for every `Quiesced` acknowledgment. |
 | `QuiescingExternalProducers` | Complete the external wait pass while resources required by callbacks and drain remain live. |
-| `DrainingWorkers` | Each worker drains SocketManager's UDP owner table before NodeManager invokes worker stop hooks. Wait for every `Drained` acknowledgment. |
+| `DrainingWorkers` | Each worker settles queued flow events, drains SocketManager's UDP owner table, then runs NodeManager's worker stop hooks. Wait for every `Drained` acknowledgment. |
 | `StoppingComponents` | Stop shared components after all worker drains. |
 | `DestroyingWorkers` | Settle detached messages and release each engine before destroying the saved loop and local pools. Wait for worker exit and join non-main workers. Finalize shared lwIP resources and erase the ISN secret. Run exit observers and the application finalizer. |
 | `Finalizing` | Freeze origin, scope and status. Destroy managers, nodes, master pools, shortcuts, worker synchronization, signal infrastructure and global storage. Exit with the frozen status. |
@@ -313,6 +316,21 @@ process containment and recovery](./runtime/windows-shutdown.mdx).
 ## 8. Lines during drain {#8-lines-during-drain}
 
 Trace the creator of each exact line using [Part 2](./part2-lines-and-callbacks.mdx#who-may-destroy-a-line).
+`workerPerformDrain()` first calls `tunnelDispatchDrain()` while socket
+tables, line state and pools are available. It discards queued packet work,
+settles outstanding cleanup, closes affected normal lines through the
+remaining participants and releases queue references. A companion's
+first Init may have been refused or left undelivered. Its registered
+creator still owes cleanup. The worker consults its
+[queued cleanup inventory](./runtime/workers.mdx#worker-thread-identity--wid)
+and runs each still-owed routine once in place of delivering Finish
+to that slot. Forced cleanup retires a
+[transparent relay](./part2-lines-and-callbacks.mdx#completing-protocol-work)
+without forwarding or invoking its destructor again. A canceled wakeup
+alone does none of this.
+See `tests/unittests/net/line_task_scheduling_test.c` for a Finish awaiting
+delivery at quiescence.
+
 Each worker stop hook drains only its authoritative source or owned-line
 inventory. A borrowed-line registry may still contain entries because its
 owner's hook can run later. Check that registry in `onDestroy` after all
@@ -321,8 +339,9 @@ dead. Only chain destruction releases worker packet lines.
 
 ### Late synchronous work {#late-synchronous-work}
 
-A final synchronous payload can reach a branch whose Init has yet to run.
-Preserve local admission gates and exact-line lifetime checks. A pending
+A final payload can be submitted behind a queued Init. It can reach the
+branch only if Init runs and the receiver remains attached. Preserve
+local admission gates and exact-line lifetime checks. A pending
 request still permits new associations, timers and lines in the admitted
 turn. Once effective quiescence begins, timers, watchers, new WIOs and
 connects refuse future normal work.
@@ -337,15 +356,20 @@ setup refuse future timer-backed obligations during effective quiescence.
 
 ### Independent legs and local terminal boundaries {#independent-leg-drain}
 
-Preserve [synchronous normal-line Finish](./part2-lines-and-callbacks.mdx#synchronous-normal-line-finish).
-Detach associations before callbacks can reenter. An owner destroys the exact
-line before its close returns. A borrower delivers any owed owner-facing
-Finish synchronously. PreConnectServer, for example, clears a waiting item's
-handle and local state before notifying its creator during expiry or worker
-stop. That notification can destroy the borrowed line immediately.
+Follow [normal close](./part2-lines-and-callbacks.mdx#managed-close).
+Detach associations before callbacks can reenter. A local initiator
+passes its cleanup routine to `tunnelCloseFrom(t, line, cleanup)`.
+A nested request for the same slot belongs to the outermost matching
+handler. A [cross-line request](./part2-lines-and-callbacks.mdx#other-line-reentry)
+closes independent admission immediately and must survive cancellation
+of normal work. A handler receiving Finish owns cleanup and forwards
+only away from the sender. Worker drain settles remaining participants
+before releasing reachable resources.
 
-A queued sibling notification requires its own identity, reference and
-cancellation record. A surviving protocol session or detached OS cleanup
+The dispatcher retains each queued flow event and its line. If a
+protocol schedules a separate [sibling notification](./part2-lines-and-callbacks.mdx#sibling-notifications-during-finish),
+it must retain the association, reference and cancellation record.
+A surviving protocol session or detached OS cleanup
 object needs an independent inventory. Worker stop can abort retained work
 under the component's policy without waiting for graceful credit, ACK or timer
 deadlines. Free buffers and references exactly once while neighbors and pools

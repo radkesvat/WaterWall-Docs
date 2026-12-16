@@ -14,17 +14,38 @@ Follow socket ownership separately from the lifetime of each accepted or borrowe
 
 | Resource | Owner | Close boundary |
 | --- | --- | --- |
-| Accepted TCP line | TcpListener | Detach producers, settle local state and destroy the line. |
+| Accepted TCP line | TcpListener | Detach producers, settle local state and follow [the close contract](#tcp-dispatch). |
 | Outbound socket | TcpConnector | Send Finish toward the creator when owed. The connector borrows the line. |
 | Static listening socket | SocketManager | Keep endpoint metadata alive through worker drains. |
 | Dynamic UDP endpoint | UdpListener on its owner worker | Invalidate the handle before notifying the peer. |
 
 For descriptor lifetime and socket selection see [WIO and SocketManager](./sockets.mdx).
 
+## Direct TCP dispatch {#tcp-dispatch}
+
+TcpListener creates a line with `lineCreateForTunnel()`. It installs its
+socket callbacks and idle item before the first Init. TcpConnector includes
+a private DomainResolver in that path. The same [directional dispatch](../part2-lines-and-callbacks.mdx#directional-dispatch)
+rules apply at each hop. The [resolver](./dns.mdx#application-backlog)
+stays in the application path after its protocol work ends. A separate
+DNS branch has its own creator.
+
+A failed Init can retire the connector before the reverse Finish reaches
+the listener. Each adapter checks `lineCanStartWork(line, t)` for its own
+slot before starting reads, resuming writes or publishing readiness. A WIO
+write can close its socket inline. Save the tunnel identity before the write
+and recheck `lineCanStartWork(line, t)` before reusing the slot. On local
+loss detach the socket and idle entry, then request cleanup with
+`tunnelCloseFrom(t, line, cleanup)`. A received Finish already owns
+socket and slot cleanup. Both paths leave the creator reference to the
+[dispatcher](../part2-lines-and-callbacks.mdx#managed-close).
+See `tests/unittests/tunnels/tcp/tcp_adapter_pause_close_test.c` for rejection,
+DNS cancellation, loopback replay, transparent forwarding and early close.
+
 ## Transport pressure {#transport-pressure}
 
 TcpListener preserves a Pause received during accepted-line Init: it enables
-initial reads only if Init returns alive and the source is still unpaused.
+initial reads only if Init returns with its own slot attached and the source still unpaused.
 
 While a [ReverseServer half waits for a peer](./paired-streams.mdx#reverse-activation-and-pairing),
 it sets `watch_paused_eof` on that exact line before Pause. TcpListener then
@@ -114,11 +135,10 @@ retains no pointer to the component or its budget. The adapter follows the
 
 ## Adapter flushing {#adapters-flush-on-their-own}
 
-Adapters such as `TcpConnector` and `TcpListener` may flush queued bytes before
-they actually close the socket after receiving `Finish`. So a middle tunnel
-should: send its final protocol bytes, destroy local state, forward `Finish` —
-and then trust the adapter to flush. Do **not** keep protocol state alive just to
-"wait for the socket to drain."
+When `TcpConnector` or `TcpListener` receives Finish, it may flush queued
+bytes before closing its socket. A middle tunnel receiving Finish sends
+its final bytes in the incoming direction, clears its state and forwards
+Finish. The adapter owns the socket drain.
 
 ## TCP socket close lingering {#tcp-socket-close-lingering}
 
@@ -174,9 +194,9 @@ before reusing the line for another branch. The marker records the observed
 shutdown independently of fallback mode and the adapter's ordinary close policy.
 
 The adapter detaches callbacks from line state and hands accepted writes to WIO
-before offering the socket to `Internals/TcpAdapterCommon`. On `Finish`,
-`TcpListener` destroys its owned line and `TcpConnector` retires its state on
-the borrowed line. The detached drain holds no line reference and discards late
+before offering the socket to `Internals/TcpAdapterCommon`. On `Finish`
+both retire local state. The [dispatcher](../part2-lines-and-callbacks.mdx#managed-close) releases
+the creator reference. The detached drain holds no line reference and discards late
 input locally without tunnel callbacks. It gives accepted writes up to
 `WIO_DEFAULT_CLOSE_TIMEOUT` (60 seconds) to flush. If the queue drains in time
 and the discard budget has not been exhausted, it calls `shutdown(SHUT_WR)`.
@@ -358,16 +378,16 @@ Immediate `Finish` ownership is only half of the normal-line contract. Every
 autonomous creator must also be able to enumerate all of its live lines during
 worker shutdown. Publish each new line into exactly one owner-worker inventory
 before any reentrant `Init` or other callback can expose it, and remove the
-entry exactly once on every close path. Clear the slot or idle-table entry
-*before* invoking `Finish`: the callback can reenter, and a repeated stop must
-see an empty slot and do nothing.
+entry exactly once on every close path. Detach inventory before calling
+out so a repeated stop sees an empty inventory entry.
 
 A source owner closes admission, enumerates its remaining lines, detaches
 producers and settles each line before returning. The creator covers the
 interval before a tail sees Init. For each still-attached line, a tail adapter
-detaches its socket and clears its state. It delivers any owed
-[owner-facing Finish](../part2-lines-and-callbacks.mdx#synchronous-normal-line-finish)
-once. Never reflect a close initiated by the owner.
+detaches its socket and initiates
+[normal close](../part2-lines-and-callbacks.mdx#managed-close) with its
+cleanup routine for local loss. On received Finish it cleans up and
+returns. Never reflect a close initiated by the owner.
 
 Source-owner draining runs on the owning event worker while the event loop,
 chain, tunnel states, tail adapters, and line pools are still alive. NodeManager
