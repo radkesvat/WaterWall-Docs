@@ -11,6 +11,39 @@ defines pressure at these endpoints. `PacketsToStream` owns each normal
 stream it creates. `StreamToPackets` borrows the stream and stores parser
 state on that normal line. Each worker's packet line belongs to the chain.
 
+## Delivering a stream read {#delivering-a-stream-read}
+
+Each carrier has one [bounded IPv4 parser](../protocols/stream-codecs.mdx#ipv4-stream-codec-and-batch-admission).
+On the stream worker, `PacketsToStream` can submit the first decoded
+packet to the dispatcher immediately. `StreamToPackets` authorizes its
+first valid frame during the read and waits to recheck that source before
+publication. A large batch or queued input can pause the stream reader
+in the direction opposite to the read. That hold is independent of pressure
+on writes toward the same carrier.
+
+A [UDP listener](../protocols/adapters.mdx#udp-dispatch) drops
+datagrams while paused. A socket batch can deliver several reads before
+the first packet's ownership recheck runs. On an exact UDP source,
+`StreamToPackets` admits those reads into its bounded FIFO and requests
+Pause at 64 KiB of queued bytes or 1 MiB of allocation charge. This leaves
+half of each queue limit for in-flight work, including room for a maximum
+UDP payload. A large active batch can still pause the reader immediately.
+Other sources pause on the first queued read. Release the hold after the
+parser drains. See `testDatagramReadBurst` in `ipv4_stream_input_test.c`
+and the three `udp_*_packet_loss_multiworker` namespace cases.
+
+Keep the deferred callback embedded in the parser slot. Check carrier
+admission and the selected stream at the start of each independent turn.
+Finish cancels the wake before clearing the slot. A reversal waits for the
+callback to return. A local close ends the parser immediately. Hand off
+at most 64 packets to idle destinations before yielding and stop earlier
+if a handoff leaves work on a required line. Before releasing the reader
+hold, check both lines again. The last packet can itself queue another read.
+Keep the parser wake for that decision but release the exhausted batch and
+its charge. A fresh read takes over the hold with its full input allowance.
+See `testLastPacketFeedback` in
+`tests/unittests/tunnels/packet_bridges/ipv4_stream_input_test.c`.
+
 ## StreamToPackets return carriers {#return-carriers}
 
 `StreamToPackets` detaches the old source's stream entries and takes one
@@ -21,11 +54,28 @@ it through recovery. Delivery skips an already-finished line. Return writes
 retain the selected stream identity and generation, so old writes cannot follow
 a later stream from the same IP.
 
+The selected carrier's slot fixes the UDP return route at Init. No foreign
+worker reads the live line context. A Pong uses the route of its triggering
+read. Same-worker and posted returns both wait behind earlier writes on
+that carrier. Its FIFO has the [default backlog limits](../reference/protocol-buffers.mdx#default-backlog).
+Refused packets are dropped. Sending a Pong across Pause does not reopen
+normal return admission.
+
+A source can change between submission and a later callback. Recheck the
+published generation at an independent handoff to an idle destination.
+This applies to decoded packets, Pong and selected returns. Check the
+selected line's worker, identity and pressure too. A selected write that
+queues a Pause leaves subsequent writes in the bounded FIFO for another
+turn. Recheck pressure before sending any of them. In
+`streamtopackets_ownership_test.c` the old carrier remains alive when
+a foreign eviction post is refused. No queued bytes from its epoch may
+enter the new source.
+
 ## PacketsToStream heartbeats {#heartbeat}
 
 `PacketsToStream` tracks one outstanding Ping per worker. Arm its reply timer
 before handing off the Ping and publish a fresh monotonic deadline at handoff,
-before a synchronous Pong or Finish can arrive. A matching Pong must be
+before a reply or Finish can arrive. A matching Pong must be
 processed before that deadline. An early timer wake rechecks the current wait
 and rearms for the remaining time if needed. Expiry retires only the owned
 normal stream line and preserves the worker packet line for its replacement.
@@ -34,15 +84,20 @@ normal stream line and preserves the worker packet line for its replacement.
 
 After creating a live, unpaused stream line, `PacketsToStream` sends packet-side
 Resume so a Pause from an earlier carrier cannot strand the packet producer.
-Replacement Init must settle first. A Pause during Init prevents that release.
-If creation happened while handling a packet or heartbeat, settle that buffer
-before Resume can reenter and release more input. Reset, failed Init and shutdown
-do not send a recovery Resume.
+Submit the triggering packet or heartbeat after Init without waiting for Est.
+Use one [linked feedback decision](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+for the carrier and its worker packet line. Est on the packet line can lead
+to another write after the carrier's own queue has emptied. The decision also
+handles an ordinary Resume. Keep an existing hold published until it runs.
+Pause, carrier detach and shutdown cancel the pending release.
 
-A downstream Finish must target the attached normal stream. It clears that
-stream's state and destroys the stream before queuing its replacement in the same
-worker FIFO as packet deliveries. A packet queued after the replacement can use
-the new stream once Init succeeds and the stream is unpaused.
+A downstream Finish must target the attached normal stream. It clears the
+association and queues replacement in the same worker FIFO as packet deliveries.
+Local expiry supplies the same detach and replacement work to
+`tunnelCloseFrom()`. The dispatcher releases the creator after all participants
+retire. A pending Init keeps the new carrier attached, so first bytes can follow
+it in order. A Pause or rejection beyond the first dispatch turn still prevents
+a premature Resume.
 
 This ordering explains the separate retry path. Using `wloopDefer` for
 every replacement would let a later packet run first and be dropped while the
@@ -61,3 +116,6 @@ replacement or restoring parser state that worker Stop already released.
 
 - `waterwall.streamtopackets_ownership_unit` checks source ownership and retirement.
 - `waterwall.packetstostream_bridge_affinity_unit` covers stream and packet worker selection.
+- `waterwall.packetstostream_orderly_shutdown_test_unit` exercises linked
+  pressure, recreation, the last admitted wake and attached-carrier output
+  during cleanup.

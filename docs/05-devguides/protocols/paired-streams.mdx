@@ -22,16 +22,19 @@ Use the role of each transport to decide who can send the next callback and what
 
 ## Reverse activation and pairing {#reverse-activation-and-pairing}
 
-The [Reverse and Bridge callback mapping](../runtime/topology.mdx#bridge-and-reverse-node-adjacency)
-is unsupported on normal lines. The pairing obligations below describe
-the protocol roles.
+Follow the [four normal routes](../runtime/topology.mdx#bridge-and-reverse-node-adjacency).
+Each route starts upstream and reports Est downstream. ReverseServer accepts
+both inlets upstream. Only a reverse link has the server's own PipeTunnel
+attached. The user Bridge selects the server directly. Both output paths use
+the downstream neighbor on the **receiving** leg. ReverseClient owns both
+lines and accepts replies downstream. It sends output upstream on the other
+leg, including on the selected destination route.
 
 ReverseServer borrows both normal halves. When a user arrives, append the
 user to its worker's FIFO before sending Est. Admit a reverse link
 only after its full handshake passes. Match the oldest waiting user to the
-newest available link on that worker. Always select from the current lists,
-including on nested Payload or after Est or Pause. A callback can have
-paired the caller or moved it to a close drain.
+newest available link on that worker. Always select from the current lists.
+An earlier delivery can have paired the caller or moved it to a close drain.
 
 Either arrival order must initiate matching without a first user Payload.
 For a cross-worker match, resolve waiting lists only on their owners and
@@ -50,25 +53,28 @@ never binds a specific line. Recheck demand after claiming a slot.
   reservation before callbacks. If incoming transfers already cover all
   users, keep the local spare available for another worker. A migrated
   companion needs no new reservation.
-- For a remote spare, release the reservation if migration fails. Otherwise
-  queue its release after PipeTunnel Init and handshake replay in the
-  receiving worker's FIFO. Recheck local and remote availability on release
-  because another user may have arrived. Cancellation only releases the
-  shared reservation.
+- For a remote spare, return the reservation if migration fails. On success
+  the receiving worker holds it until the companion has actually processed
+  its handshake and tried to match, or closes during setup. A later worker
+  message in the same [callback](../part2-lines-and-callbacks.mdx#directional-dispatch)
+  can run before PipeTunnel delivers the replay. Recheck demand on release
+  because another user may have arrived. After all workers quiesce, Stop
+  returns the remaining claims for canceled Init messages with no companion
+  slot.
 
 Without this coordination, two workers could send their last links for one
 user, leaving an extra companion unable to serve a user elsewhere. Exercise
 both arrival orders with `waterwall.reverseserver_matching_unit`.
 
-After Est returns, hold an unpaired user source with Pause. After validating the
+After submitting Est, hold an unpaired user source with Pause. After validating the
 complete reverse handshake and owning its accompanying application tail, hold
 that reverse source while matching. Never pause an incomplete handshake. Publish
-the combined source-notification latch before callbacks; waiting/startup FIFO
-holds and peer-consumer pressure are distinct reasons. Activation does not clear
+the combined source-notification latch before callbacks. The waiting and startup
+FIFO holds remain independent of peer pressure. Activation does not clear
 consumer pressure. Drain eligible older application buffers before releasing a
 source with Resume, and preserve both the waiting hold and consumer pressure
-through PipeTunnel migration. A source may pair, close or admit bounded input
-reentrantly from any notification.
+through PipeTunnel migration. A response to one notification can enqueue
+a close or new input. Wait for both halves before releasing the other source.
 
 An idle user or reverse link can close while the source is held. Preserve
 [TcpListener's EOF detection](./adapters.mdx#transport-pressure) during
@@ -76,6 +82,10 @@ this wait so a departed peer cannot consume a later match. If unread data
 precedes FIN, preserve its delivery order through Resume.
 
 A pair emits exactly one length-bearing activation prefix before user bytes.
+Publish both memberships before scheduling it. The owner wake checks both
+halves, their reciprocal links and `tunnelDispatchCanStartBatch()` before
+handoff. A queued Pause can end a paired leg before the first replay turn.
+A spare lost while waiting leaves later users available for another match.
 ReverseClient owns both of its normal lines and opens its destination only after
 consuming the complete prefix, independently of application input. The unused
 pair's existing idle deadline covers partial activation. Publish pair state and
@@ -94,7 +104,12 @@ reservations and established unused links against the
 Reserve each slot on its owner before queuing the open. Keep at most four
 queued or connecting per worker during normal refill. A queued open
 transfers its reservation to the pair or returns it exactly once on
-refusal, cancellation or entry into recovery before dispatch.
+refusal, cancellation, recovery or a previous open that still has feedback
+pending. One worker-owned `open_feedback` record covers Init and the first
+handshake submission. An immediate rejection suppresses the other three
+opens in the same wake. Refill returned capacity after the first outcome
+settles. A connect with no pending reply leaves the rest of the window
+available immediately, even before remote Est.
 Follow [worker admission](../part7-shutdown-and-signals.mdx#5-run-or-cancel-ownership)
 without resampling the process shutdown request in the callback.
 
@@ -104,10 +119,11 @@ before allocating either line. Draw each spare's lifetime once on opening
 to spread out replacements. The deadline covers setup, a paused handshake
 and partial activation. Est and prefix fragments never extend it.
 
-Send the handshake exactly once after transport Init returns alive and
-unpaused. If Pause still applies, wait for Resume. A Resume during Init
-can clear Pause but cannot send early. Clear the pending send before the
-Payload callback because that callback may resume or close the pair.
+Send the handshake exactly once after transport Init feedback settles.
+If Pause still applies, wait for Resume on that pair and let other opens
+proceed. A Resume submitted during Init cannot start the handshake early.
+Publish the handoff before submitting Payload so the activation parser
+can accept a reply immediately.
 Use [best-fit ordinary storage](../reference/buffer-pools.mdx#best-fit)
 with the pool's onward padding. The server's
 [activation exception](#reverse-activation-prefix) applies only to its
@@ -121,29 +137,43 @@ before Est, before handshake handoff or during partial activation also
 counts as a failure. Est alone cannot confirm a healthy spare. Successful
 activation or normal expiry of an established spare with the handshake
 sent and no partial activation restores normal refill. Cancel the worker's
-retry timer during quiescence. See `waterwall.reverseclient_owner_drain_unit`.
+retry timer and opening decision during quiescence. See `testRecovery`,
+`testPendingRejection` and `testOpeningWindow` in
+`tests/unittests/tunnels/reverse/reverseclient_owner_drain_test.c`.
 
-On an orderly paired Finish, ReverseServer settles the departing line
-synchronously. Discard output addressed to that line and
+On an orderly paired Finish, ReverseServer settles its own departing
+slot before returning. Discard output addressed to that line and
 [transfer its pending FIFO](../reference/buffer-budgets.mdx#moving-a-queue)
 to the surviving half's budget before clearing the old state. The survivor
 drains only its original pair's output, respecting Pause, then receives one
 Finish. Its [drain deadline](#detached-paired-stream-output) starts at the
 first Finish.
 
-Every paired delivery maps between two different normal lines. Both nodes
-must stay on the path through Finish to preserve that association.
-ReverseServer retains its combined waiting/FIFO/consumer holds as an exact-line
-endpoint. ReverseClient forwards every Pause/Resume once destination Init has
-started. Before that Init, it remembers only an outstanding transport Pause;
-Resume cancels it. Publish destination initialization before calling out, then
-replay any remaining Pause after Init returns, before handing off the initial
-application body. Clear the pending flag before notification so nested signals
-supersede it. Keep the activation FIFO guard and bounds through this
-callback; Pause does not gate the admitted body or nested replay.
+Every paired delivery maps between two different normal lines. Keep both
+nodes active for the whole association. ReverseServer inventories its borrowed
+inlets, including pending activations and drains. A transferred link's local
+slot stays attached for the original wrapper's Finish but is ineligible for
+matching. The owner checks both routes for delayed feedback between retained
+writes and before releasing a source. Quiesce cancels wakes and timers. Stop
+removes waiting members and settles every remaining half.
+
+ReverseClient records an outstanding transport Pause until destination Init
+is submitted. A newer signal supersedes it. Replay the remaining hold on the
+destination after Init and before the initial body. This limits replies to the
+transport. Destination pressure independently limits the initial body and
+retained transport input. On the first additional queued delivery, pause the
+transport source until older output and its feedback settle. Active forwarding
+preserves repeated notifications in either direction.
+
+If an orderly transport Finish arrives while the destination is starting,
+the destination keeps accepted application bytes and their original budget.
+Detach the transport slot immediately. Resume an obsolete destination read
+hold and close the destination after its ordered drain. Receiver Finish,
+timer refusal, expiry or Stop releases remaining storage. A failed
+destination never sends a reflected Finish to itself.
 
 Before handshake handoff, reject nonempty input and close the pair.
-Activation can arrive during the handoff itself, even before Est.
+The transport can queue activation in reply to the handshake, even before Est.
 Completing activation moves the pair from its current connecting or
 unused count to active exactly once. A late or repeated Est marks transport
 readiness without returning an active pair to the spare pool or replenishing it
@@ -153,9 +183,15 @@ does not reset the prefix parser or clear pending Pause.
 ReverseClient keeps each pair in its owner's registry from publication
 through close. The same worker expires its own spares. Activation removes
 the idle item but keeps the active pair in the registry. Expiry, adjacent
-Finish, reentrant Init failure and worker drain all use one close path
-that unregisters the pair before neighbor callbacks and destroys both
-owned lines.
+Finish, Init failure and worker drain all use one close path
+that unregisters the pair before neighbor callbacks. Each attached creator
+slot holds a pair reference through received Finish or managed cleanup.
+Declare a local close before clearing its slot. A queued sibling close can
+lose to a received Finish. The owner wake checks both surviving lines
+on entry. Its submissions can only elicit queued replies, so the attached
+slots keep the pair alive through that wake. Check
+`tunnelDispatchCanStartBatch()` on each remaining line before the next
+handoff. Transport Finish can leave only the destination.
 
 In `onWorkerQuiesce`, stop the local idle timer. In `onWorkerStop`,
 [drain the local table](../runtime/idle-tables.mdx#idle-table-shutdown),
@@ -177,9 +213,9 @@ observable without an enclosing encrypted transport.
 
 The server builds the prefix in a separate padded buffer and hands it off exactly
 once even if the reverse consumer is paused. This startup exception applies only
-to activation, with no buffered user bytes attached. Publish a reentry barrier in
-both halves before inherited Pause notifications and keep it through the prefix
-handoff; nested Payload or Resume cannot release application data ahead of it.
+to activation, with no buffered user bytes attached. Hold both sources
+through prefix handoff and any queued feedback. A subsequent Payload or
+Resume cannot release application data ahead of it.
 An orderly paired Finish keeps an unsent prefix when its reverse destination
 survives. The prefix is released when that destination retires. Receiver hard
 limits still apply, and the next transport may queue activation until it can
@@ -189,9 +225,9 @@ Retained application replay preserves FIFO through reentry and waits for output
 Resume. Each server half has one budgeted application FIFO with inclusive limits
 of 2 MiB logical bytes and 8 MiB queue charge, independent of RAM profile. Waiting data
 and startup retention share that budget; pop releases its cost before handoff.
-Nested admission during one prefix handoff or backlog-drain dispatch separately
-bounds cumulative input to 2 MiB and 1,024 deliveries, preventing callbacks from
-endlessly refilling the FIFO.
+ReverseServer also counts input it retains during prefix handoff and
+during backlog replay. Each phase allows 2 MiB and 1,024 deliveries in total
+across replay turns to prevent callbacks from endlessly refilling the FIFO.
 Empty TCP input is recycled without an entry. Refusal closes the waiting half or
 both paired halves through their owners. The separate activation buffer is at most
 65,536 bytes. Reverse handshake fragments are compared in constant time and recycled;
@@ -220,8 +256,9 @@ while destination Init/initial handoff is active stays behind older data in one
 owned FIFO. The original initial body has an active reservation in the same budget
 as queued input: 2 MiB logical bytes and 8 MiB queue charge, with empty input
 recycled immediately. Release the reservation or pop cost before handoff. Preserve the first
-body's identity and queued private pipes. Nested admission across one initial
-dispatch separately has cumulative bounds of 2 MiB and 1,024 deliveries. Close releases the
+body's identity and queued private pipes. ReverseClient separately limits
+additional input retained during activation to 2 MiB and 1,024 deliveries
+in total across replay turns. Close releases the
 initial body, its reservation and all queued entries exactly once. These budgets
 do not promise physical-memory or kernel-resource bounds; ready direct
 payloads do not enter them.
@@ -245,8 +282,11 @@ private helpers, and include every branch in the assembled chain's state,
 padding, layer solving and lifecycle traversal. Register a same-layer relation
 between the extra upload inlet and the client's L4 next edge; a prev-link alone
 does not constrain that branch to L4. All child callbacks use that
-child's immutable selected entry through the normal dispatch helpers. Path
-selection does not change the pairing wire format or exact-line ownership.
+child's immutable selected entry. Submit each Init with
+`tunnelSelectUpStreamInit()` after preparing **both** transport roles.
+Neighbor helpers and managed close then follow that child's selected edge
+even when the upload inlet differs from the static next. Path selection
+does not change the pairing wire format or exact-line ownership.
 The configuration author must make both transports reach one HalfDuplexServer
 pairing group: one primary instance, optionally with secondary ingress servers.
 
@@ -291,31 +331,42 @@ into one ordinary buffer. It advertises 17 bytes of headroom and reuses ordinary
 when those bytes fit. Insufficient headroom uses a best-fit allocation with full onward padding. Consume splice input
 through exact representation helpers, including any resident prefix before its
 private-pipe body; never treat logical length as pointer accessibility. Its
-separate download intro is ordinary. Both intros and the publication guard exist
-before callbacks. Empty input retains the same first-Payload timing. The existing
-Init/intro FIFO may own splice wrappers and retains its inclusive 2 MiB logical-byte /
-8 MiB queue-charge policy. Later payload in both directions transfers the original wrapper.
-Application Pause/Resume maps directly to the initialized download child,
-including repeats. Before that child exists, the client remembers only a pending
-Pause; an intervening Resume cancels it. Child write pressure remains aggregated
-separately to control the application source.
+separate download intro is ordinary. Empty input retains the same first-Payload
+timing. Both submissions of a ready first input queue before either child can
+call back on the main line. Publish that state first. This accepted batch may
+finish through advisory pressure. When replaying retained input, recheck
+permission between submissions. A loss before upload intro submission aborts
+setup while the application is live.
 
-Once both client intros have been submitted, upload transport Finish retires
-only that owned line while the borrowed main and download remain available for
-the response. Clear the upload association, recycle queued upload input, and
-settle its producer hold before any resulting Resume callback; late application
-input is recycled. Download Finish closes the live main association during normal operation. On
-an orderly main Finish after both transport Inits return, the owned child
-association retains pending intros and accepted upload data. It publishes any
-remaining intros once and drains to upload under its transport Pause. Finish
-follows the final upload handoff. Download can remain for peer completion until
-the same 30-second deadline, and an earlier download Finish cannot cancel an
-already-published upload. A transport loss before upload intro submission
-aborts setup.
-Publish upload submission immediately before its payload callback, so a
-synchronous upload Finish during that callback can preserve the response without
-mistaking earlier download-intro callbacks for completed startup. The server's
-deferred upload close does not guarantee delivery order across the transports.
+The temporary upload FIFO may own splice wrappers and retains its inclusive
+2 MiB logical-byte and 8 MiB queue-charge limits. Later ready payload in either
+direction transfers the original wrapper. Child pressure combines to hold the
+application source. Application read Pause and Resume, including repeats, target
+the download child in order behind its Init. Only the first child Est reaches
+the application. Valid input can arrive earlier.
+
+Once both intros have been submitted, upload Finish retires only that owned
+line. Recycle queued upload input and remove that transport's producer hold.
+Keep the borrowed main and download attached for the response. Recycle late
+application input. Download Finish closes the live main association.
+
+On orderly main Finish, detach the application. The two owned transports can
+publish remaining intros and drain accepted upload data under the receiving
+transport's Pause. Release any obsolete download read hold. Finish follows the
+final upload handoff. Download may remain for peer completion until the same
+30-second deadline. Its Finish after download intro publication cannot cancel
+the outstanding upload.
+
+The worker inventories every pair. Each attached slot also retains the pair
+until its cleanup, so older queued callbacks can recognize a withdrawn
+association. Remove all links before the first sibling close. When only
+one member retires, clear its pointer before cleanup. During replay, replies
+to either child wait for the owner wake to return. The registry and attached
+slots keep the pair alive. Check `tunnelDispatchCanStartBatch()` on participating
+lines before each write and the final Resume. Quiesce cancels
+wakes and timers. Stop settles any active or draining pair. See
+`halfduplexclient_reentrant_close_test.c` for the two branch layouts, early
+transport loss, overlapping pressure and a final write with deferred feedback.
 
 ### Server pairing and bounded replay {#halfduplex-server}
 
@@ -329,12 +380,13 @@ representation-blind; download-side extra input is recycled without reading its
 body. Conversion refusal removes any waiting map entry and releases retained input
 before finishing the borrowed half through its owner.
 
-The owned server main line publishes startup ownership before next Init: a separate
-ordinary initial body, an Init/replay barrier, permission state, and a budgeted
-FIFO for later input. Both transport halves (including a PipeTunnel companion)
-remain borrowed. Reentrant upload must join that FIFO while the barrier is active,
-even when the role enum already indicates direct upload. The initial body retains
-its previous admission and is not charged to the new FIFO budget.
+Register the owned service on the primary's worker inventory before submitting
+Init. The service owns the initial ordinary body separately from the FIFO for
+later input. Both transport halves, including a PipeTunnel companion, remain
+borrowed. Upload during setup must join the FIFO even after matching. The first
+retained entry holds the upload producer. Otherwise an in-process producer can
+fill the FIFO before the owner loop runs its first replay. The initial body
+retains its own admission outside the FIFO budget.
 
 The later-input budget has inclusive 2 MiB logical bytes, 2 MiB canonical
 allocation charge. Initialize it and attach its queue at their
@@ -348,39 +400,47 @@ limits of 64 entries and 8 MiB of queue charge alongside the per-body
 bound. A matching download can be migrated to that worker. The original
 30-second deadline continues through pairing and service replay.
 
-Replay cannot run inside next Init or recursively inside initial-body dispatch.
-It waits while next is paused, detaches the initial body before handing it off,
-then rechecks exact main/upload/download life and associations. Keep the barrier
-active across that first handoff. Prepare the entire currently queued tail without
-outward callbacks, reusing a sole entry or coalescing multiple entries into checked
-ordinary storage. Release queue charges as ownership moves into this bounded
-scratch. Clear the barrier immediately before the final tail handoff, so any
-nested direct input follows all older bytes already handed to next. Do not loop
-through a FIFO that callbacks can continuously refill or require a future input
-to make progress. Materialization and coalescing overlap are not an aggregate
-physical-memory bound.
+The service coalesces an owner-loop wake to replay after Init. Wait for
+permission and detach the initial body before handing it off. A handoff
+can queue pressure on the service, further input on the upload or loss of
+either transport. Use `tunnelAfterLinkedFeedback()` to wait for the service
+and the affected transport, then recheck all three before the next handoff
+or final Resume. Keep the barrier active across the first handoff.
+For a live upload, prepare the queued tail without calling
+out. Reuse a sole entry or coalesce several into checked ordinary storage,
+releasing the queue charges as ownership moves. End the barrier immediately
+before handing off the tail. New direct input then follows all earlier bytes.
+Materialization and coalescing overlap are outside the queue budget.
 
 ### Closing the upload while the download survives {#halfduplex-upload-close}
 
-Next-side Pause publishes permission and source notification state before
-callbacks. Resume during Init/replay records permission without bypassing the
-barrier. Release source Resume only after older startup output is handed off and
-next remains writable. Publish notification state before callbacks and retain and
-recheck all exact association lines. Paired upload Finish detaches the
-borrowed upload and leaves the owned service line and its initial/FIFO storage
-live. If that storage is nonempty, defer the first drain to a later owner-loop
-turn, so any service response on the download follows the upload's originating
-close. A Resume before that turn only updates permission. If the owner loop refuses the initial deferral during shutdown, worker Stop
-settles the registered drain. A paused drain uses a separate deadline timer.
-Refusal to arm that timer closes the service. A service Finish cancels
-pending work and settles the service synchronously. The deadline
-and Pause govern delivery of those bytes before the final service Finish. Detach the download from the service before that callback. The borrowed
-download can send Finish during the callback and remain logically alive. Its
-Finish consumes the pending notification, so only a download still awaiting
-notification receives Finish afterward. Service Finish itself releases any pending
-output and makes the owned service line logically dead before returning. Internal
-refusal settles all initialized sides. If the sibling close cannot be queued,
-cleanup must still satisfy the [sibling notification rule](../part2-lines-and-callbacks.mdx#sibling-notifications-during-finish).
+Next-side Pause and the local replay hold combine. Resume during setup records
+permission. Release the producer only after startup output and its feedback
+have settled and next remains writable. A paired upload Finish detaches the
+borrowed transport. Withdraw the linked wait. The service keeps the initial
+body and FIFO. On the next owner turn, drain pending entries in order under
+Pause and the original deadline. Check feedback after each handoff.
+A paused drain uses a deadline timer. Timer refusal closes the service.
+See `caseTailPressure` for the final Resume across a dispatcher yield.
+
+Withdraw the links to both transports before initiating service close.
+Received Finish cleans only its own slot. Ask each remaining line to close
+from its own tunnel. A secondary ingress differs from the primary even on
+one worker, so post its own retirement on that worker. On service Finish,
+request download close and defer the upload notification. Independent Finish
+can consume a pending notification. Quiesce cancels outstanding wakes and
+timers. The primary's worker inventories retain live services, detached uploads
+and pending transport notifications for Stop, including refused deferrals.
+
+Once the loop [closes normal admission](../part7-shutdown-and-signals.mdx#late-synchronous-work),
+discard further setup input. An earlier relay can still submit a final intro
+before its Finish. Matching that intro could create a service after its only
+Stop hook, with no turn left to start or retire it. The two transport owners
+still finish their own lines. The pending half leaves the rendezvous table at
+that Finish. `caseLastIntroDuringWorkerDrain` covers both arrival orders on
+shared and separate ingresses.
+See [sibling notifications](../part2-lines-and-callbacks.mdx#sibling-notifications-during-finish)
+and `halfduplexserver_reentrant_init_test.c`.
 
 PipeTunnel transfers the wrapper through worker messages without inspecting its
 body. The already-inspected intro is replayed as ordinary memory on the target
@@ -390,38 +450,59 @@ preference is needed for either HalfDuplex node.
 
 ## ConnectionFisher line mapping and retirement {#connectionfisher-line-mapping-and-retirement}
 
-ConnectionFisherClient terminates its borrowed main line and owns the candidate
-child lines. It must keep the winning-child mapping, combined backlog/transport
-pressure and Finish ownership for the association's lifetime. Its independent
-backlog drain obeys child Pause; its main-side reply Pause is held until a winner
-exists so it cannot block the probe exchange. Candidate Est notifications map to
-one main-line readiness notification. These endpoint responsibilities
-require an active client.
+ConnectionFisherClient terminates its borrowed main line and owns each
+candidate on the same worker. Register the main in that worker’s inventory,
+then prepare **every** child, TCP offer and backlink before submitting any
+candidate Init. Submit each FISH? directly behind its Init to the same next
+receiver. These submissions [queue across lines](../part2-lines-and-callbacks.mdx#other-line-reentry).
+An undelivered Init still requires creator cleanup. If the five-second
+selection timer cannot be armed, detach the associations and request close.
+The prepared child slots survive until earlier submissions or their
+cancellation settle.
 
-An orderly main Finish with a validated winner moves accepted outbound input
-to the winner's stable budget and FIFO. The client clears the winner's main
-reference, retires losing candidates, and continues accepting the winner's
-Resume and Finish callbacks. After delivery finishes, the client finishes and
-destroys the winner. Loss of that child or expiry of the 30-second drain
-settles any retained output. A main that closes before selection aborts setup.
-Selection detaches losing candidates before notifying neighbors. When a local
-child failure closes the group, the client detaches the main mapping and all
-sibling backlinks before notifying the failed child's next neighbor. Input on
-a retiring candidate is discarded. An independently arriving Finish still
-destroys that exact owned candidate before returning.
+Report one main Est from an associated transport. An onward pool can mark a
+candidate established during its queued Init. Check that bit at selection
+and from the owner loop after pending Init has settled. Probes never wait
+for Est. The first valid FISH! wins. Cancel the deadline, detach losers and
+submit any coalesced body before releasing application work. Losing or
+failed children cannot select themselves from a late reply. A malformed
+probe response ends the group. Ordinary loss of a candidate ends the group
+only when it was the winner or no candidates remain. On a group failure,
+unlink all backlinks before fanout. Timeout and Stop can run outside
+dispatch, so the detached list holds a physical reference per candidate
+until that candidate’s close has been requested or independently settled.
 
-ConnectionFisherServer borrows one normal line along its actual next/prev path.
-It validates FISH?, sends FISH!, and delays next Init until the first application
-body. The current body and nested input retain FIFO position and their existing
-2 MiB logical-byte / 8 MiB queue-charge bounds across reply, Init and pending-Pause callbacks. Keep only
-the latest upstream Pause before next Init; replay it after Init unless a newer
-Pause/Resume handled that state during reentry. Once Init starts, relay every
-Pause/Resume in both directions and every downstream Est, including repeats.
+The selected mapping stays active. An application backlog and the selected
+child’s transport Pause hold the same source. Main-side reply Pause waits
+for selection so it cannot block FISH!. The winner drains admitted uploads
+from an owner-loop deferral. When a write queues an echo, Pause or Finish,
+use [`tunnelAfterLinkedFeedback()`](../part2-lines-and-callbacks.mdx#directional-dispatch)
+to wait for both the winner and the main line. Revalidate each slot on
+restart. No reply can detach the association in the middle of the wake.
+Hold the application through feedback from the final write.
 
-After Init and all admitted replay settle, the server can request
+An orderly main Finish transfers the accepted FIFO to a validated winner.
+The winner releases the main reference, resumes a held reply source if it
+still has uploads to deliver and joins the
+[detached drain inventory](#detached-paired-stream-output). Drain in order,
+honor transport Pause and request close after delivery. Loss, timeout or Stop
+settles remaining storage. Before selection, main Finish cancels the race.
+See `ConnectionFisherClient/common/helpers.c` and
+`tests/unittests/tunnels/connectionfisher/connectionfisherclient_reentrant_selection_test.c`.
+
+ConnectionFisherServer borrows a normal line. Validate FISH?, queue FISH!
+and wait for a nonempty application body before next Init. This keeps
+losing candidates from opening service connections. Hold the first body through Init
+and replay any outstanding upstream Pause before handing off that body.
+A Resume submitted during Init follows the body. Relay every later
+Pause, Resume and downstream Est. The current Payload frame protects the
+server throughout Init, Pause and body submission. A neighbor that closes
+during Init will miss the body, and the dispatcher recycles it. After
+submitting the body, request
 [transparent forwarding](../part2-lines-and-callbacks.mdx#completing-protocol-work).
-Neither Est nor Resume is a prerequisite. The default handler forwards
-Finish while the client retains its distinct-line mapping.
+
+The queued reply, repeated Est and subsequent Finish still use this
+participant. Neither Est nor Resume gates the transition.
 
 ### Marker parsing and buffer ownership {#fisher-buffers}
 
@@ -429,14 +510,20 @@ ConnectionFisherClient and ConnectionFisherServer materialize complete deliverie
 only before ordinary handshake/selection stream admission. Their five-byte markers
 are parsed as soon as complete; an incomplete marker retains at most four bytes.
 The following application body has its own inclusive 2 MiB allowance, independent
-of delivery fragmentation or coalescing. Client downstream selection ordering has
-that same byte bound; upstream waiting queues and server temporary input share
-2 MiB logical-byte and 8 MiB queue-charge bounds with their retained input, including the server body
-held across next Init. Empty staged TCP input consumes no entries.
+of delivery fragmentation or coalescing. The client submits the coalesced
+body before returning from selection. Further replies stay ordered by
+dispatch. The client's upload FIFO and the server's temporary input each
+allow 2 MiB of logical bytes and 8 MiB of queue charge. Before FISH?,
+include the parser tail and allow five extra logical bytes for the marker.
+After FISH?, the server holds the first body through Init and Pause.
+[Later input](../part2-lines-and-callbacks.mdx#busy-input-admission)
+waits in the worker FIFO. After the server becomes transparent, that
+input goes through the default forwarder without touching the parser.
 
-Their application FIFOs can retain exclusive private pipes. After protocol setup
-and the necessary FIFO drain, they release ordinary handshake streams and empty
-queue storage. Ready payloads use direct whole-buffer forwarding without the
+The client's application FIFO and the worker FIFO can retain private
+pipes. After setup the nodes release ordinary handshake storage.
+
+Ready payloads use direct whole-buffer forwarding without the
 startup backlog cap or ordinary-read preferences. The client remains a junction
 between its borrowed main line and its owned selected child; it cannot remove that
 line mapping. Server next Init still waits for the first application payload.
@@ -450,25 +537,44 @@ The carrier starts with no application context. Validate the
 [placement requirements](../../noderefs/PreConnectClient) on the
 finalized stream path before starting the pool.
 
+PreConnectClient uses the same four-open [reservation rule](#pair-lifetime)
+as ReverseClient. Wait only for the current Init outcome. A first refusal
+returns the remaining reservations in that wake and enters single-flight
+recovery. Cancel the opening decision on carrier loss or worker quiescence.
+See `testOpeningBatch` in `preconnectclient_refill_test.c`.
+
 - Skip pool selection for a pinned destination, a fallback line or an offer
   without TCP. In these cases and on a miss, preserve the application's
   context. Submit next Init before requesting
   [transparent forwarding](../part2-lines-and-callbacks.mdx#completing-protocol-work).
   `TcpConnector` configures [fallback close detection](./adapters.mdx#linger-detachment)
   when it opens the socket. Copying a fallback marker at handoff is too late.
+- Skip carriers with earlier queued feedback. A queued Finish or Pause can
+  change their eligibility. Retire expired carriers before the final
+  submission on a direct path. Input submitted to PreConnectClient during direct Init
+  waits and passes through the transparent slot on the original line.
 - On a hit, publish [exact TCP](../runtime/topology.mdx#choosing-an-l4-payload-kind)
-  on the application and link both lines before downstream Est can reenter.
-  After each callback check both line lifetime and the association before
-  continuing replay. The downstream FIFO holds up to 64 KiB of logical bytes
-  and 256 KiB of [queue charge](../reference/buffer-budgets.mdx#payload-length-versus-retained-allocation-charge).
+  on the application and link both lines before submitting downstream Est,
+  a held Pause and the FIFO. Reverse replies and calls on the carrier queue
+  until the outer callback returns. Once submitted, a later owner Finish
+  cannot undo the take. The downstream FIFO holds up to 64 KiB of logical
+  bytes and 256 KiB of [queue charge](../reference/buffer-budgets.mdx#payload-length-versus-retained-allocation-charge).
   Either limit can cause refusal, so report both.
+- On loss, unlink both peers and remove the spare from the inventory
+  before notifying either side. An earlier input may still reach a detached
+  peer before its queued close. Recycle that input. If received Finish
+  arrives first, it owns that slot’s cleanup. At worker Stop keep the
+  application allocation live across the carrier close before checking
+  its participant again.
 
-[PreConnectServer](../../noderefs/PreConnectServer) borrows one stream
-line. While waiting, check the deadline first. Recycle a zero-length delivery
+[PreConnectServer](../../noderefs/PreConnectServer) selects TCP on its
+borrowed line. While waiting, check the deadline first. Recycle a zero-length delivery
 without changing the deadline or pending Pause. Only the first nonempty input
 starts [next Init and ordered replay](./headers.mdx#deferred-next-init-input).
-Expiry and [worker stop](../part7-shutdown-and-signals#independent-leg-drain)
-finish a waiting line toward its owner only.
+Detach the expiry before opening. After submitting the first bytes,
+request transparent forwarding. Natural expiry removes its still-indexed key before close.
+[Worker stop](../part7-shutdown-and-signals#independent-leg-drain) drains
+already-detached items. Both finish a waiting line toward its owner only.
 
 Both nodes refresh the [owner loop's clock](../runtime/idle-tables.mdx#deadline-clock)
 before creating an idle item. Otherwise time spent earlier in a long callback
@@ -480,8 +586,8 @@ See `tests/unittests/tunnels/preconnect/` and `tests/preconnect_config_validatio
 
 ## Detached paired-stream output {#detached-paired-stream-output}
 
-ConnectionFisherClient, HalfDuplexClient, HalfDuplexServer and ReverseServer
-register detached startup or application drains on the worker that owns the
+ConnectionFisherClient, HalfDuplexClient, HalfDuplexServer, ReverseClient
+and ReverseServer register detached startup or application drains on the worker that owns the
 surviving association. Their 30-second monotonic deadline begins with the
 first orderly source Finish. Transfer of the bounded HalfDuplex waiting upload
 to its service line preserves that deadline. Each node cancels its timers on

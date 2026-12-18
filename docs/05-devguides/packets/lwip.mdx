@@ -19,6 +19,25 @@ the preceding source's normal line and owns only its PCB/local state. Both use
 chain-owned persistent packet lines, which neither bridge nor engine destroys.
 The runtime owns each worker engine beyond individual line Finish.
 
+TCP accept and the first UDP datagram register PTC as creator before scheduling
+normal Init. CTP receives a normal Init through its private DomainResolver.
+Both bridges initiate local termination with
+[managed close](../part2-lines-and-callbacks.mdx#managed-close). Their cleanup
+detaches the PCB and removes the exact flow. Received Finish ends at that
+endpoint. A packet callback can mark a normal line for closure while older
+events still precede its cleanup. Skip retiring lines for new work. A worker
+retiring a private source range must wait for actual removal from PTC's
+owner list before acknowledging it. See `PacketsToConnection/common/source_scope.c`.
+
+The worker can run the UDP delivery task in the same wake as service Init
+or Est. If that line has pending feedback, retain whole datagrams with
+their own routes in the [UDP ingress queue](../protocols/adapters.mdx#udp-dispatch).
+The bridge checks its gate at delivery. PTC also checks the source epoch
+against the restored route. A Pause discards held input, even when a Resume
+follows in the same wake. Cleanup cancels the decision and releases the
+queue. See `caseUdpInitFeedback`, `caseUdpHeldRoutes` and `caseUdpEstFeedback`
+in the two bridge scheduling fixtures.
+
 ## lwIP engine ownership {#lwip-engine-ownership}
 
 Stack entry must select the explicit engine and prove its owner WID and saved loop identity.
@@ -67,8 +86,9 @@ advertises this contract on all supported platforms independently of GSO/checksu
 mode. Its payload callback appends to the submitting event worker's bounded
 output FIFO and schedules one deferred flush on that worker. Native writes and
 buffer recycling happen in that later callback, outside the lwIP entry scope.
-Topology and capability stay fixed, so queued and inline output cannot
-alternate and overtake on a route.
+Topology and capability stay fixed. All submissions use the same dispatcher
+route even if older events delay the sink callback. Deferred output preserves
+the [packet route and source epoch](../reference/device-buffer-storage.mdx#netif-output).
 
 Use `packettunnelCanEnqueueDownstreamInline()`. It checks the reciprocal
 edge, shared chain, layer-3 sink capability, active mask, exact packet
@@ -295,6 +315,28 @@ returning. Batching introduces no cross-burst timer or delay policy.
 
 ### When to send a window update {#window-updates}
 
+PTC and CTP record the delivered subset of `rx_uncredited` before TCP
+Payload submission. The [line task](../runtime/line-tasks.mdx) holds the
+allocation through its callback. A direct dispatch outside the loop can
+already have detached the PCB and cleared the slot on return. Never add
+debt back to a cleared slot.
+
+Each slot uses one [feedback decision](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+for delivered credit, a paused reader's window update and a blocked writer's
+Resume. A Pause later in the same wake or beyond a dispatcher yield still
+withholds the full receive amount. When the final state allows credit,
+combine the newly delivered and previously paused subsets and return them
+once. Keep a published write Pause in effect until the window and queue
+have room after feedback. This covers an Est reply that fills the send
+window again, additional writes in flight, and concurrent ACK and poll
+notifications. Finish cancels the decision. An independent drain takes the
+full outstanding debt, including any bytes waiting for feedback.
+
+See `ww/lwip/bridge_credit.h`, `caseCreditWaitsForWholeWake` in
+`packetstoconnection_receive_batch_test.c`, `caseScaledSendCapacity` in
+`packetstoconnection_schedule_rejection_test.c` and the credit, Est reply
+and owner-close cases in `connectiontopackets_schedule_rejection_test.c`.
+
 PTC and CTP return each complete deferred delivery or Resume credit amount through
 `wwLwipTcpRecved()` while its owner engine is entered. The helper evaluates
 window-update policy once for the full amount. The standard `tcp_recved()` API
@@ -328,7 +370,9 @@ Failed output retains lwIP's existing ACK retry flags and timer.
 
 ## Worker drain and teardown {#bridge-drain}
 
-During worker drain, CTP detaches its PCB, registration and deadline.
+During worker drain, PTC closes each owned service through the dispatcher and
+cancels scoped output before removing its route. CTP detaches its PCB,
+registration, feedback decision and deadline.
 It preserves borrowed state, pending buffers and references until the
 source sends Finish, regardless of node storage order.
 

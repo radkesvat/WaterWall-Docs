@@ -18,23 +18,32 @@ these slots. Every registered worker owns an event loop during normal operation.
 extra stack slot beyond the maximum of 254 event workers.
 
 The worker's [directional dispatcher](../part2-lines-and-callbacks.mdx#directional-dispatch)
-owns the callback stack, queued events, buffer budget and one loop wakeup.
-The active traversal has one line and one direction. A callback can
-continue inline on that line in that direction. Reversals and calls to
-a different line, including a companion's first Init, join the worker
-FIFO. The worker starts the next queued delivery only after the current
-traversal returns.
+owns the callback stack, queued events and one loop wakeup.
+The traversal has one line and one direction. For a normal forward, the
+dispatcher first walks the private parent frames for the resolved receiver,
+even when the line has no pending work. A match anywhere forces FIFO
+delivery. The walk is bounded by the chain length. The active and live
+masks track protocol handling and participation. Depth includes cleanup
+holds. None of these fields identifies a running handler.
 
-A line records its total pending work and the upstream count. A forward
-can skip the receiver lookup when the line has no pending work. For the
-first queued event the worker can compare the line, direction and receiver
-directly. A second event creates an index of counts for those keys.
-A match sends the new event to the FIFO. A queued cleanup for that
-receiver also orders new forwards in either direction. The current callback never
-drains queued events. A normal upstream Finish also queues behind
-upstream work for other receivers on that line. This protects the
-[order of Init and Finish](../part2-lines-and-callbacks.mdx#directional-dispatch)
-without scanning the FIFO.
+Each line has `size_t` counts for all pending entries and upstream events.
+An idle receiver on a line with no queued work needs no queue lookup.
+With one entry the worker can compare it directly. With more, a worker
+index by line, receiving slot and direction tracks waiting events and
+pending Init. Never save a pointer to a table bucket across a call.
+[Queued payloads](../part2-lines-and-callbacks.mdx#busy-input-admission)
+remain intact until delivery or cancellation.
+
+Reversals, calls to a different line including its first Init, and work
+behind a pending transition or an older delivery at the hop all queue.
+A normal upstream Finish also queues behind upstream work for other
+receivers on that line. A [captured wake](../part2-lines-and-callbacks.mdx#callback-boundary)
+includes all its messages, control and custom batches. A worker-message
+retry also finishes its batch before any queued reversal can run. The
+worker arms an owner-only exit hook on its exact loop. The hook consumes
+one FIFO quantum across close passes and preserves a scheduled yield
+through intervening callbacks. See `testWorkerMessageTunnelBoundary()`
+in `tests/unittests/net/worker/worker_messages_cases.c`.
 
 On normal lines, [transparent forwarding](../part2-lines-and-callbacks.mdx#completing-protocol-work)
 preserves every destination. Only [packet bypass](../part2-lines-and-callbacks.mdx#packet-line-bypass)
@@ -42,27 +51,32 @@ can redirect queued work around a tunnel. A packet reply also retains
 its sender identity so the dispatcher can discard a reply whose sender
 has bypassed the packet line.
 
-The [outermost handler for a slot](../part2-lines-and-callbacks.mdx#managed-close)
-owns any pending cleanup requested by a nested call for that slot.
-A [cross-line request](../part2-lines-and-callbacks.mdx#other-line-reentry)
-waits behind earlier submissions to the target line. Both paths block
-new independent work for that exact slot immediately. When
+A [local close](../part2-lines-and-callbacks.mdx#managed-close) can run
+cleanup immediately. A [cross-line request](../part2-lines-and-callbacks.mdx#other-line-reentry)
+waits behind earlier submissions to the target line. Both block new
+independent work for that exact slot immediately. When
 `has_retiring_slots` is set, `lineCanStartWork()` checks the slot's
 status in the active frames and queued cleanup requests.
 
+For a normal line with a [branch or merge](./topology.mdx#selected-edges),
+the dispatcher stores the path's endpoint and exceptional pairs in a
+worker-local table keyed by line. Reciprocal paths allocate no entries.
+Extending a selected path advances its endpoint even across an ordinary
+reciprocal hop. Each pair identifies the
+actual predecessor and successor independently of slot state. The bounded
+list has at most one edge per joined step and one pending choice, at most
+255 edges in a full chain. Forced cleanup follows those edges across
+retired gaps and handles the creator last. Logical death removes the
+line's entries before its initial reference is released. Stale queued
+work keeps only the allocation alive.
+
 The worker tracks queued cleanup by line and tunnel, separately from
 the FIFO entries that order it. This lets forced cleanup find the
-destructor even after a full queue refuses the entry. A canceled wakeup
-leaves this inventory in place for drain. See `ww/net/tunnel_dispatch.c` and
-[worker drain](../part7-shutdown-and-signals.mdx#8-lines-during-drain).
-
-Lines awaiting forced cleanup form a separate FIFO in order of refusal.
-During normal operation the worker alternates between the oldest such line
-and the oldest queued event while both queues have work. They share the
-64-item turn limit. This lets admitted work and earlier refusals progress
-under sustained load. Worker drain gives forced cleanup priority and runs
-both queues to completion. See `caseDispatchFairness()` in
-`tests/unittests/net/tunnel_dispatch_test.c`.
+destructor during [worker drain](../part7-shutdown-and-signals.mdx#8-lines-during-drain),
+even after cancellation of the wakeup. Drain stops ordinary delivery,
+gives forced cleanup priority and settles all queued events and
+references without yielding. See `ww/net/tunnel_dispatch.c` and
+`casePacketAndStop()` in `tests/unittests/net/tunnel_dispatch_test.c`.
 
 Dispatch from an unregistered caller or the wrong worker is a
 fatal invariant failure in all builds. Use [worker handoff](#worker-handoff)
@@ -111,6 +125,7 @@ resources. See [callback boundaries](../part7-shutdown-and-signals.mdx#4-normal-
 
 | Need | Mechanism |
 | --- | --- |
+| Decide after a queued reply, Pause or Finish on one or two local lines | Register a [feedback decision](../part2-lines-and-callbacks.mdx#waiting-for-feedback) and cancel it before detaching its owner. |
 | Let the current owner callback unwind | Use an embedded, zero-initialized `wloop_deferred_t` with [`wloopDefer()`](./line-tasks.mdx#owner-local-deferral). Keep the underlying obligation in the component inventory. |
 | Run on the owner of a specific normal line | Use a [scheduled line task](./line-tasks.mdx#scheduled-line-tasks) with an independently synchronized live handle. |
 | Cross workers or order work in the message queue | Use a force-queued worker message with explicit cleanup and check the submission result. |
@@ -190,7 +205,9 @@ handle through the adapter's message interface. The owner resolves the WIO,
 sends and retires it. Cancellation can destroy a detached buffer but cannot
 access the WIO or owner pool. `wioClose()` does not dispatch a foreign caller.
 `wioCloseAsync()` requests deferred close on the owner loop without granting
-foreign access.
+foreign access. [Terminal close](./event-dispatch.mdx#wio-lifetime)
+makes the socket unusable immediately. Keep its callback owner valid
+until notification or explicit detachment.
 
 Ordinary `<node>TunnelApi()` entry points run on an event worker and consume
 the request through `tunnelapiRecycleMessage()` or `tunnelapiUnsupportedMessage()`

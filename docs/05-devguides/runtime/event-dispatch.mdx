@@ -29,7 +29,8 @@ reader and submits its native receive. A short-lived producer must never own
 that receive because thread exit can cancel its native I/O. The wake byte
 lives in the native operation record so startup needs no worker-local buffer.
 
-Closing the reader invalidates the writer under the queue lock. Losing the
+Terminal close unpublishes the reader and invalidates the writer under
+the queue lock before any notification. Losing the
 reader during dispatch reports backend failure and leaves unstarted work for
 owner cleanup. A failed wake write reports refusal or degraded progress.
 Bounded polling still observes a published stop request. A failed worker-message
@@ -56,6 +57,37 @@ outside callback roots before cleanup.
   NIO queued writes so a callback appending output cannot extend the current
   drain indefinitely. Preserve FIFO within custom-event and worker-message
   batches. Keep later submissions in their inventories until the next turn.
+
+## Owner callback exit {#owner-callback-exit}
+
+`wloopInvokeNormalCallback()` binds normal authority to the exact
+admitting loop. `wloopInvokeControlCallback()` clears that authority
+for cleanup. Both restore the previous context on return. A rejected
+normal callback creates no exit. Save the loop separately before calling
+out, since the event or WIO may have moved or been freed.
+
+Callback depth is thread-local. A nested return only restores context.
+A callback for loop B inside loop A cannot drain B on A's return. B
+keeps its work for its owner. New work from another thread still needs
+the target's message or control wake. Direct writes, traversals and
+cleanup use `wloopEnterOperation()` and `wloopLeaveOperation()` when
+their stack must outlive nested calls. Keep these pairs balanced on
+failure too. A successful write callback can run synchronously.
+
+The outer exit services [terminal sockets](#wio-lifetime) first.
+Only a normal exit or eligible owner operation may invoke the worker's
+one-shot dispatcher hook. The worker verifies its loop and enters
+normal service under that loop's authority. A control-only exit can
+settle closes without starting normal work. Standalone loops need no
+worker hook. The loop suppresses recursive service throughout this
+sequence. See [the full-batch rule](../part2-lines-and-callbacks.mdx#callback-boundary)
+for the difference between captured work and separate top-level events.
+
+During polling, one extra captured set of new closes can run at the
+same exit. Any remaining close work keeps the next poll nonblocking.
+Owner exits that may never poll again, including rollback, backend
+failure and destruction, settle outstanding closes to completion.
+Releasing a pending event can outlive the boundary itself.
 
 ## Admission closure and control events {#admission-order}
 
@@ -98,20 +130,32 @@ their own ownership boundaries.
 | Empty UDP write | Send a valid zero-length datagram. |
 | `wClose()` after quiescence | Close a valid unregistered or reused descriptor. Leave a descriptor already inside its close callback to the outer close. |
 
-Keep a closing WIO discoverable by descriptor throughout its close callback
-and native descriptor release, including a close initiated or reentered by
-`wioFree()`. A pending NIO allocation keeps its original descriptor identity and
-loop until dispatch releases it. Close releases the descriptor and detaches the
-array slot. Descriptor reuse retires a closed pending NIO and creates a fresh
-WIO. Detach/attach must reject pending objects. Preserve the pending lifetime
-reference even when suppressing stale events. Dispatch or loop cleanup recycles
-detached pending WIOs before pool destruction.
+A terminal request publishes the WIO on the owner loop's close list
+before returning. That list keeps the allocation and the matching
+descriptor reservation through notification. A close callback runs
+once under control authority, after the surrounding operation and
+outside every other callback. A new close requested there waits for
+a later captured set. No post, timer or tunnel delivery is needed.
+`wioCloseAsync()` still needs its separate control post. Refusal leaves
+the request with the caller. An accepted post resolves only its original
+loop, descriptor slot and WIO ID.
+
+After notification release the descriptor exactly once. Free can be
+requested while closing. Recycle the wrapper only after pending dispatch
+and native references have settled. A suppressed pending event still
+owes its release. See [WIO descriptor ownership](../protocols/sockets.mdx#wio-descriptor-ownership)
+for graceful drain, terminal lookup, callback detachment, reuse and
+the distinction between close and free. The pipe and socketpair cases
+in `tests/unittests/net/event/wloop_wakeup_coalescing_test.c` also
+exercise loss of the loop's own wake transport.
 
 ### Outstanding IOCP operations {#iocp-operations}
 
-Quiescence suppresses user callbacks. Retain kernel operation records through
-canceled completions and reclaim the WIO after pending dispatch and native
-references have settled.
+Terminal close and quiescence suppress ordinary completions and
+reposting. Retain operation records and their buffers through canceled
+completions. Closing the handle can precede their return. Drain the
+completion port before freeing the loop, descriptor table and pools.
+A pending close notification remains mandatory.
 
 For TCP backpressure, call `wioPauseTcpRead()` and resume with `wioRead()`.
 The outstanding receive can finish while paused. Keep its bytes or EOF on

@@ -14,10 +14,11 @@ Track the application, TCP control and UDP relay separately. Transport establish
 
 ## SOCKS transport readiness and protocol ordering {#socks-transport-readiness-and-protocol-ordering}
 
-Socks5Client submits its greeting once after the immediate next Init returns on
-the live line and its state remains active. The owned TCP control line used for
-UDP starts the greeting in the same way and honors its write pressure. Every
-direct TCP transport Est is forwarded promptly, including repeats. A UDP control
+Socks5Client submits one greeting behind Init to the same receiver. On the
+owned TCP control line for UDP, both events queue during application Init.
+A Pause produced inside that queued Init cannot recall the admitted greeting.
+Further production observes transport pressure. Every direct TCP transport
+Est is forwarded in order, including repeats. A UDP control
 carrier maps transport establishment to its application once. Both modes
 wait for a successful command reply before sending application data. Reject
 a nonzero reserved byte in that reply. CONNECT can ignore an empty bound
@@ -26,14 +27,22 @@ domain. UDP needs a usable relay address and a nonzero port.
 The pending application FIFO follows the
 [default backlog budget](../reference/protocol-buffers.mdx#default-backlog).
 Direct TCP pauses its source on the first queued payload. When protocol-ready,
-it drains through advisory Pause and keeps nested input behind older bytes.
+it drains through advisory Pause. New input follows older bytes.
 Resume reaches the source only when both the FIFO and next-side pressure clear.
-The opposite direction remains transparent.
+If replay queued a write, retain the local hold and use an
+[owner-loop wake](../runtime/line-tasks.mdx#owner-local-deferral) to observe
+the last write’s feedback before Resume or transparent forwarding.
+The opposite direction relays pressure immediately.
 
-For UDP, initialize the pinned relay after association success. Replay any
-outstanding application receive Pause on the live relay. Once these callbacks
-return with the association intact, release queued datagrams as write pressure
-permits. Waiting for relay Est would deadlock a
+For UDP, publish the pinned relay and application links before submitting
+relay Init and any outstanding application receive Pause. The application
+slot owns the replay wake. Check membership of all three participants when
+the wake begins. Check [`tunnelDispatchCanStartBatch()`](../part2-lines-and-callbacks.mdx#directional-dispatch)
+on their lines before each queued datagram and before releasing the source.
+A relay write cannot deliver reverse Finish or reenter the application
+inside that callback. A local framing failure closes the group immediately.
+A new in-flight datagram joins the same FIFO during replay. Cancel the wake
+when unlinking the association or cleaning its application slot. Waiting for relay Est would deadlock a
 [payload-dependent route](./routing.mdx#selecting-a-branch). A later relay
 Est neither starts a second drain nor establishes the application again.
 
@@ -47,9 +56,8 @@ ready application has an empty queue. Clear the startup hold after draining
 and resume only when both transports allow writes. The control handshake
 remains independent of application receive pressure.
 
-Proxy reply parsing has one synchronous owner. Nested downstream Payload cannot
-advance the parser recursively or overtake the accepted reply tail. A retained
-TCP response backlog drains in FIFO order without a consumer-Pause gate. Ready
+Proxy reply parsing has one synchronous owner. Input submitted to the
+client during a reply waits behind the accepted tail, even under Pause. Ready
 direct TCP forwarding keeps its synchronous path. UDP application receive pressure
 maps to the owned relay, including replay when that relay is created; control tails
 are discarded after association acceptance.
@@ -57,19 +65,27 @@ are discarded after association acceptance.
 On direct TCP, Socks5Client can request
 [transparent forwarding](../part2-lines-and-callbacks.mdx#completing-protocol-work)
 after it consumes the successful command reply, drains parser input and
-application FIFOs, and releases its local source hold. An independent
-continuation must check `lineCanStartWork(line, t)` before reusing the
-slot after a source-pressure or Est callback. A transparent hop stays
-attached after its protocol storage is gone.
+application FIFOs, and releases its local source hold. The active reply
+handler can submit the entire tail and queued writes before returning.
+The [owner-loop wake](../runtime/line-tasks.mdx#owner-local-deferral)
+retains the line and checks `lineCanStartWork(line, t)` before requesting
+transparent forwarding. A same-direction signal can enter the idle client
+and complete that transition during Resume. A reverse Finish from the source
+waits until the wake returns. See `kBorrowedResume` in
+`socks_est_flow_test.c`. A transparent hop stays attached after its
+protocol storage is gone.
 
 UDP application, control and relay lines remain active for
 protocol framing, signal mapping and owned-line cleanup. The borrowed UDP
 application uses the previous direction only. The owned control and relay lines
 each use the next direction only. Closing the association detaches all three
-roles before notification. A Finish received on the control or relay destroys
-that exact line before notifying the other members. If a sibling independently
-receives Finish during this teardown, its owner settles it immediately and the
-outer close skips that sibling.
+roles before notification. A received Finish cleans the receiving slot.
+Request [managed close](../part2-lines-and-callbacks.mdx#managed-close)
+on each surviving peer. Older inputs can reach a detached member before
+the queued close. Discard them. A competing received Finish owns that slot’s
+cleanup. The borrowed application owner and worker drain cover every
+dependent companion. See `socks_est_flow_test.c` for conflicting close,
+both hold-release orders and Stop before replay.
 
 ### Server ingress and UDP admission {#server-ingress}
 
@@ -99,63 +115,61 @@ out of the warning. Only the diagnostic depends on this gate.
 ### CONNECT success and transparent forwarding {#connect-success}
 
 Socks5Server publishes the requested destination, then dispatches next Init for
-a valid TCP CONNECT request. Once next Init returns and startup pressure replay
-settles on the live control line, send CONNECT success. A next-side Finish
-before the reply takes the SOCKS5 failure path. After success, next-side Finish
-closes the stream. CONNECT success reports stream admission by WaterWall. The
+a valid TCP CONNECT request. Check the actual neighbor after Init and any
+startup Pause replay. A neighbor that already retired has a queued Finish.
+Keep the request until that Finish submits the SOCKS failure reply and
+continues toward the owner. If the neighbor remains attached, submit CONNECT
+success once. Failure discovered later, including a queued resolver refusal,
+closes the admitted stream. CONNECT success reports stream admission by WaterWall. The
 next tunnel may still be dialing a socket or waiting for protocol bytes that
 determine the final destination. Every transport Est is forwarded, including
 repeats. The SOCKS success reply is sent once and precedes backend response bodies,
-including under Init/Est reentry and Pause. CONNECT success and ready ordering
-queues do not wait for Resume. Repeated TCP Pause/Resume forwards transparently;
-before outgoing Init, retain the latest receiver Pause for replay to the initialized
+including when replies are submitted during Init or Est. CONNECT success
+and the ready tail proceed during Pause. Repeated signals pass through.
+Before outgoing Init, retain the latest receiver Pause for replay to the initialized
 branch, with an early Resume canceling that pending request. UDP control, client
 and remote line roles retain their explicit mapping and endpoint behavior.
 Socks5Server initializes only `next` on its owned UDP remote lines. An upstream
 `Finish` from `prev` on one of those lines is a fatal callback contract violation.
-Its control-input scope serializes parser progression: nested Payload joins the
-upstream FIFO behind the active input. Method, authentication and UDP-association
+The worker serializes control input behind the active parser. Method, authentication and UDP-association
 transitions and identity are committed before reply callbacks. Failure replies
-close input admission before calling prev; reentrant Finish still completes local
-cleanup before the borrowed-line owner destroys its line.
+close input admission before submission. Submit the last reply before
+requesting managed close so an attached owner receives it before Finish.
 
 On CONNECT TCP, Socks5Server can request transparent forwarding after its
-success-reply handoff, outgoing Init, startup pressure replay and both
-directional queues have settled. Drain work added by a response callback
-in the opposite direction first. Keep the parser and drain guards until
-all uses of that state have ended. Credentials already published on the
+outgoing Init, outstanding upstream Pause, success-reply handoff and
+submission of the original request tail. Backend output submitted during Init waits
+for the upstream traversal to return. By then the success reply is already
+addressed to the owner, so backend payload cannot overtake it when forwarded
+through the transparent server. The worker settles later input in order. Credentials already published on the
 line remain available. UDP control/client/remote lines stay active for their endpoint
 and association responsibilities.
 
 ## Negotiation and application queues {#negotiation-queues}
 
-[Socks5Server](../../02-noderefs/Socks5Server.mdx) retains its 1 MiB logical-byte /
-8 MiB queue-charge ordering limit per direction, including active retained tails and
-nested input together. Each negotiation message contains at most 513 metadata
-bytes; complete messages are consumed before waiting for more input. Fragmented
-metadata extraction copies only the protocol prefix, excluding application bytes
-after a complete CONNECT header. Empty TCP deliveries consume no staging entries;
-UDP-control tails are discarded after association acceptance.
-Socks5Client follows the default application-data limit
-for its upstream negotiation FIFO and, independently, downstream input retained
-for parser reentry or an older response backlog. The latter counts active stream
-bytes and queued sources together. After parsing, the client limits the remaining handshake stream to 4,096
-bytes while negotiation is incomplete. This check is independent of transport
-Est. Prefix extraction leaves the coalesced application body separate.
-Ready direct payloads are not subject to a backlog cap, and empty TCP input does
-not consume retention entries.
+[Socks5Server](../../02-noderefs/Socks5Server.mdx) consumes complete negotiation
+messages before waiting for more input. Each message contains at most 513
+metadata bytes. Fragmented metadata extraction copies only the protocol
+prefix. Discard UDP-control tails after association acceptance.
 
-Socks5Client and Socks5Server materialize complete negotiation deliveries with
-`sbufEnsureOrdinary()` before parser or reentrant-input admission. BufferStream
-stays ordinary; complete coalesced application tails are replayed without charging
-them as incomplete metadata. Client upstream application storage can retain
-splice buffers opaquely. After TCP setup, direct payload and necessary FIFO
-forwarding preserve original buffers. Server input conversion continues through
-CONNECT-wait until its TCP-established phase; success-reply ordering is unchanged.
-Their ready direct TCP ordering queues drain through advisory Pause. The client
-still waits for SOCKS command success before releasing application data, and the
-server still places its one success reply before response bodies. UDP association
-producer control remains separate from these same-line TCP drains.
+For CONNECT, materialize the negotiation input with `sbufEnsureOrdinary()`.
+Submit success and the remaining request tail before returning. Input
+submitted to the server during Init or Pause waits in the
+[dispatcher](../part2-lines-and-callbacks.mdx#busy-input-admission) and
+can reach the ready forwarder with its private pipe intact. Backend replies
+cross the direction barrier and cannot overtake the success reply.
+
+Socks5Client follows the [default application limit](../reference/protocol-buffers.mdx#default-backlog)
+for its upstream negotiation FIFO. It can retain splice buffers opaquely.
+Materialize negotiation replies before parsing. After consuming complete
+messages, the remaining incomplete handshake stream is limited to 4,096
+bytes independently of Est. Prefix extraction leaves the coalesced body
+separate. Input submitted to the client during response tail handoff also
+waits for the callback to return, including through transparent forwarding.
+
+Both endpoints skip empty TCP input during negotiation. Ready TCP
+payloads retain their representation and have no startup cap. UDP
+association pressure remains separate from the TCP drains.
 
 ## Datagrams and read preferences {#datagrams}
 
@@ -165,12 +179,11 @@ destination domain drops the datagram. An invalid reserved prefix or unknown
 address kind closes the affected line. The client discards the decoded source
 without allocating a domain or changing its target.
 
-Socks5Server also drops a datagram if any byte in the declared destination
-domain is NUL. The raw address codec preserves length-delimited bytes, while
-routing and DNS need a C string of exactly that length. Check the decoded
-domain in `tunnels/Socks5Server/common/udp.c` before hashing or looking up a
-remote. Recycle the datagram and release the temporary client reference
-without closing the association. `socks5server_udp_identity_unit` checks
+The raw address codec preserves length-delimited bytes. Before publishing
+a domain for routing or DNS, `socks5AddressCanRoute()` rejects an embedded
+NUL. Reject such a CONNECT destination or UDP relay endpoint before opening
+the next line. For an individual UDP datagram, recycle it before hashing
+or looking up a remote and keep the association open. `socks5server_udp_identity_unit` checks
 subsequent delivery on that same client.
 
 Before remote Init, Socks5Server copies the [ingress context](../runtime/routing-context.mdx#copy-context)
@@ -178,7 +191,10 @@ from the dynamic UDP client, including both ports and the ordered user entries.
 The copied line owns the credentials. Do not add the SOCKS identity again.
 Hash only the validated address and port in the original wire header. The
 registry compares the full immutable key even if a connector rewrites the route.
-Use the [per-datagram sender](./adapters.mdx#datagram-peer) when present and
+Submit the first datagram behind Init to the same receiver. The map and
+backlink own the association until loss. Detach all remotes before fanout
+and keep their immutable keys through managed cleanup. A competing Finish
+must release only its own slot. Use the [per-datagram sender](./adapters.mdx#datagram-peer) when present and
 otherwise encode the remote line's destination.
 
 SOCKS UDP uses ordinary storage throughout. Client application input is

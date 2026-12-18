@@ -22,30 +22,47 @@ KcpClient borrows its application line and creates an owned UDP transport
 line during Init. Before carrier Init, the client clears the destination pin
 and resolver-DNS marker on the copy. The next connector can select its
 configured peer or use the copied address and port for dynamic routing.
-KcpServer borrows the UDP-facing carrier and creates a
-distinct owned service line for each confirmed session. Their KCP/FEC and timer
-state lives outside either application line. Application Finish detaches both
-association links and zeros that line's node state before returning; the server
-also destroys its exact owned service line. No later callback targets that
-retired application. On received transport Finish, the client destroys its
-owned transport before notifying the borrowed application's owner. On server
-carrier retirement, abort every session and detach its service association
-before notifying either neighbor. If a service peer sends Finish during an
-earlier sibling notification, destroy that exact service in its Finish handler
-and skip its pending outward notification. When the server initiates carrier
-retirement, it sends Finish toward the borrowed carrier's owner.
 
-HELLO/CHALLENGE/CONFIRM/READY negotiates fresh independent 128-bit nonces and
-matching FEC settings before server service Init. A 40-byte outer envelope checks
-the full nonce pair before KCP or FEC input. Unknown data cannot create a service;
-duplicate CONFIRM cannot initialize another one. Each carrier permits one pending
-challenge and at most 64 established/closing sessions, including ACK responders.
-Server startup gates KCP delivery until service Init safely begins/completes.
-The client maps carrier Est once to the attached application. The server
-remembers carrier Est for later services and maps it once to each attached
-service whose Init has begun, including during Init or deferred Pause. Each
-server service maps its first Est back to the carrier. Publish these deliveries
-before callbacks. Transport Est is independent of KCP handshake readiness.
+KcpServer borrows the UDP carrier and creates a separate normal service
+line for each confirmed session. KCP, FEC and timers live in an independent
+engine. Each attached client slot and each server service slot holds an
+engine reference. The server carrier slot holds its shared carrier root.
+Publish these links and the worker inventory before submitting Init.
+The client's HELLO can follow queued carrier Init. The server publishes the
+confirmed session, submits READY, then submits service Init before releasing
+stream bytes or applying a saved Pause.
+CONFIRM runs in the carrier's active slot. READY reverses direction and
+service Init targets another line. Both wait for the
+[outer callback](../part2-lines-and-callbacks.mdx#callback-boundary).
+If building READY fails locally, close the carrier and stop before service
+Init. The service slot keeps its own reference until cleanup in either case.
+
+HELLO, CHALLENGE, CONFIRM and READY negotiate fresh independent 128-bit
+nonces and matching FEC settings. The 40-byte outer envelope verifies both
+nonces before KCP or FEC input. Unknown data cannot create a service.
+Duplicate CONFIRM cannot initialize a second service. Each carrier permits
+one pending challenge and at most 64 sessions, including ACK responders.
+Transport Est is independent of the handshake. The client maps its first
+carrier Est downstream to the attached application. Each service maps its
+first Est downstream to its carrier, even when several services share it.
+Publish each delivery before submission. Neither side sends Est upstream
+or requires it before startup bytes.
+
+On received application Finish, detach the application and clear its
+slot before beginning the independent send drain. Transfer the slot's
+engine reference through this call. On carrier Finish,
+abort the client session or all sessions on that server carrier. Before
+any sibling callout, unlink the carrier, detach all affected services
+and abort their engines. Hold each affected service line through sibling
+notifications. The shared carrier root borrows the line until slot cleanup.
+Detached engines retain only the inactive root and its pool for cleanup.
+A queued close and an earlier received Finish share a single
+cleanup obligation. Request [managed close](../part2-lines-and-callbacks.mdx#managed-close)
+on remaining attached lines, including a creator whose Init never reached
+its neighbor. See `KcpClient/common/line_state.c` and
+`KcpServer/common/{line_state,helpers}.c`. In `tests/unittests/tunnels/kcp/session_fixture.c`,
+`caseServiceInitBacklog` checks ordered startup behind a large backlog and
+`caseServerCarrierFinish` checks cleanup on carrier loss.
 
 ### Pressure and ACK timing {#ack-timing}
 
@@ -116,11 +133,16 @@ ACK-only retention uses a deadline wakeup rather than continuous KCP ticks.
 
 ### Datagram staging and application holds {#application-holds}
 
-KCP/FEC callbacks stage owned datagrams; neighboring callbacks occur only after
-library calls return. Per-session serialization preserves admitted FIFO work
-across nested callbacks. Hold exact line references and independent session
-lifetime protection around outward callbacks, then recheck logical life and
-association identity. A reference alone cannot keep a finished line usable.
+KCP/FEC callbacks stage owned datagrams. Outward submissions happen after
+library calls return. The driver serializes new input behind admitted work.
+Keep the engine alive across submissions. Before starting an independent
+drain, check the association and `lineCanStartWork()`.
+For a staged packet, resolve the current carrier or service link. Recycle
+the packet locally if that link is gone. Otherwise submit it once through
+the [neighbor helper](../part2-lines-and-callbacks.mdx#dispatch-through-helpers),
+which owns the packet even if the slot has started retiring. Protect an
+exact line across an outer call when using it again, then recheck survival
+and membership.
 
 Each session's source-pressure latch counts locally queued/unacknowledged KCP
 segments. Admit the entire source payload before a pressure callback. Set the
@@ -137,15 +159,24 @@ During ordinary operation, relay carrier Pause/Resume, including repeats, only
 when that session's local hold is absent. Local hold transitions notify the
 application only while the carrier is not paused. Neither reason's Resume may
 release the other's hold.
-Record the last combined signal delivered to each service before calling it.
-After service Init, deliver a missing Pause if either hold remains. For example,
-Init can queue enough data to trigger local pressure while the carrier is
-paused. A carrier Resume before Init returns clears only the carrier hold.
-During fan-out retain each session through its engine and recheck both holds
-and service attachment after earlier sibling callbacks. The same missed Pause
-can occur when a sibling callback fills another service's queue.
-Notify only a live, attached application whose Init has begun; callback-driven
-Finish must prevent later signals to that retired association.
+
+Keep the last emitted Pause through the
+[linked feedback decision](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+on that application and carrier. A release request within one owner batch
+can precede another write that restores local pressure. Recheck both
+reasons after delivery, coalesce pending release requests and cancel the
+decision on detach, termination or worker quiescence. Separate settled
+advisory notifications still relay, including repeats.
+See `casePressureDuringCarrierBatch` and `caseAdvisorySignals`.
+
+Record the last combined signal submitted for each service. Queue a
+missing Pause after service Init when either hold remains. If the
+service submits a Resume during Init, the earlier Pause arrives first.
+Pause fan-out runs in the carrier handler. Every service has its own
+line, so all siblings receive ordered Pause submissions before a service
+callback can change the carrier state. A later Resume must still respect
+any local KCP hold. See `KcpServer/common/flow.c` and the
+`caseDeferredCombinedPressure` and `caseSharedCarrierPressureReentry` cases.
 
 Incomplete KCP messages wait. A complete message larger than the local receive
 buffer, a missing flag or an unknown flag is a session-local protocol failure.
@@ -196,15 +227,18 @@ Application framing still advertises one byte of left padding and blocks splice.
 Forwarding transfers an entire ordinary sbuf. KCP copies each DATA record
 synchronously. Use the available headroom for its flag, or copy just the first
 chunk if the buffer has no headroom. Once KCP owns that copy, consumed bytes
-provide headroom for the next flag. Completed KCP records use the
-smallest fitting ordinary pool tier while preserving the large tier's reserved
-left padding; the large-buffer receive-size bound still applies.
-This avoids charging a large allocation per small record against the next node's
-retention budget. KCP owns accepted ordered payload;
-there is no second pre-handshake stream queue. Retained nested input uses the
-ordinary budget helpers with 2 MiB logical and 8 MiB allocation-charge bounds,
-without a buffer-count cap. An outer application call copies its complete input
-into KCP before any pressure callback.
+provide headroom for the next flag. Use `deliveryBuffer()` in `KcpCommon/src/session.c`
+for both encoded datagrams and completed records. Preserve the large tier's
+reserved left padding and the receive-size bound. A record can queue in
+dispatch before the TCP adapter has a chance to release its allocation.
+KCP owns accepted ordered payload without a separate pre-handshake stream
+queue. The server carrier slot serializes datagrams. At delivery check
+the 2 MiB logical and 8 MiB allocation limits on each datagram before
+decoding. The session's own input queue still needs the same aggregate
+budget without a buffer-count cap. A native drive can receive more work
+from an inline callback. See `caseCarrierInputLimits`.
+Entries still waiting in dispatch do not use that budget. An outer application
+call copies its complete input into KCP before any pressure callback.
 
 In a direct pair the opposite engine can emit an entire flight during a
 single handoff. Size the default send window for the outgoing packet budget
@@ -214,19 +248,21 @@ a sizing heuristic. A custom window, a large parity burst or an uncooperative
 producer can still exceed admission. Keep the queue bounds independent of
 the tuning settings.
 
-Check allocation charge as well as payload size before retaining a nested
-datagram. At an IPv4 send budget of 4125 bytes, a full 4097-byte datagram
-crosses the [small buffer boundary](../reference/buffer-pools.mdx#payload-capacities).
-Retaining a 32 or 64 KiB allocation for each packet can close a direct pair
-even when the entire flight fits the byte limit. Both the server carrier and
-the session call `kcpCompactWireInput()` before admitting reentrant wire input.
-Divide the 6 MiB difference between the two limits over the 1024 datagrams
-in a default flight. If a packet's allocation costs more than its length
-plus that 6 KiB allowance, copy it into dedicated ordinary storage and
-recycle the original. These bytes are decoded locally and need no headroom.
-Charge the retained buffer against both limits as usual. Exercise
-`caseDefaultBidirectionalFlight` at both sides of the tier boundary and the
-direct `kcp_fec_roundtrip` case when changing this policy.
+Check allocation charge as well as payload size before submitting a
+datagram or record. At an IPv4 send budget of 4125 bytes, a full
+4097-byte datagram crosses the
+[small buffer boundary](../reference/buffer-pools.mdx#payload-capacities).
+A 32 or 64 KiB allocation per packet can retain tens of MiB while a
+flight waits in the [worker FIFO](../part2-lines-and-callbacks.mdx#directional-dispatch).
+KCP sizes its buffers using its own input budget. Divide the 6 MiB
+difference between the internal queue limits over the 1024 datagrams
+in a default flight. If a pooled allocation costs more than its length
+plus that 6 KiB allowance, use dedicated ordinary storage with the
+selected tier's padding. Charge the actual allocation to KCP's retained input.
+For reentrant input a busy session uses `kcpCompactWireInput()`
+with the same threshold. It decodes locally and needs no extra padding.
+Exercise `caseDefaultBidirectionalFlight` at both sides of the tier
+boundary and the direct `kcp_fec_roundtrip` case when changing this policy.
 
 An FEC block becomes decodable at the data-shard count, including a single
 parity shard for a 1+1 block. Evict incomplete shards in arrival order. The
@@ -262,8 +298,8 @@ new-session admission and detaches session and pending-challenge timer roots.
 Worker Stop immediately aborts handshake, data drain, CLOSE wait and ACK
 retention; shutdown does not wait for graceful deadlines or label abandoned
 sending confirmed. Detach associations and authoritative entries before outward
-Finish so nested callbacks cannot revive normal work. Destroy every exact owned
-client transport and server service line while chains, neighboring tunnel state,
-loops and pools remain alive. The server never destroys its borrowed carrier;
-carrier-owner cleanup and node worker hooks tolerate either drain order. Final
+Finish so later callbacks cannot revive normal work. Retire the client
+transports, server services and borrowed carrier slots while chains,
+neighboring state, loops and pools remain alive. The UDP owner and node
+worker hooks must tolerate either drain order. Final
 node destruction requires empty inventories after all owners have drained.

@@ -42,10 +42,14 @@ Both nodes advertise splice support. Their shared fixed-header frame reader cach
 only the two-byte length, and each complete body is extracted into one owned
 buffer with onward padding. Datagram bodies remain eligible for private pipes;
 neither node sets an ordinary-read preference for UDP. UDP socket fallback
-belongs to the sender. Both initialize their framing state in Init and forward
-next Init immediately; the client sets the destination protocol to TCP and the
-server sets it to UDP first. Neither changes the source protocol or selects a
-destination address or port.
+belongs to the sender. Encoders use `sbufEnsureHeadroom()` for an input short
+of the advertised two bytes.
+
+Both nodes borrow a normal line. Upstream Init requires UDP in the destination
+offer at the client and TCP at the server. Refusal closes only the visited
+path. On success each initializes its reader and publishes the outgoing
+transport before forwarding Init. The client publishes TCP and the server
+publishes UDP. They preserve the source protocol, destination address and port.
 There is no protocol-selection marker. Transport Est, Pause and Resume are
 forwarded promptly, without an encoder queue or pending control output.
 
@@ -55,16 +59,19 @@ The decoder accepts every 16-bit wire length from 0 through 65,535. Its drain
 can stop only on an incomplete header or body, leaving at most 65,536 bytes
 including the two-byte header. Assert this derived bound instead of adding an
 unreachable overflow path. It does not bound allocation charge: a small suffix
-can retain a large backing buffer, so charge checks remain necessary. Parser reentry shares
-2 MiB of retained logical bytes and 4 MiB of charge with the older stream.
-Nested input is byte-checked before Push and charge-settled immediately afterward;
-coalescing or beneficial compaction may release oversized backing storage before
-refusal. The outer drain preserves older-frame-first delivery.
-Complete frames in the synchronous dispatch continue after Pause. A hard
-admission refusal or Finish stops dispatch and closes a
-borrowed normal carrier through its owner. Neither node discards arbitrary
-stream bytes to resume parsing. Their fixed-header stream allocation follows the
-fatal heap-allocation policy.
+can retain a large backing buffer, so charge checks remain necessary.
+
+The [frame reader](../reference/buffer-containers.mdx#fixed-header-frame-reader)
+drains all complete frames in each delivery, even if a handoff triggers Pause.
+The dispatcher holds later submissions until the callback returns.
+At the end of the drain, compact an incomplete tail if needed to fit 4 MiB
+of retained charge. Request [managed close](../part2-lines-and-callbacks.mdx#managed-close)
+if the reader cannot retain the tail within that limit.
+
+The slot destructor releases unread input and flushes pending size-drop
+reports once. Received Finish runs that cleanup and continues only in its
+incoming direction. See `tests/unittests/tunnels/udp_over_tcp/` for bytes
+before Est, incompatible offers, retained tails and ordered delivery across handoffs.
 
 ## IPv4 stream codec and batch admission {#ipv4-stream-codec-and-batch-admission}
 
@@ -75,29 +82,37 @@ Validation returns a reason for node-owned logging and restores inspected
 checksum fields. The wire remains concatenated IPv4 packets within the current
 1,500-byte bound; parsing preserves incomplete headers across deliveries.
 
-The node owns the drain, packet publication, heartbeat handling and lifecycle
-checks. A large current delivery is processed before incomplete-input retention
-is settled. Nested callbacks append to a separate FIFO, with 128 KiB logical
-bytes and 2 MiB queue charge shared by queued and active nested
-input. An active nested batch retains its reservation until extraction reaches
-an incomplete suffix. The outer current delivery and one extracted packet are
-synchronous processing storage outside that nested budget. Refusal closes only
-the affected normal carrier using its node's ownership/recreation policy.
+The node owns the drain, pressure, heartbeat handling and lifecycle checks.
+A single read can contain many packets. To yield between turns, keep the
+active batch in its `buffer_stream_t` with at most one
+extracted packet waiting for delivery. The retained batch has a 16 MiB
+logical limit and a separate 16 MiB limit for actual storage, including
+the extracted packet and route copies. Apply these limits when yielding
+to another turn. They do not cap a synchronous input.
 
-After each batch, the remaining logical bytes are below the packet bound.
-Compact retained charge above the larger of 128 KiB and the pool's best-fit
-allocation for that suffix. Empty streams
-release empty entries. Publish consumption before callbacks, serialize nested
-input after older bytes, and stop on logical death or association replacement.
-Reset and destruction settle both pending and active accounting.
+Additional reads wait in FIFO order behind that batch. The nested input
+budget covers 128 KiB of logical bytes and 2 MiB of retained storage.
+Charge each buffer, entry and owned route, including names. Keep the
+reservation for a popped batch until its complete packets have been consumed.
+Use the route of the read that completed the frame. An empty read retains
+nothing. Either retention refusal closes only this normal carrier, following
+its [bridge lifecycle](../packets/stream-bridges.mdx).
+
+After each batch, compact the incomplete suffix to the larger of 128 KiB
+and the pool's best-fit allocation for those bytes. The suffix contains
+fewer than 1,500 logical bytes. Empty streams release empty entries.
+Destroy or reset cancels any owner-local wake and releases both pending and
+active storage. See `Internals/Ipv4StreamCodec/src/input.c` and the two
+`ipv4_stream_input_test.c` variants, including 1 MiB batches, nested
+refusal, oversized backing allocations and closing the carrier on a reply.
 
 ## Encryption and Obfuscator record cores {#encryption-and-obfuscator-record-cores}
 
 `Internals/EncryptionCommon` owns synchronous ordinary-buffer record encoding,
-header/length parsing and AEAD decoding. Its stream helpers extract chunks and
-queue nested input without calling other tunnels. The nodes own the handoff
-loop, callback direction, line references and failure cleanup. Encoding
-requires the advertised 17-byte prefix padding, generates the 12-byte nonce
+header/length parsing and AEAD decoding. Its stream helpers extract chunks without calling other tunnels. The nodes own the handoff
+loop, callback direction and cleanup. The direct encoder restores short
+physical headroom with `sbufEnsureHeadroom()`. Encoding requires the
+advertised 17-byte prefix padding, generates the 12-byte nonce
 and authenticates the five-byte header. The 16-byte tag brings the total
 record overhead to 33 bytes.
 
@@ -109,13 +124,16 @@ to the same encoder, queue it behind the entire older input. For example,
 with a four-byte limit, if `xy` arrives during the first handoff of `ABCDEFGH`,
 the receiver must get `ABCD`, `EFGH`, then `xy`.
 
-The queue lives only for the duration of a multi-record write. Drain nested
-inputs in FIFO order in the same dispatch, even through advisory Pause.
-Apply the [default backlog limits](../reference/protocol-buffers.mdx#default-backlog)
-to queued input and any [active remainder](../reference/buffer-budgets.mdx#active-reservations)
-from that queue. The original direct input and one outgoing record are separate
-working storage. On refusal, close the affected line through its owner. On
-Finish, stop sending and release all unsent input. Both nodes share the
+The [worker FIFO](../part2-lines-and-callbacks.mdx#busy-input-admission)
+keeps each later delivery intact until the current callback returns.
+Use the same encoding loop for direct and queued deliveries.
+
+During decoding, drain complete records before later input can enter
+the same slot. Retain only the incomplete tail. Discard empty
+stream deliveries. Check aggregate geometry before Push and compact an
+incomplete tail if it retains more than the larger of one maximum wire record
+or its best-fit allocation. Received Finish releases that tail and forwards
+only in the received direction. Both nodes share the
 [reentry fixture](https://github.com/radkesvat/WaterWall/blob/main/tests/unittests/crypto/encryption_reentrant_output_test.c).
 
 Datagram lines encode one complete record per admitted plaintext datagram,
@@ -129,6 +147,14 @@ authentication failure closes the affected normal line. Encryption selects and
 publishes the destination transport once during `Init`, before its neighbor
 can change the context. An offer of both selects TCP. The saved mode governs
 all subsequent payload callbacks.
+
+On a reply carrying an [observed UDP sender](./adapters.mdx#datagram-peer),
+`EncryptionServer` leaves the sender's reserved bytes intact before the
+17-byte prefix. If either the prefix or the 16-byte tag would not fit,
+allocate enough space for both and copy the sender before releasing the
+plaintext buffer. This prevents a later tag expansion from losing the sender.
+`EncryptionClient` decodes that record in place. See `testReplySender` in
+`tests/unittests/crypto/encryption_reentrant_output_test.c`.
 
 The same common module also owns an independent IPv4 packet codec. Explicit
 `packet-mode: true` selects XChaCha20-Poly1305, a 24-byte CSPRNG nonce and a
@@ -150,10 +176,19 @@ for framing, checksums, keys and admission.
 `Internals/ObfuscatorCommon` owns XOR/skip processing, five-byte record wrapping
 and stripping, record splitting and stream aggregation. It takes an owner-worker
 pool and ordinary buffers/streams and makes no callbacks. Nodes retain packet
-checksum marking, malformed/oversized packet drops, line initialization and
-Finish order. Client encodes upstream and decodes downstream; Server decodes
-upstream and encodes downstream. Complete decoded records are aggregated before
-node dispatch; incomplete input remains in the bounded receive stream.
+checksum marking, malformed or oversized packet drops and line cleanup.
+Client encodes upstream and decodes downstream. Server decodes upstream and
+encodes downstream. Complete decoded records form one aggregate before
+dispatch. Only the incomplete tail stays in the receive stream.
+
+Raw XOR requires no line state. With records enabled, upstream Init selects
+TCP on a borrowed normal line and initializes the decoder before forwarding.
+A UDP-only offer fails before opening the next hop. A framing or retention
+error requests [managed close](../part2-lines-and-callbacks.mdx#managed-close)
+with the stream destructor. Received Finish releases the same stream and
+travels away from the sender. Only exact worker packet lines carry downstream
+Init and upstream Est. They handle a complete packet at a time and forward
+both Finish directions without touching the stream slot.
 
 ObfuscatorClient and ObfuscatorServer admit up to 2 MiB plus one maximum
 wire record (65,540 bytes), counting unread bytes and the new delivery

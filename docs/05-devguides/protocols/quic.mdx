@@ -20,10 +20,10 @@ reads the node settings, `quic_credentials.cc` validates the engine configuratio
 and constructs TLS credentials, and `quic_engine.cc` drives QUICHE. The C runtime
 separates context lifetime, input, flow and timers. The shared session maps the
 client's borrowed application to its owned carrier, or the server's borrowed
-carrier to its owned service. Driver references defer engine destruction across
-reentrant callbacks; each exact owned line still dies before its Finish handler
-returns. Node callbacks preserve their explicit direction when mapping Init,
-Finish and flow notifications between the two lines.
+carrier to its owned service. An active driver and each
+published slot keep the independent context alive. Node callbacks preserve
+their explicit direction when mapping Init, Finish and flow notifications
+between the two lines.
 
 ## Client trust and verification {#client-trust}
 
@@ -57,45 +57,63 @@ Both nodes initialize and publish local state and companion-line linkage before
 forwarding next Init once on that owned line. Copy routing context before that
 handoff. On the client carrier, clear the destination pin and resolver-DNS
 marker so the connector can select its configured QUIC peer. The copied address
-and port remain available to dynamic routing. An owned line receiving Finish
-must be logically dead before its handler returns. Borrowed lines remain their
-creator's responsibility.
-Client handshake startup is independent of Est. Every supported downstream Est
-is relayed, including repeats; authenticated protocol readiness produces no
-extra Est. Application bytes wait under hard budgets until handshake/stream
-readiness, while input and library output are serialized against reentry.
-Neighbor callbacks run after the QUICHE driver call returns. After each callback,
-check exact line life and local attachment. Application Finish may detach one
-line while the independent session and carrier remain active.
+and port remain available to dynamic routing. The first client datagrams
+can follow a queued carrier Init. Server-first application bytes can
+arrive at the service before authenticated readiness and wait under
+the same storage limits as later writes. Relay each transport Est
+downstream, including repeats. Client carrier Est reaches the application
+and server service Est reaches the carrier. Authenticated readiness
+produces no extra Est and handshake startup needs none.
 
-Incoming carrier pressure combines with local application pressure; neither
-reason's Resume releases the other. Notifications without a local hold relay,
-including duplicates. Due loss/ACK alarms and ready FIFO output continue through
-Pause. A separate local send-pressure
-latch asks only the application source to pause when any retained byte count,
-entry count or allocation charge exceeds three quarters of its hard limit.
-Resume requires all three below one half; equality preserves its state. The
-allocation limit is twice the configured byte budget. Accepted unacknowledged
-chunks remain charged, so ACK-only input must be able to release pressure. An external Pause reaching a UDP adapter can stop ACK ingress;
-finite pauses recover when deadlines permit, while prolonged pauses can close
-the association.
+Submit outward events after the QUICHE call returns. An owner-loop pump
+can reach a receiver inline. [Reversals and other-line calls](../part2-lines-and-callbacks.mdx#directional-dispatch)
+from a running handler wait for the outer return. Est and pressure relays
+submit once and return. Resulting input and Finish run their own handlers.
+For independent output, check the association, destination link and
+`lineCanStartWork()`. An application can detach while its carrier and engine
+remain active.
+
+Combine carrier pressure with the local application hold. Relay repeated
+carrier signals while there is no local hold. Due loss/ACK alarms and ready
+FIFO output continue through Pause. Pause the application source when any
+retained byte count, entry count or allocation charge exceeds three quarters
+of its limit. The allocation limit is twice the configured byte budget.
+Accepted unacknowledged chunks remain charged.
+
+ACKs alone can reduce the backlog. Keep the local hold until
+[feedback on both exact lines](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+settles. In `releaseApplicationPressure()`, recheck that all three dimensions
+are below one half of their limits. Equality keeps the hold. Clear only the
+local reason and send Resume only if the carrier is also clear. A carrier
+Pause later in the same callback can otherwise admit an extra application
+read. Detaching either side cancels this decision. See
+`testCarrierPauseWithAck` in `quic_node_test.c`.
+
+An external Pause reaching a UDP adapter can stop ACK ingress. Finite pauses
+recover when deadlines permit, while prolonged pauses can close the association.
 
 ### Peer FIN and application Finish {#peer-fin}
 
-A received Finish closes its sender's direction before cleanup and never emits
-back toward that side. Application-side Finish detaches the application
-immediately; neither payload nor pressure may reach it again. Destroy an owned
-service line before returning from its Finish callback. The independent carrier
-and engine continue delivering accepted output and stream FIN, including when
-application Finish preceded handshake readiness. Do not admit new application
-input while closing. Carrier Finish aborts the session and destroys an owned
-client carrier before returning.
+A received Finish closes the sender's direction and clears the local
+slot. Stop admitting application work as soon as the application link
+detaches. The independent carrier and engine keep delivering accepted
+output and stream FIN, even if application Finish preceded authenticated
+readiness. Carrier Finish aborts the session.
+
+For a local terminal event, detach the logical link and request
+[managed close](../part2-lines-and-callbacks.mdx#managed-close).
+Earlier submissions can still reach a pending slot. Its context remains
+valid, but detached input is recycled and detached signals are ignored.
+A received Finish can take the pending cleanup. Each slot releases its
+context reference exactly once. See `quicDetachSide()` and
+`quicSlotDestroy()` in `Internals/QuicCommon/context.c`, plus
+`testBackloggedStartup` and `testNestedFinalReply` in `quic_node_test.c`.
 
 On local application Finish or ordered peer FIN, publish the closing state and
 detach the application before releasing its carrier-read hold. Resume a live
 carrier while normal dispatch remains open so ACKs can reach the engine during
-the drain. Preserve the exact carrier reference and session lifetime across the
-callback, then recheck attachment and logical life before continuing.
+the drain. The carrier slot still owns its association. A reply or carrier
+Finish triggered by Resume runs after the submitting flow or loop callback.
 
 `close-drain-timeout-ms` defaults to 30,000 and accepts integer values
 1–86,400,000. The first local application Finish or peer FIN starts one fixed
@@ -203,10 +221,11 @@ tracks the earliest QUIC alarm, readiness, delivery-drain or closing/draining
 deadline with upward millisecond rounding. Clear the fired one-shot's handle
 before entering the pump. The pump may retire the session or schedule a
 replacement while the loop still owns the expired timer.
-If the pump uses its work quota or a callback stages more work at the end of
-the pump, it queues one owner-local continuation. The next turn can resume
-immediately while the protocol timer continues to track its absolute deadline.
-A synchronous pump that runs first supersedes the pending continuation.
+If the pump uses its work quota or `quicAdvanceClose()` stages FIN or
+connection-close output after delivery, queue one owner-local continuation.
+The next turn can resume immediately while the protocol timer continues
+to track its absolute deadline. An earlier input or timer supersedes the
+pending continuation.
 
 Measure the handshake and stream-opening deadline from engine creation.
 Check it before opening the client stream, before writing the marker and
@@ -224,26 +243,19 @@ negotiated value for the client alarm. The server keeps QUICHE's three-second
 idle grace period. Recheck `TestClientTimeouts` and `TestLateOpening` in
 `quic_engine_test.cc` when updating QUICHE.
 
-The per-worker session registry inventories the client's owned carrier lines and
-the server's owned service lines, including sessions whose application already
-detached while delivery remains outstanding. Borrowed application/carrier lines
-remain owned by their original sources. Quiescence closes new admission and
-detaches timers and pump continuations on their owner workers before acknowledgment.
-Session retirement cancels both before releasing the context. Worker drain
-aborts outstanding delivery, detaches the session's links before callbacks,
-finishes still-live endpoints and destroys every owned line while chains and
-pools remain available. It does not wait for network acknowledgment. Drain must
-remain correct regardless of whether the borrowed source or this node's worker
-hook runs first.
+The owner worker inventories live sessions, including detached application
+drains. It also counts contexts awaiting their final slot cleanup or driver
+return. Worker quiescence closes local admission and disables timer and
+continuation rearm even if the global request has yet to arrive. Cancel
+the timer, pump continuation and pressure decision before acknowledging
+quiescence and again on retirement if necessary. Worker Stop aborts
+outstanding delivery and retires the remaining slots while chains and
+pools remain available. Either the
+borrowed source or the QUIC worker hook can run first. See
+`testQuiescenceBeforeOwnerDrain` and `testClosedAdmission`.
 
 Final destruction requires no sessions, timers, owned lines or active driver
-references before shared configuration is released. Reentrant application Finish
-detaches that application immediately while an independently retained carrier
-may continue its bounded delivery. A local application Finish or peer FIN releases
-any application hold on carrier reads after detachment, while the live carrier can
-still dispatch normally. The driver holds a reference to that exact carrier during
-Resume, which may reenter to deliver input, finish the carrier or close admission.
-Reentrant carrier Finish aborts the session. An active driver frame defers C++
-engine deletion until it returns safely. No callback or alarm may survive final
-retirement. A temporary line reference never substitutes for logical line ownership
-or keeps a finished borrowed application alive for ACK processing.
+references before shared configuration is released. The driver frame and
+any pending slot cleanup defer C++ engine deletion until the last owner
+returns. Keep only the live carrier for ACK processing during
+[application drain](#peer-fin). No callback or alarm may survive retirement.

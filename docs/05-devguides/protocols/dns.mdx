@@ -37,10 +37,14 @@ layer solving and central lifecycle traversal. The resolver destroys its private
 head/connector only after worker callbacks and owned lines settle. Do not drive
 an already-indexed child through a second parent lifecycle traversal.
 
-The [supported TCP path](./adapters.mdx#tcp-dispatch) uses native DNS.
-Custom transport support in DomainResolver does not establish support in
-its selected egress. In particular, direct mode needs `TcpUdpConnector`,
-which is outside that supported path.
+The [TCP path](./adapters.mdx#tcp-dispatch) and
+[UDP adapters](./adapters.mdx#udp-dispatch) can use separate DNS lines.
+`dnsTransportConnect()` publishes the actual creator and callable
+egress with `tunnelSelectUpStreamInit()`. A shared entry can traverse the
+same tunnels as the application while keeping its own attachments and
+transport association. The UDP balancing loopback cases exercise native,
+direct, explicit chain and disabled resolution, including TCP fallback
+when resolution is enabled.
 
 Direct mode loads the registered `TcpUdpConnector` factory instead of adding a
 reverse static dependency on connectors. It constructs fresh destination-context
@@ -240,7 +244,10 @@ selected DNS answer.
 ### Destination pins and datagram snapshots {#datagram-snapshots}
 
 For a supported shared owner entry, generated DNS lines call the owner's narrow
-preparation hook directly before owner Init. Never call ordinary resolver Init on
+preparation hook directly before owner Init. The hook selects a destination
+and fills preparation storage. On refusal it returns `false` so the resolver
+can close the new DNS line before submitting Init.
+Never call ordinary resolver Init on
 them: it would overwrite the exact-line transport association with application
 state. Preserve the numeric server, port, exact UDP/TCP protocol, resolver marker
 and one-shot destination pin. Preparation initializes all owner-required storage
@@ -254,35 +261,52 @@ is cleaned once when that owned DNS line closes, including synchronous refusal
 or Finish. The application line remains borrowed; owning a DNS socket does not
 grant ownership of its caller's line or any packet line.
 
-Init and subsequent per-datagram consumers submit to the same selected provider.
+UdpConnector snapshots the selected address, port, UDP transport and effective
+strategy in its preparation storage. A router can restore the producer's
+route immediately after forwarding a datagram. The original selection must
+survive that restoration through a delayed lookup, its answer and the
+connector's Init, including numeric and pinned peers. Query family and
+answer selection both use the saved strategy. The resolver applies the
+answer to the live route only if it still identifies the same unresolved
+destination. Cleanup releases the saved endpoint on cancellation or after
+the connector consumes it.
+
+Init and later per-datagram lookups use the same selected provider.
 The [dispatcher's routing snapshot](../runtime/routing-context.mdx#queued-datagrams)
-preserves each queued datagram until it reaches the resolver. If DNS is
-still pending, the resolver needs its own copy for the rest of the wait.
+preserves each queued datagram until it reaches the resolver.
 When an unpinned, packet-balanced UdpConnector inherits an address or port from
 the line, the resolver retains each queued datagram's source and destination
 routing context.
 Charge the snapshot and any copied domain strings to the application's pending
-budget. The producer may change either address after handoff and before FIFO
-replay. An initial DNS answer establishes the connector's original peer. Apply
-that answer to the live routing context only while it still identifies the same
-unresolved destination.
-UdpConnector packet-balanced lookups snapshot the domain, port and effective
-strategy before mutable routing contexts can change. If DNS resolution is
-disabled, UdpConnector drops the unresolved datagram and keeps the line alive.
-`domainresolverTunnelResolveRawWithStrategy()` leaves completion settlement to
-the caller's existing reference/lifetime guard, including dead-line and channel
-cleanup outcomes; the line-wrapped submission API retains its normal guards.
+budget. Fixed peers require only the initial selection and incur no
+per-datagram snapshot charge in this FIFO. See `testFixedRoute()` in
+`tests/unittests/tunnels/domainresolver/domainresolver_udp_routes_test.c`.
 
-UdpConnector admits the logical line's idle entry during Init. If the first
-worker idle timer is refused, it finishes the borrowed line through its owner
-without acquiring a socket binding. Packet-balanced payload can reuse an existing
-binding as allowed by local state. Acquiring a fresh binding requires open owner
-loop and socket pool admission.
+UdpConnector owns the domain, port and effective strategy for each pending
+packet lookup. A destination slot admits another datagram while resolving
+only for the same peer. Drop a different peer's datagram instead of
+sending it to the old answer. When resolution is disabled, an unresolved
+datagram drops without taking down the line.
+
+For `domainresolverTunnelResolveRawWithStrategy()`, the connector owns a
+line hold and the request until completion, including after line retirement.
+Detach marks requests canceled and unlinks them. A late answer then releases
+only that request and hold. Provider cancellation on a still-attached line
+releases pending input without Resume or fresh I/O. See
+`testPendingPacketAnswers()` in
+`tests/unittests/tunnels/domainresolver/domainresolver_udp_lookup_fixture.c`.
+
+UdpConnector admits the logical line's idle entry during Init. Refusal of the
+first timer initiates managed close at the borrowed connector slot before
+any socket binding exists. Packet-balanced payload can reuse an existing
+binding as allowed by local state. Acquiring a fresh binding requires open
+owner loop and socket pool admission.
 
 ### Query ownership and family selection {#query-ownership}
 
-Opening a custom DNS socket can also close it immediately if admission
-refuses its first Init. That close belongs to the DNS creator. Calling
+Opening a custom DNS socket can also close it immediately if destination
+preparation fails or a neighbor closes during Init. That close belongs
+to the DNS creator. Calling
 c-ares inside another tunnel's flow handler would attempt to retire the
 creator from the wrong callback.
 
@@ -294,6 +318,14 @@ Each worker's channel allows up to 2 MiB for these deferred request
 records and their strings, separately from the input buffer budget.
 Exceeding that limit returns `ARES_EREFUSED`. A failed submission leaves
 ownership with the caller and invokes no callback.
+
+The c-ares submission and its timer refresh share an operation boundary.
+Cache completion can run during submission, but the worker services queued
+tunnel feedback only after the c-ares call returns. When virtual Init submits
+Est, the first readiness pass can admit and send the pending queries.
+The next read-ready pass consumes their replies. Keep the handle and exact
+line association through both passes. Closing the handle or the channel
+must still settle each waiter once.
 
 After acceptance, a raw request reports exactly one result, including
 `ARES_ECANCELLED` if the provider quiesces before submission to c-ares.
@@ -321,18 +353,34 @@ points request both families.
 
 The resolver keeps one authoritative upstream backlog through next Init. It
 enters Open before forwarding Init so it can accept downstream Est and replies
-when the dispatcher delivers them. An Init guard serializes new upstream
-input behind older DNS input. DNS completion releases that FIFO
-independently and observes next-side Pause. Admission checks logical bytes and
-queue charge separately against 2 MiB per line, including empty
-buffers. The local DNS/backlog hold combines with next-side pressure before
+when the dispatcher delivers them. Apply the 2 MiB logical and 2 MiB
+charge limits when the resolver retains input in its own queue. Even an
+empty buffer consumes charge. Only per-datagram capture adds a local route
+cost. A fixed peer uses its prepared endpoint.
+
+When next Init runs inside the resolver's flow callback, later input to
+the resolver waits in the [worker FIFO](../part2-lines-and-callbacks.mdx#busy-input-admission).
+After Init, `tunnelPayloadWaiting()` tells the resolver whether such input
+is waiting. Keep the source hold until these deliveries reach the resolver
+queue and transport feedback settles.
+
+An independent DNS completion or replay wake can call Init at a fresh
+dispatch boundary. Keep `init_dispatching` through the call so incoming
+bytes join the resolver queue directly and cannot overtake the backlog.
+Drain that queue subject to next-side Pause. When DNS completes inside a
+loop callback, a reverse Est submitted during Init waits until the callback
+returns. Keep the FIFO and the source hold through that feedback. The
+`resolveFromLoop` case in `domainresolver_flow_test.c` also forces a yield
+while delivering pressure from the first replayed write.
+
+The local DNS/backlog hold combines with next-side pressure before
 notifying prev. Upstream receive pressure is remembered during DNS and forwarded
 to next once Init starts. Failures before next Init finish only prev; internal
 failures after it starts finish both initialized sides. After the prepare hook, record
 the application transport before any next Init can change the routing metadata.
 A normal line with an exact TCP offer drains accepted FIFO deliveries to the
 live receiver on source Finish **after next Init has returned**, even under
-advisory Pause. Finish during Init cancels the backlog instead. An
+advisory Pause. A Finish delivered during independent Init cancels the backlog. An
 unresolved choice, UDP, invalid markers and worker packet lines cancel the
 backlog. Preserve the live offer for the actual selector and clear local state
 before propagating Finish.
@@ -361,7 +409,9 @@ until the connector sends Resume. See `checkDelayedFeedback()` in
 A flow frame protects its own slot. DNS delivery holds a physical
 reference and checks `lineCanStartWork(line, t)` before invoking the resolver.
 The replay wakeup takes a reference for its drain because it can start a
-fresh traversal. A new Pause can win before the wakeup. Refusal closes the path.
+fresh traversal. Same-direction input can still reenter an idle resolver
+and exceed its admission budget. A new Pause can win before the wakeup.
+Refusal closes the path.
 Slot destruction cancels the wakeup. Source Finish hands eligible bytes to
 the live connector during the terminal traversal without waiting for a wakeup.
 
@@ -385,10 +435,13 @@ Preparation consumers must copy anything they need later during next Init.
 
 The resolver remains attached. The dispatcher forwards all subsequent
 deliveries through that hop, including the final Finish, without calling
-resolver code again. A continuation after a drain must honor its result
-before using the slot. A live line or an attached slot alone cannot prove
-the storage is valid. Worker packet lines keep the protocol active. Normal
-lines in a packet-containing chain remain eligible for the transition.
+resolver code again. Treat opening and draining as the caller's final
+operation on resolver state. A DNS completion or replay wake can lose that
+state during an outward call. For example, releasing the source hold with
+Resume can cause another drain to complete the handoff before the first
+drain resumes. Check `lineCanStartWork(line, t)` before continuing in
+these independent callers. Worker packet lines keep the protocol active.
+Normal lines in a packet-containing chain remain eligible for the transition.
 
 Ordinary and splice application buffers share these two limits. Empty entries
 consume queue charge. There is no separate 1,024-entry application cap.
@@ -422,8 +475,10 @@ these holds are independent of the original application's DNS/order hold.
 Queued buffers are owned, remain FIFO-ordered across partial TCP reads, and
 settle on receive or socket/channel closure. Readiness is deferred until the
 enclosing c-ares operation returns. Repeated notifications preserve the earliest
-pending processing deadline; continuing traffic must not postpone already-ready
-responses. Handles are never reused, so old readiness cannot address a later
+pending processing deadline. Continuing traffic must not postpone already-ready
+responses. Before admitting the first write, `dnsTransportAdmitAfterInit()`
+waits for queued Init, its pressure feedback and any pending socket close.
+A virtual socket keeps its prepared endpoint until delivery or cancellation. Handles are never reused, so old readiness cannot address a later
 connection. A write blocked by downstream pressure is retried after Resume even
 when c-ares has cleared its UDP write interest; that retry does not wait for a DNS
 timeout or a new query. The retry stops while pressure remains and clears its

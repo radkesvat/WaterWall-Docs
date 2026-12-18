@@ -128,8 +128,13 @@ A worker publishes **`Quiesced`** only after all of the following hold.
 - Queued and timed worker messages have settled. The worker has detached its
   component timers and watchers.
 - The [directional dispatcher](./part2-lines-and-callbacks.mdx#directional-dispatch)
-  has closed ordinary admission and canceled its wakeup. Undelivered events
-  and required slot cleanup remain in the worker inventory until drain.
+  has closed ordinary admission, canceled its wakeup and unlinked ready
+  and parked [feedback records](./part2-lines-and-callbacks.mdx#waiting-for-feedback).
+  Undelivered events and required slot cleanup remain in the worker
+  inventory until drain.
+- Accepted control posts and [socket close notifications](./runtime/event-dispatch.mdx#wio-lifetime)
+  owed by quiescence have settled. Preserve live transport owners and
+  outstanding native records needed by later cleanup.
 - The worker still has its loop, queue, tunnel, line and pool resources for drain.
 
 See [wake setup and backend failure](./runtime/event-dispatch.mdx#wake-setup)
@@ -162,7 +167,11 @@ Normal callback authority belongs to the exact loop that admitted the call
 tree. Synchronous nested tunnel callbacks inherit that authority. Invocation
 helpers bind the target loop and restore the previous context on return.
 Control callbacks run without inherited normal authority. Worker identity
-alone cannot authorize inline execution on a loop.
+alone cannot authorize inline execution on a loop. The
+[owner callback exit](./runtime/event-dispatch.mdx#owner-callback-exit)
+covers the entire captured batch. A pending stop request adds no
+checkpoint between messages, during socket settlement or before the
+[eligible FIFO quantum](./part2-lines-and-callbacks.mdx#callback-boundary).
 
 At a closing checkpoint the worker closes message admission before raw-event
 admission. After that, core creation and scheduling refuse new normal work.
@@ -320,7 +329,7 @@ Trace the creator of each exact line using [Part 2](./part2-lines-and-callbacks.
 tables, line state and pools are available. It discards queued packet work,
 settles outstanding cleanup, closes affected normal lines through the
 remaining participants and releases queue references. A companion's
-first Init may have been refused or left undelivered. Its registered
+first Init may still be waiting for delivery. Its registered
 creator still owes cleanup. The worker consults its
 [queued cleanup inventory](./runtime/workers.mdx#worker-thread-identity--wid)
 and runs each still-owed routine once in place of delivering Finish
@@ -330,6 +339,16 @@ without forwarding or invoking its destructor again. A canceled wakeup
 alone does none of this.
 See `tests/unittests/net/line_task_scheduling_test.c` for a Finish awaiting
 delivery at quiescence.
+
+Socket close and line drain have separate owners. Enclose each lifecycle
+hook that can initiate work in an owner operation. A close inside the
+hook immediately disables I/O and waits for safe notification. Detach
+callback state before releasing it or keep it valid through the exit.
+A notification can submit ordered Finish. Once coordinated drain has
+begun, the owner settles resulting line cleanup at safe exits without
+reopening normal admission. Detach the worker hook before destroying the
+loop. Drain [native operations](./runtime/event-dispatch.mdx#iocp-operations)
+while the completion port and buffer pools still exist.
 
 Each worker stop hook drains only its authoritative source or owned-line
 inventory. A borrowed-line registry may still contain entries because its
@@ -346,6 +365,15 @@ request still permits new associations, timers and lines in the admitted
 turn. Once effective quiescence begins, timers, watchers, new WIOs and
 connects refuse future normal work.
 
+During exclusive owner cleanup after loop admission closes, an existing
+forward can still carry final bytes to an attached companion. Preserve
+cross-line ordering and the exact selected edge. Leave older ordinary
+FIFO work for coordinated cancellation. A fresh reversal or queued Init
+cannot rely on another service turn. Once the dispatcher quiesces,
+cleanup and same-direction final output follow the drain rules above.
+See `caseShutdownRefusesReplacement` in the
+[stream bridge fixtures](./packets/stream-bridges.mdx).
+
 A late Init can create a transient socket before that refusal. TcpConnector
 closes the newly created descriptor if `wioGet()` refuses a WIO. Settle every
 acquired resource and notify only initialized directions. Preserve existing
@@ -359,15 +387,23 @@ setup refuse future timer-backed obligations during effective quiescence.
 Follow [normal close](./part2-lines-and-callbacks.mdx#managed-close).
 Detach associations before callbacks can reenter. A local initiator
 passes its cleanup routine to `tunnelCloseFrom(t, line, cleanup)`.
-A nested request for the same slot belongs to the outermost matching
-handler. A [cross-line request](./part2-lines-and-callbacks.mdx#other-line-reentry)
+The current frame owns a local request. Calls to its slot wait until
+the frame returns. A cleanup guard can upgrade a transition to close
+without a second destructor. A [cross-line request](./part2-lines-and-callbacks.mdx#other-line-reentry)
 closes independent admission immediately and must survive cancellation
 of normal work. A handler receiving Finish owns cleanup and forwards
 only away from the sender. Worker drain settles remaining participants
 before releasing reachable resources.
 
-The dispatcher retains each queued flow event and its line. If a
-protocol schedules a separate [sibling notification](./part2-lines-and-callbacks.mdx#sibling-notifications-during-finish),
+The dispatcher retains each queued flow event and its line. Canceling
+the wake leaves the FIFO and cleanup obligations with the worker.
+[Checked submissions](./part2-lines-and-callbacks.mdx#checked-payload)
+can already have counted for completion. Settle any reversible credit
+without debit when no receiver enters. Release each undelivered buffer
+and route snapshot, then the line's shared FIFO reference after the last
+entry settles, while the pools still live.
+
+If a protocol schedules a separate [sibling notification](./part2-lines-and-callbacks.mdx#sibling-notifications-during-finish),
 it must retain the association, reference and cancellation record.
 A surviving protocol session or detached OS cleanup
 object needs an independent inventory. Worker stop can abort retained work
@@ -430,7 +466,7 @@ must verify the generation before accessing a reopened device.
 | --- | --- |
 | Expected runtime completion | Commit the result, release local ownership, request shutdown with `requestProgramShutdown(0)`, then return. |
 | Orderly runtime failure | Publish the component failure, release callback-local ownership, call `requestProgramShutdown(code)` and unwind normally. |
-| Per-line failure | Close that line through its owner. Escalate only if the product requires process-wide failure. |
+| Per-line failure | On a normal line, initiate [managed close](./part2-lines-and-callbacks.mdx#managed-close) from your own slot, even when borrowing the line. Escalate only if the product requires process-wide failure. |
 | Critical invariant failure or unsafe state | When logging is safe, emit `LOGF`. Call `abortProgramNow(code)` immediately. See [caller preconditions](./part5-tunnel-anatomy.mdx#caller-preconditions-and-failure-handling) for Debug assertions. |
 | WaterWall [heap allocation failure](./part5-tunnel-anatomy.mdx#heap-allocation-failure) | The memory manager calls `abortProgramNow(1)` without logging or orderly cleanup. |
 | Startup failure | Return or record the failure, release local resources and locks, then let the top startup owner select rollback once. |
@@ -479,6 +515,14 @@ lock-free Interlocked operations. Relaxed ordering suffices because the
 integer publishes no other state. POSIX crash handlers restore the default
 disposition, unblock and re-raise the signal, falling back to
 `_Exit(128 + signum)`. Windows fatal handlers terminate with the arbitrated status.
+
+When testing shutdown, observe the cleanup that must complete. Once a
+nonzero status has been recorded, a later fatal exit can return that same
+status. For example, after accepting SIGTERM the process can exit with 143
+even if a slot aborts during drain. Check the participant and pool inventories
+in a native test. See `applicationShutdownFatalStatusEscalate()` in
+`ww/instance/application_shutdown.c` and `closeSelectedGate()` in
+`tests/unittests/net/tunnel_dispatch_routes.h`.
 
 ## 12. Validation {#12-validation}
 

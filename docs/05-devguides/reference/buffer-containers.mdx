@@ -49,7 +49,10 @@ contain any claimed body bytes. Empty and prefix-only wrappers need no
 initialized pipe. In Debug builds ordinary insertion uses
 `BUFFER_WONT_BE_REUSED` to duplicate the buffer and destroy the original,
 making stale aliases easier to catch. That replacement occurs only after
-all fallible admission steps.
+all fallible admission steps. It keeps the same datagram, including any
+[UDP sender snapshot](../protocols/adapters.mdx#datagram-peer) in reserved
+headroom. The queue's Debug helper copies that reservation explicitly.
+General `sbufDuplicate()` calls do not transfer the sender.
 
 Pop transfers ownership back to the caller. A peek gives a borrowed view.
 To consume a queued splice body, pop first, use the splice helpers and reinsert
@@ -98,8 +101,10 @@ unbound input queue for ordinary or splice bytes. It borrows the line's pool and
 caller-owned header storage. Both remain valid through destruction. Initialize
 it in its final line-state location and keep it there. The reader makes no
 callbacks and owns no line reference or reentry guard. Nodes validate protocol
-fields, choose admission limits, serialize callbacks and recheck line and
-association lifetime before continuing. Budget-reserved VMess records use the
+fields, choose admission limits, serialize access to the reader and apply
+the [callback lifetime rules](../part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks)
+to their line and any independently detachable association.
+Budget-reserved VMess records use the
 [shared VMess record reader](../protocols/vmess.mdx#vmesscommon-and-vmessclient-ordinary-records) in
 `Internals/VmessCommon`.
 
@@ -146,12 +151,13 @@ Cached metadata and logical-byte accounting stay intact. The fixed header cache
 is separate from queue-capacity charge. This charge does not measure RSS or kernel
 pipe memory.
 
-TrojanClient, TrojanServer, VlessClient and VlessServer settle incomplete UDP
-input and nested UDP input above 8 MiB of queue-capacity charge, including the
-active head. This threshold does not limit the number of
-fragments in a valid datagram. Drain complete accepted datagrams before settling
-an incomplete remainder. Nested input settles before returning to the outer
-parser dispatch. Client settlement applies only to the owned UDP carrier,
+TrojanClient, TrojanServer, VlessClient and VlessServer settle retained
+UDP input above 8 MiB of queue-capacity charge, including the active head.
+The reader settles before returning a nested input, yielding a
+[coalesced batch](../protocols/proxy-startup.mdx#coalesced-udp-input)
+or waiting for more bytes. This keeps incomplete frames and admitted
+suffixes within the same bound without counting each fragment as a
+datagram. Client settlement applies only to the owned UDP carrier,
 including its response metadata in VlessClient. Direct TCP keeps its own admission
 rules. Logical-byte limits still apply before input is queued.
 
@@ -379,7 +385,20 @@ recycles only the new input, preserving the existing stream. Otherwise Push
 appends input behind older bytes, then charge settlement attempts at most one
 beneficial compaction if retained charge exceeds its limit. This permits a small
 frame in an oversized backing buffer to fit after coalescing or compaction.
-Nested admission returns to the outer drain without delivering frames recursively.
+For a direct reader user, `kSpliceFrameQueued` leaves that input for the
+existing drain.
+
+On a normal line, UDP-over-TCP, KeepAlive and BGP begin each drain with
+`tunnelBeginFrameInput()` in `ww/net/tunnel_frame_reader.h`. Input
+submitted to the same slot during a callback [waits in the worker FIFO](../part2-lines-and-callbacks.mdx#busy-input-admission)
+as a complete buffer until its turn. The reader sees that input only
+in a new callback. These tunnels set the reader's nested-byte limit to
+zero. An ordinary delivery can contain more complete frames than fit
+in the limit for the incomplete remainder.
+
+ConnectionStripe uses the
+direct reader on each member. Its handoff to another line cannot feed a
+second input into that reader during the same drain.
 
 After a charge refusal the reader may already have compacted the retained
 body, including pipe-backed bytes. The node must close and destroy its reader after an admission or charge refusal.
@@ -392,9 +411,9 @@ before processing it.
 
 | Reader users | Nested logical bytes | Retained queue charge |
 | --- | --- | --- |
-| UdpOverTcpClient and UdpOverTcpServer | 2 MiB | 4 MiB |
-| KeepAliveClient and KeepAliveServer | 8 MiB | 16 MiB |
-| Bgp4Client and Bgp4Server | 2,162,705 bytes | 4,325,410 bytes |
+| UdpOverTcpClient and UdpOverTcpServer | 0 | 4 MiB |
+| KeepAliveClient and KeepAliveServer | 0 | 16 MiB |
+| Bgp4Client and Bgp4Server | 0 | 4,325,410 bytes |
 | ConnectionStripeClient and ConnectionStripeServer (per member) | `max-buffered-bytes` | `max-buffered-bytes` |
 
 ### Deliver complete frames or a stream {#frame-delivery}
@@ -430,16 +449,22 @@ delivered. Protocol metadata must be validated before releasing application byte
 and control actions must wait until their declared body has been consumed. An
 incomplete header or unavailable body suffix simply ends the current drain. It
 does not block the event worker. Mux uses `splice_stream_t` directly because
-its source and child queues share pressure recovery. Its nested input and
-Resume handling follow a separate admission and drain policy.
+its source and child queues share pressure recovery. Its input and Resume
+handling follow a separate admission and drain policy.
 
-Hold a line reference across callbacks whenever decoding continues afterward,
-then check logical line life and `spliceframereaderIsAttached()` before resuming
-reader operations. A live borrowed line can have retired node state. Call
-`spliceframereaderEndDrain()` only on the normal path while that state remains
-valid. It settles charge and clears the guard on success. Never resume draining
-after Finish destroyed the reader.
-Reader destruction releases retained input and clears its attached-state marker.
+The [current dispatch frame](../part2-lines-and-callbacks.mdx#directional-dispatch)
+protects a normal decoder's own slot. Publish reader progress before
+forwarding. Leave any new input for its own callback. On invalid
+framing, request managed close and return.
+
+Use `spliceframereaderEndDrain()` on normal completion to settle the charge and
+clear the guard. Reader destruction releases retained input and clears the
+attached marker.
+
+An independent callback that continues after dispatch must retain its exact
+line and verify survival, admission and any independently detachable reader
+before continuing. `spliceframereaderIsAttached()` alone cannot distinguish
+a pending close from an active reader.
 
 See the [split-frame walkthrough](../part3-buffers-and-padding.mdx#decoding-across-payload-deliveries)
 for an example that exercises both incomplete and coalesced input.
@@ -454,27 +479,26 @@ version and declared room for application data, then consumes up to 255 optional
 bytes before releasing application bytes. Application bodies remain eligible for
 private-pipe extraction and incremental delivery. Their shared fixed-header frame
 reader drains available top-level body bytes before settling incomplete storage.
-Nested input shares a 2,162,705-byte logical budget
-with older retained wire bytes, including the cached header. Admission checks
-those bytes before Push, then settles retained buffer charge to at most 4,325,410
-bytes before returning to the outer drain. The same charge limit applies to the
-incomplete remainder at drain end. Coalescing or beneficial compaction precedes
-refusal. A validated incomplete frame is smaller than 65,553 logical bytes.
+At drain end the incomplete remainder may retain up to 4,325,410 bytes
+of buffer charge. Coalescing or beneficial compaction precedes refusal.
+A validated incomplete frame is smaller than 65,553 logical bytes.
 Assert this derived bound instead of refusing complete top-level batches.
-Incoming fragment count is unrestricted. BGP validates a complete FIFO-head
-header immediately after admission, including nested input. OPEN validation and
-the 65,553-byte maximum wire frame remain protocol responsibilities.
+Incoming fragment count is unrestricted. During delivery BGP validates each
+complete header before using it. OPEN validation and the 65,553-byte
+maximum wire frame remain protocol responsibilities.
 
-BGP encoded output has an independent 2,162,705-byte limit, including generated
-headers, and an 8 MiB queue-charge limit. Each encoded batch passes these checks and is
-prepared before its first handoff. Both nodes borrow normal lines and
-forward every Pause and Resume, including repeats, through their defaults.
-Available application bytes drain without waiting for Resume. A decoded frame may
-produce several Payload callbacks. Closing during an incomplete frame cannot
-retract its already delivered prefix. Per-direction pump guards preserve FIFO
-across reentrant callbacks. The frame reader retains
-incomplete input, and the output FIFO retains queued frames during reentry.
-Ongoing framing prevents permanent bypass.
+A single frame can pass directly to the next tunnel. To encode a delivery
+requiring several frames, prepare its whole batch before handoff. Count
+the actual OPEN length and each 19-byte frame prefix against the
+2,162,705-byte output limit and the frame allocations against 8 MiB of
+queue charge. A preparation failure closes the line and cleanup releases
+the unsent frames. Later deliveries wait in the dispatcher until this
+batch finishes.
+
+Both nodes borrow normal lines, relay every Pause and Resume and continue
+framing for the entire connection. An admitted batch can drain through
+Pause. A decoded frame can produce several Payload callbacks. Closing
+during an incomplete frame leaves its delivered prefix intact.
 
 ### SpeedTest frame discard {#speedtest-discard}
 

@@ -54,10 +54,10 @@ Place `Bridge` immediately before `ReverseClient`: `Bridge -> ReverseClient`.
 Do not put any node between them. On the server side, place `Bridge` immediately
 after `ReverseServer`: `ReverseServer -> Bridge`, also with no intervening nodes.
 
-These are chain-design rules that users must follow. The code does not
-automatically enforce either adjacency requirement. Transport or processing nodes
-must be placed outside these two gaps; the outbound path after `ReverseClient`
-may still contain the transport nodes shown in its placement diagram.
+Each reverse node checks its adjacent Bridge and the usable branch on
+the paired Bridge at startup. Put transport or processing nodes outside
+these two gaps. The outbound path after `ReverseClient` can still contain
+the transport nodes shown in its placement diagram.
 
 
 ## Minimal practical example
@@ -231,11 +231,11 @@ In this layout:
   `ReverseServer`
 - the local target path is attached behind `ReverseClient` through the Bridge
   pair
-- when a reverse link becomes active, `ReverseClient` initializes the local side
-  toward the previous node
+- on activation, `ReverseClient` starts the local destination upstream at
+  the paired service Bridge
 
 Read the `Bridge` page before designing a reverse topology. The Reverse nodes
-depend on that direction reversal and the [required adjacency](#required-chain-adjacency).
+depend on the selected routes and the [required adjacency](#required-chain-adjacency).
 
 ### Reverse-Link Handshake
 
@@ -297,14 +297,12 @@ or only part of the prefix arrived, the expiry counts as a failure.
 - Sends a private reverse-link handshake on every spare connection.
 - Tracks connecting and unused links against each worker's target.
 - Waits for `ReverseServer` to assign a link with an activation prefix.
-- When a spare link is consumed, initializes the paired local-facing line toward
-  the previous node.
+- When a spare link is consumed, initializes the local line at the paired service Bridge.
 - Forwards payload, finish, pause, and resume across the paired lines.
 - Replenishes the spare pool on activation and healthy expiry, with backoff after failures.
 
-`ReverseClient` is not a normal listener and not a normal connector. It creates
-internal lines itself and uses the ordinary next/previous WaterWall callbacks to
-join the reverse peer path to the local target path.
+`ReverseClient` owns both lines. Each starts upstream and returns data and
+pressure downstream. The client relays those events upstream on the other line.
 
 ### Activation Flow
 
@@ -320,35 +318,40 @@ initializes the local destination through Bridge. The destination can send
 a greeting before the user writes anything. Only application bytes reach
 the destination, including bytes received alongside the prefix.
 
-During destination Init and the initial handoff, nested input waits behind
-older bytes. The initial body and waiting input share limits of 2 MiB of
-logical payload and 8 MiB of queue charge. One initial dispatch also limits
-cumulative nested input to 2 MiB and 1,024 deliveries. Empty input consumes
-no entries. Overflow closes the pair. Once replay ends, application data
-flows directly without further activation headers or these backlog limits.
+During destination Init and initial replay, `ReverseClient` queues new input
+behind the initial body. Together these buffers can retain 2 MiB of payload
+and 8 MiB of queue charge. Across all turns of that replay, `ReverseClient`
+also accepts at most 2 MiB and 1,024 deliveries of additional input, even
+as earlier buffers leave its queue. Empty input consumes no entries.
+Overflow closes the pair. Once replay ends, application data flows directly
+without further activation headers or these backlog limits.
 
 After that, payload flows both ways:
 
 | Direction | Flow |
 | --- | --- |
-| local side to remote side | previous node -> `ReverseClient` -> next node |
-| remote side to local side | next node -> `ReverseClient` -> previous node |
+| local side to remote side | service Bridge → `ReverseClient` → peer transport |
+| remote side to local side | peer transport → `ReverseClient` → service Bridge |
 
-Pause and Resume are forwarded across the paired lines, including repeats.
 Before destination Init, the client remembers a transport Pause until Resume.
-It relays any outstanding Pause after Init returns, before the initial body.
-Already admitted application bytes still drain in FIFO order through Pause.
-The node remains active because every delivery maps between two different lines.
+It relays any outstanding Pause to the destination before the initial body.
+A destination Pause suspends replay until Resume. Additional queued input
+holds the transport until the backlog empties and destination pressure clears.
+The client continues to map both directions for the life of the pair.
 
 ### Finish And Replacement Behavior
 
-When either side closes, `ReverseClient` removes the pair from its
-worker's inventory, updates the counters and clears any spare deadline.
-It finishes the other side if that side has started, then destroys both
-owned lines. Activation already requested a replacement, so closing an
-active pair does not by itself create another spare. At shutdown the worker
-cancels retries, settles queued opens and closes its connecting, unused
-and active links.
+When either side closes, the client finishes the other started line.
+If the transport ends normally while activation bytes for the destination
+remain queued, the destination can receive those application bytes in
+order for up to 30 seconds before Finish. The worker keeps the pair
+registered through this drain. Destination loss, timeout, failure to arm
+the timer or shutdown cancels the remainder.
+
+Retiring the pair updates counters and clears any spare deadline.
+Activation already requested a replacement, so closing an active pair
+does not by itself create another spare. At shutdown each worker cancels
+retries, settles queued opens and closes its remaining pairs.
 
 ### Direction And Lifecycle Notes
 
@@ -363,8 +366,8 @@ Source-backed callback behavior:
 | downstream `Init` | Disabled; treated as a fatal misuse. |
 | downstream `Est` from next side | Marks transport established; moves a still-connecting link to unused once. |
 | downstream `Payload` from next side | Parses the activation prefix on a connecting or unused link, then forwards application bytes to the destination line. |
-| upstream `Payload` from previous side | Forwards local payload to the paired outbound reverse link. |
-| `Finish` | Closes both owned lines and settles their counters. |
+| downstream `Payload` from the destination | Forwards local payload upstream on the paired outbound reverse link. |
+| `Finish` | Retires the sender and settles the pair after any pending activation drain. |
 
 ### Node Metadata
 

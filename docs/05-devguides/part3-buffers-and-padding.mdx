@@ -559,9 +559,9 @@ is initialized synchronously before it can be observed.
 The caller still owns `buf` on both results. On false it applies its protocol's
 refusal policy and releases the buffer if discarding it. Splitting a datagram is
 not an equivalent recovery. On true it can transfer the buffer with
-`tunnelNextUpStreamPayload(t, l, buf)` and return immediately. If it continues
-working after forwarding, it must protect and recheck the line as described in
-[Part 2](./part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks).
+`tunnelNextUpStreamPayload(t, l, buf)` and return immediately. If it continues,
+apply [Part 2's lifetime rules](./part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks)
+for the current flow handler or independent caller.
 Never place the call to this mutating helper inside `assert()`.
 
 ## Buffer pools {#buffer-pools}
@@ -644,7 +644,7 @@ helpers do not choose the node's protocol limits or callback direction.
 | Inspect/search a byte stream across storage entries | [BufferStream](./reference/buffer-containers.mdx#bufferstream-representation-inspection-and-extraction-contracts) | Ordinary only. Push takes ownership and can coalesce entries. Storage boundaries are not records |
 | Gather variable protocol metadata before extracting a body | [Staged buffer reader](./reference/buffer-containers.mdx#staged-buffer-reader) | Ordinary or splice. Successful try-push takes ownership. The caller retains refused input. |
 | Control fixed-header extraction and custom pressure policy directly | [Splice stream](./reference/buffer-containers.mdx#fixed-header-splice-stream) | Ordinary or splice. The caller coordinates draining and admission |
-| Serialize fixed-header frames or incremental bodies, including nested input | [Frame reader](./reference/buffer-containers.mdx#fixed-header-frame-reader) | Ordinary or splice. Admission consumes input on every result |
+| Serialize fixed-header frames or incremental bodies, including input submitted during a drain | [Frame reader](./reference/buffer-containers.mdx#fixed-header-frame-reader) | Ordinary or splice. Admission consumes input on every result |
 | Share byte/queue-charge limits across queues and active work | [Buffer budget and reservations](./reference/buffer-budgets.mdx#active-reservations) | Tracks accounting. The budget address and owner worker must remain stable. |
 
 Use complete-frame extraction where one output must remain one datagram. Use
@@ -664,30 +664,31 @@ The table shows the three deliveries in hexadecimal.
 | `03 61 62` | Gather `00 03`, validate length 3, retain two body bytes | None |
 | `63 00 02 64 65` | Complete the first body. Then parse the next complete header and body in the same drain | `abc`, then `de` |
 
-Use `splice_frame_reader_t` to own this accumulation. Initialize it at its final
-location in line state during Init, with a two-byte header, explicit finite
-nested-byte and retained-charge limits, and the finalized splice-output
-capability. The borrowed owner-worker pool must outlive reader destruction.
+For a normal flow decoder, initialize a `splice_frame_reader_t` in its
+final location in Init. Supply a two-byte header size, zero nested bytes,
+a retained charge limit and the finalized splice-output capability.
+The reader borrows the owner-worker pool until destruction.
 
-1. Pass each input to `spliceframereaderAdmit()`. It consumes the buffer on
-   **every** result. Return on `kSpliceFrameQueued` or `kSpliceFrameEmpty`.
-   Only `kSpliceFrameDrain` starts parsing. A byte, charge or push refusal requires the node's
-   close path to destroy the reader and its older input. Do not recycle or retry
-   the submitted buffer.
-2. During a drain, `spliceframereaderPeekHeader()` returns `NULL` until the header
-   is complete. Decode its two bytes into a local value and reject zero for this
-   protocol. Header pointers are borrowed until reader mutation. Do not retain
-   one across extraction or callbacks.
-3. If `spliceframereaderBodyReady(reader, length)` is false, end this drain and
-   keep the incomplete frame for the next delivery. If true,
+1. Call `tunnelBeginFrameInput()` with the tunnel, line, reader, delivered
+   buffer, cleanup routine and node name. Return on false. The helper
+   consumes the buffer, handles empty input and requests close on reader
+   refusal. Input submitted to this slot during a drain waits in the
+   [worker FIFO](./part2-lines-and-callbacks.mdx#busy-input-admission)
+   for its own callback.
+2. During a drain, `spliceframereaderPeekHeader()` returns `NULL` until the
+   header is complete. Decode its two bytes into a local value and reject
+   zero for this protocol. Header pointers are borrowed until reader
+   mutation. Do not retain one across extraction or callbacks.
+3. If `spliceframereaderBodyReady(reader, length)` is false, end this drain
+   and keep the incomplete frame for the next delivery. If true,
    `spliceframereaderTakeFrame()` consumes the header and body and returns the
    sole owned body buffer with onward padding. Forwarding that buffer transfers
-   its ownership again. Repeat for every complete frame already admitted.
+   its ownership again. Drain all complete frames in this delivery.
 4. The current [flow callback](./part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks)
-   protects its line. For an independent drain, hold a reference across
-   delivery and check logical life before accessing line state. Check
+   protects its own normal slot. For an independent drain, hold a reference
+   across delivery and check slot permission before resuming the drain. Check
    `spliceframereaderIsAttached()` if the embedded reader can retire.
-   If the line died or its reader retired, return without accessing
+   If the slot or reader became unavailable, return without accessing
    destroyed state or calling `EndDrain()`. A reader stored elsewhere
    needs its own allocation-lifetime proof.
 5. On a normal stop for incomplete input, call `spliceframereaderEndDrain()` while
@@ -695,7 +696,7 @@ capability. The borrowed owner-worker pool must outlive reader destruction.
    False requires closure and reader destruction. Finish also destroys retained
    input. Release any temporary line reference on each path.
 
-This sequence preserves nested-input FIFO order and needs no extra payload to
+This sequence preserves FIFO order across worker turns and needs no extra payload to
 flush a complete second frame. It also works when body bytes are in a private
 pipe. Resident length alone cannot decide body readiness. The concrete
 `tunnels/UdpOverTcpClient/downstream/payload.c` loop demonstrates this ownership

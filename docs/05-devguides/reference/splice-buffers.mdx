@@ -292,13 +292,12 @@ Linux UDP retains its size hint. Other socket types retain their allocation poli
 The event loop admits the NIO handler as part of its current turn. A shutdown
 request between a successful splice and callback delivery does not discard the
 payload or interrupt that turn. The next event-loop checkpoint observes the
-request. A missing read callback releases the undelivered buffer. After invoking
-the callback, the read path accesses neither the buffer nor the source WIO.
-The callback may close/free the source immediately.
-
-There is no FD-backed wrapper state, socket reservation, or post-callback source
-reference check. WIO owns its primary descriptor directly. Emitted buffers
-have no dependency on that descriptor's lifetime.
+request. A missing read callback releases the undelivered buffer. Delivery
+transfers the wrapper and its private pipe. The callback may request close
+or free before consuming the body. The pending dispatch still holds the WIO
+and checks its [terminal state](../protocols/sockets.mdx#wio-descriptor-ownership)
+before handling write readiness. Emitted wrappers have no dependency on the
+source descriptor's lifetime.
 
 ## Conversion and partial reads {#conversion-and-partial-reads}
 
@@ -346,24 +345,29 @@ Unsupported conversion and partial reads abort.
 ### Routing and ClientHello inspection {#routing-inspection}
 
 Follow the [Router and SniffRouter startup rules](../protocols/routing.mdx#startup-admission)
-for classification and nested replay limits. Both routers embed the internal
+for classification and startup admission. Both routers embed the internal
 `RouterInput` helper in their borrowed line state. On the owner
 worker, `routerinputSubmit()` consumes each startup delivery, materializing
 splice input with onward pool padding. A successful result borrows ordinary
-storage until the next input operation. During replay, check only for refusal.
+storage until the next input operation.
 On refusal the helper has recycled the delivery and the router must close
 the initialized sides.
 
-Before branch Init, `routerinputDetachFirst()` transfers the classified stream
-batch to the caller. Capture its pool for cleanup if a callback interrupts
-delivery. For datagrams it releases only the private inspection copy, keeping
-the original FIFO intact. After any detached batch, `routerinputTake()`
-transfers each remaining buffer in order. A null result ends replay and
-releases FIFO storage. Finish calls `routerinputDestroy()` to discard any
-remaining input. See `tests/unittests/tunnels/router/router_splice_test.c`
-for nested input and interrupted replay. After replay both directions forward
-opaque buffers unchanged. A route selected during Init can preserve the first
-splice delivery after Init returns.
+`routerinputReplay()` submits Init and the outstanding Pause before
+detaching the classified stream batch. For datagrams it releases the
+inspection copy and hands off each original delivery with its route.
+The router's upstream [flow handler](../part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks)
+can submit the entire batch. If the branch closes during Init or replay,
+the dispatcher recycles later buffers addressed to that retired receiver.
+`routerinputDestroy()` releases any buffers and names still held locally.
+See `tests/unittests/tunnels/router/router_splice_test.c` for a branch
+closing during replay, consumption of a destination pin and
+`testLargeStartup()` covering input submitted during branch Init.
+
+Input submitted during Init, Pause or replay waits in the worker FIFO.
+Once selected, both directions forward opaque buffers unchanged, including
+those waiting deliveries. Selection during Init can preserve the first
+splice delivery.
 
 TLS protocol/SNI sniffing reassembles a fragmented ClientHello in 8,192 bytes of caller
 scratch without modifying the retained wire bytes. The SNI result borrows either
@@ -492,8 +496,9 @@ instead use the one-datagram path below. Generic `wioWrite()` rejects splice
 input fatally on unsupported builds or destinations other than TCP/UDP.
 `wioWriteDatagram()` consumes raw-IP splice input and returns `-1` with `EINVAL`.
 The shared `udpSendBuffer()` returns `ENOSYS` for splice input on unsupported
-builds, which never enable splice chains. Callback admission and reentrancy
-follow the normal WIO contracts.
+builds, which never enable splice chains. Successful write notifications
+can run inline. [Close notifications](../protocols/sockets.mdx#wio-descriptor-ownership)
+wait for the outer callback to return.
 
 ## UDP datagram sending {#udp-datagram-sending}
 
@@ -545,8 +550,9 @@ socket through its owner. A positive short count may conceal an error that
 already discarded the pending datagram, so never loop over it or send its suffix.
 Account actual pipe consumption before recycling. Never clear `UDP_CORK` or
 connect to `AF_UNSPEC` as an abort trick. The shared helper closes no FD itself.
-Its caller must prevent further writes and retire through WIO after settling the
-buffer, before returning. Write/close callbacks may destroy associated lines.
+Its caller must settle the buffer and retire the socket before returning.
+Later submissions in that same batch must already see a terminal socket,
+even while its close notification waits.
 See [UDP send retirement](../protocols/adapters.mdx#udp-send-retirement) for socket-owned
 peer cleanup.
 

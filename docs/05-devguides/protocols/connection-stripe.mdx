@@ -15,13 +15,12 @@ The application and every member transport have distinct lifetimes. Preserve ord
 `ConnectionStripeClient` and `ConnectionStripeServer` keep directional
 callbacks in their node directories. Each callback selects the shared
 application or transport operation explicitly. Their immutable `common/output.c`
-bindings select payload, pressure, Init/Est and Finish dispatch and declare which
+bindings select payload, pressure, Init and Est dispatch and declare which
 line role the node owns. `Internals/ConnectionStripeCommon` retains framing,
-reordering, credit, the reentrant pump, deadlines, session references and line
+reordering, credit, the owner pump, deadlines, session inventory and line
 cleanup. Its endpoint-role enum distinguishes protocol rules such as READY and
-pre-READY DATA; it does not select callback direction. Common cleanup clears line
-state before the output Finish callback and destroys owned lines itself. Output
-callbacks only notify neighbors and never take over line destruction.
+pre-READY DATA. The node stays active on every participating line and uses
+[managed close](../part2-lines-and-callbacks.mdx#managed-close) on its own slot.
 
 ## ConnectionStripe ownership, flow and close {#connectionstripe-ownership-flow-and-close}
 
@@ -32,21 +31,29 @@ complete group. All members are full duplex. The server chooses one processing
 worker using a keyed hash of the complete random session ID and uses PipeTunnel
 for arrivals on other workers. Submit the saved JOIN through that pipe's
 upstream replay helper. PipeTunnel carries any outstanding transport Pause
-to the new worker before delivering the JOIN.
-Return traffic follows each member's actual transport line.
-Before application Init, copy member zero's source address
-context, observed peer source port and local listener port to the reconstructed
-line. PipeTunnel preserves all three across worker handoff.
-Session state has its own lifetime and can outlive a detached
-application line; a line reference never permits callbacks after logical death.
+to the new worker before delivering the JOIN. Leave the local inlet attached
+for the original wrapper's Finish, outside the pending JOIN table. Return
+traffic follows each member's actual transport line.
+Before application Init, use `lineCopyIngressContext()` for member zero's
+source address, observed name, peer source port, local listener port and
+user identity. [PipeTunnel](./pipe-tunnel.mdx#pipetunnel-worker-handoff)
+preserves them across worker handoff.
+Session state has its own lifetime and can outlive a detached application
+line. The worker registry owns the session through the pump and all
+attached member cleanups. Only a local abort can reclaim it during the
+pump. Propagate that result immediately, including from delivery checks
+and drain registration. A retained line alone grants no permission to
+continue a closed session.
 
-The client sets each member's source and destination protocols to TCP before
-initializing it through the shared next path. Each member sends one JOIN
-as soon as its own Init returns and it is writable, even if the application
-has sent no data. A paused member waits for Resume under the original setup
-deadline. Other writable members send their JOINs immediately.
-The server initializes its next once
-every distinct member is present. Readiness for framed application DATA is a
+Prepare every member on the client and set its source and destination
+protocols to TCP before submitting the first Init. Each member sends one
+JOIN on the owner loop after Init and its pressure feedback. No application
+data or transport Est is required. A paused member waits for Resume under
+the original setup deadline. Other writable members send their JOINs.
+The server submits one service Init when all distinct members are present.
+It admits the final JOIN suffix into the member's reader first. This preserves
+the order of a partial DATA frame completed by later input during service Init
+or READY. READY follows the service's Init on the owner loop. Readiness for framed application DATA is a
 protocol state separate from adapter Est; the mapped transport Est must remain
 prompt and safe under reentrant payload or Finish. Startup therefore also works
 when the destination speaks first. No permanently bypassed line can replace
@@ -66,12 +73,19 @@ one Resume must not clear another reason's hold. Its high and low watermarks are
 75% and 50% of the configured bound. The FIFO has independent logical-byte and
 canonical queue-charge admission checks.
 
-The session pump records requests made while it is already draining and runs
-another pass before returning idle. In particular, a source Resume may
-synchronously submit Payload or Finish after the current pass has exhausted its
-outgoing work. That work must progress without waiting for another external
-event. Each pass still honors transport pressure, receive credit and closure;
-a nonempty blocked queue alone does not request another pass.
+A rising source hold is immediate. `stripePump()` coalesces an owner-loop wake
+for pending work. An open session clears each member pointer before retiring
+its slot. Group failure marks the session closed before notifying any member.
+`stripeWake()` checks every attached member for pending feedback before
+taking another record or releasing the last hold. Each handoff can queue
+a reply on any member. The pump parks one
+[`tunnelAfterLinkedFeedback()` decision](../part2-lines-and-callbacks.mdx#directional-dispatch)
+on the control lane and the affected line, then checks the whole group
+again. Before lane zero joins, the waiting member owns the decision.
+Exhausting the work budget schedules another owner turn. Pause alone waits
+for permission. A producer replying to Resume with Payload and Finish
+can detach before the decision. The surviving control lane continues
+that session's drain without another incoming wire event.
 
 Each receiver owns the ordered delivery backlog and honors application-side
 Pause. Receive credit advances after in-order consumption: delivery while the
@@ -84,9 +98,9 @@ peer input without silently discarding application bytes.
 
 ### Closing a group {#group-close}
 
-Finish ends the exact application line as a whole; it is not a separate TCP
-half-close operation. Detach and zero that line's state before outward callbacks,
-and destroy an owned application line before its Finish handler returns. An
+Finish ends the exact application line as a whole. Withdraw it from the
+session before outward calls. On a received Finish, clean its own slot.
+For local retirement pass `stripeLineClear` to `tunnelCloseFrom()`. An
 independent session may drain previously admitted data and exchange CLOSE and
 CLOSE_ACK while its transports remain alive. It must never send another callback
 to the detached application; received reverse DATA is consumed and discarded.
@@ -101,23 +115,23 @@ An unexpected transport Finish,
 protocol violation or refused hard storage bound aborts the group; there is no
 cross-member retransmission or replacement connection.
 
-Group abort detaches all retiring members before calling out. On client transport
-Finish, Stripe destroys the exact owned lane before notifying siblings. On server
-transport Finish, the borrowed lane's owner-initiated close can still be unwinding.
-A middle tunnel may have sent upstream Finish first, and a downstream Finish on
-another lane can make their shared owner call back into that middle tunnel on the first lane.
-The server defers those group notifications to its owner loop. A sibling that
-finishes in the meantime clears its pending notification and settles its own
-Finish immediately. If quiescence prevents the deferred turn, worker Stop drains
-the retained group after the active callback returns.
+Group abort marks every surviving member as retiring before the first
+notification. Keep the line's reader attached until that exact slot's
+cleanup. A received Finish can win over a queued close. On borrowed server
+transport Finish, notify siblings on the owner loop so a shared owner can
+finish the first transport. Independent sibling Finish can consume its own
+notification first. Never reflect received Finish toward its sender.
 
-Keep active groups registered until their terminal cleanup so a late JOIN cannot
-create a second application line. Per-worker `max-sessions` bounds retained
-sessions, and the server's `max-pending-connections` separately bounds lines
-waiting for a complete JOIN. Shutdown closes admission, detaches worker timers
-during quiescence and drains owned normal lines and session inventories while
-their wrappers, chains and pools still exist. Received Finish is never reflected
-toward its sender; borrowed transports are closed through their owners.
+The worker registry owns the session until all notifications have been
+submitted and every attached slot has settled. This prevents a late JOIN
+from reusing the key during cleanup. `max-sessions` limits retained groups
+per worker. The server's `max-pending-connections` separately bounds lines
+waiting for a complete JOIN. Quiesce closes admission and cancels the pump,
+its pending feedback decision, deferred notifications and local idle timer.
+Stop settles remaining members, including a refused wake, while wrappers, chains and pools still
+exist. See `connectionstripe_session_test.c` for pressure across a worker
+yield, timer refusal, close order and a sibling Finish during retirement.
+The worker fixture exercises JOIN migration with a trailing DATA frame.
 
 ## ConnectionStripe framing and receive windows {#connectionstripe-framing-and-receive-windows}
 
@@ -209,13 +223,15 @@ offsets, record credit and lane cursor. Pipe checkout or partial transfer
 refusal immediately selects complete ordinary fallback.
 JOIN and protocol controls remain small ordinary output. JOIN parsing consumes
 only missing intro bytes through range reads, preserving the unread suffix.
-Admit the completing member's suffix to its frame reader before backend Init
-or READY can synchronously supply the next bytes on that member.
+Keep the completing member's suffix ordered before later input as described
+under [group setup](#connectionstripe-ownership-flow-and-close).
 Cross-worker JOIN handoff deliberately copies the saved 48-byte intro plus
 unread suffix into the bounded ordinary replay allocation, never into
 the node's 24-byte prepend budget. The fixed-header reader extracts whole DATA
-bodies, accepts mixed input, and retains its drain guard and independent parser
-bounds. DATA acceptance owns and settles its input on every result before
+bodies and accepts mixed input. Each member drains from its own Payload
+callback. Service Init goes to a different line and the pump runs on the
+owner loop. The direct reader therefore needs no staged worker ranges.
+Keep its per-member parser bounds. DATA acceptance owns and settles its input on every result before
 abort callbacks can retire session context. Recycle only buffers still owned
 locally and use the exact line's pool. Fresh frames and reconstructed
 payload must retain onward padding. Session setup and close drain default to

@@ -1,12 +1,12 @@
 ---
 sidebar_position: 17
 title: "Fallback replay"
-description: "A selected fallback must receive the exact ordered transcript. The source line still has a synchronous Finish obligation."
+description: "A selected fallback receives the ordered transcript. Submit the last eligible bytes before forwarding Finish."
 ---
 
 # Fallback replay
 
-A selected fallback must receive the exact ordered transcript. The source line still has a synchronous Finish obligation.
+A selected fallback receives the ordered transcript. Submit the last eligible bytes before forwarding Finish.
 
 **Source** [`tunnels/Internals/FallbackReplay/src/fallback_replay.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/Internals/FallbackReplay/src/fallback_replay.c)
 
@@ -27,18 +27,45 @@ reconstructs the exact transcript, sends Init and pending receiver Pause, and ow
 its close policy and line-state destruction. The component does not create or
 destroy a line or introduce a configurable node.
 
-Keep branch initialization separate from a wider input-dispatch barrier. Clear
-the component's Init barrier immediately after branch Init survives, before
-replaying pending Pause. Source Finish during Init discards retained input;
-source Finish during the later Pause callback can deliver the initialized branch's
-final batch. The initial zero-delay transcript is one inline batch. Each node
-selects its subsequent zero-delay dispatch policy explicitly:
+Resolve the [callable entry](../runtime/topology.mdx#selected-edges) once,
+including private predecessors. Publish the phase and the complete transcript
+before submitting branch Init. Keep the Init barrier separate from the
+wider input barrier. Release the former when the branch submission survives,
+before replaying any remembered receiver Pause. A direct caller outside a
+loop callback can receive source Finish before the Init call returns.
+Discard its transcript in that case. In a flow handler or authentication
+callback, a branch's reverse Est waits for the enclosing callback.
+A resulting source close follows already submitted startup bytes.
+Never replay a second copy.
 
-| Consumer | Zero-delay input during a replay callback |
+When a flow callback opens the branch, input submitted back to that slot
+during Init, the outstanding Pause or replay waits in the
+[worker FIFO](../part2-lines-and-callbacks.mdx#busy-input-admission).
+Submit the initial zero-delay transcript as one batch. The branch never
+receives a second callback on its own stack. Later input reaches replay
+as separate deliveries and follows the mode below. Apply transcript limits
+and compaction only when replay actually takes the input.
+
+An independent caller opening the branch can receive input before Init
+or Pause returns. That input can join the transcript while the startup
+barrier is still set. For example, `caseZeroDelayStartupPreservesFifo()`
+in `tlsserver_fallback_finish_lifetime_test.c` opens with `first`. The branch
+submits `-init` and `-pause` during the corresponding callbacks. Opening
+from a flow callback yields three ordered deliveries. Opening independently
+allows one merged delivery of `first-init-pause`. Both paths preserve the
+same bytes.
+
+| Consumer | Zero-delay input submitted to the busy slot |
 | --- | --- |
-| VlessServer, VmessServer | Retain input in the replay FIFO and coalesce one owner-local deferral for a later loop iteration. |
-| TrojanServer | Retain input for its existing synchronous pump, which sends each queued entry in FIFO order after the active callback returns. |
-| TlsServer | Deliver nested input inline when no older FIFO entry or scheduled drain exists. |
+| VlessServer, VmessServer | At FIFO delivery retain the input for one coalesced owner-loop deferral. |
+| TrojanServer | Its caller drives ordered output. Direct helper calls while dispatching can append to the retained FIFO. |
+| TlsServer | Submit immediately once eligible, with no older entry or scheduled drain. |
+
+The dispatch guard also covers direct helper calls and independent
+scheduled drains. In the immediate mode a direct call can submit to an
+executing branch. The worker still queues that delivery. The branch
+fixture in `fallback_replay_test.c` checks the transcript both inside
+and after `capturePayload`.
 
 The embedded deferral borrows the line state. Replay destruction cancels it
 before clearing that state. If Finish arrives first, it settles the retained FIFO
@@ -47,14 +74,14 @@ Later input cannot overtake retained bytes. A positive configured delay uses one
 scheduled FIFO drain in every mode, including when jitter chooses zero milliseconds.
 Advisory Pause does not delay due or final batches.
 
-Before closing replay from the previous side, the node must publish its existing
-Closing phase or finished-side guard so downstream Payload, Est, Pause and Resume
-cannot reach the finished source. The component absorbs a branch Finish only during its final
-drain. Destroy node state before sending the remaining branch Finish, and stop
-accessing line/state when replay reports callback-driven retirement. A delayed
-line task holds a physical line reference. Owner cleanup settles retained bytes
-before pools or tunnels are reclaimed, including when accepted work is later
-canceled.
+Publish the Closing phase or finished-side guard before a terminal
+handoff. A flow frame protects the active slot. A scheduled line task
+already holds a physical reference, and the zero-delay deferral checks
+owner admission before taking its own reference. A live line can have
+a retired replay owner. Stop immediately on `kFallbackReplayGone`.
+On admission or scheduling refusal use
+[managed local close](../part2-lines-and-callbacks.mdx#managed-close).
+Its cleanup must still own all accepted bytes and wakeups.
 
 ## Shared fallback replay ownership {#shared-fallback-replay-ownership}
 
@@ -103,47 +130,27 @@ capabilities.
 
 ## Delayed Fallback Batches Before Closing {#delayed-fallback-batches-before-closing}
 
-A scheduled line task holds a physical line reference only. It does **not** keep
-the line logically alive, and its runner intentionally skips the callback after
-the owner destroys the line. A borrowed middle tunnel therefore must never park an
-upstream `Finish` behind a line timer merely because its fallback payload queue is
-delayed.
+A task keeps the allocation alive, but does not keep the protocol active.
+Never park a received upstream Finish behind a playback timer.
 
-For an initialized fallback branch, use this close order:
+1. Mark the previous side finished. Submit no Est, pressure or payload
+   toward it. If the branch is still initializing, discard retained bytes.
+2. For an initialized branch, detach the bounded FIFO into at most one
+   final batch using the original pool, representation rules and padding.
+   Its admission limits already prove that the batch fits. An empty FIFO
+   requires no output.
+3. Submit the batch in the incoming direction, even under advisory Pause.
+   A competing close at the receiver can retire that hop. Reverse feedback
+   queues behind the traversal and cannot reopen the finished side.
+4. Destroy the replay and its node state before forwarding Finish once
+   along the selected direction. The dispatcher stops at a retired hop.
+   A submitted final payload precedes the Finish even across a worker yield.
+   Return without further access to the slot.
 
-1. Mark the previous side finished and publish a fallback-drain gate before any
-   final branch `Payload` callback. An empty queue can destroy local state and
-   synchronously finish the initialized branch immediately.
-2. For a non-empty bounded FIFO, capture the branch and line pool, and establish
-   that its total fits the destination buffer before coalescing it in FIFO order.
-   Detach every entry into the local batch before the neighboring callback;
-   an emptied embedded queue may remain bound to its budget. An admission limit that already
-   proves this bound needs only an assertion at the drain, provided no path can
-   bypass the limit. One callback bounds the final handoff and its reentrant
-   teardown window.
-3. Never flush while branch Init is unfinished. TrojanServer, VlessServer,
-   VmessServer and TlsServer may deliver this final batch through advisory Pause;
-   receiver limits still apply. Recycle any batch disallowed by the node's close gate before
-   finishing the branch.
-4. While the final callback runs, absorb supported `Init`, `Est`, `Pause`, and
-   `Resume` callbacks, and recycle any returned `Payload`. The dispatcher enforces
-   [normal-line directions](../part2-lines-and-callbacks.mdx#the-six-flow-callbacks)
-   during this drain too. A reentrant downstream `Finish` records that
-   the branch already closed and is absorbed, so no reflected or duplicate branch
-   `Finish` follows.
-5. Re-check `lineIsAlive()` after the final payload while holding the temporary
-   reference. If it died, unref and return without touching line state. Otherwise
-   destroy local line state before the final branch `Finish`; after that finish,
-   only unref and return.
-
-A scheduled positive-delay line task has no cancellation handle. Empty the
-FIFO during close. After the owner destroys the line, the scheduler releases
-its reference without invoking the task. Keeping an exact delay after Finish
-would require an independent session with its own buffers, timer and branch
-resources. The embedded zero-delay deferral instead has an explicit cancel
-operation.
-
-With delay zero, the safe referenced inline path requires completed branch Init
-and no older FIFO batch or scheduled drain. TrojanServer, VlessServer, VmessServer
-and TlsServer do not gate it on Pause. Retained bytes keep their ordered drain path, so later
-payload cannot overtake them.
+Positive-delay tasks have no cancellation handle. Clear their FIFO during
+close. The line scheduler skips retired participants and releases its hold.
+The embedded zero-delay deferral is canceled explicitly. An exact delay
+beyond Finish would require an independent session with its own buffers,
+timer and branch resources. The close path in
+`tests/support/c/fixtures/protocols/fallback_replay_server_suite.h`
+checks both a competing close and delayed delivery after retirement.

@@ -71,40 +71,54 @@ DomainResolver is an owned helper before the client and applies that target befo
 local DNS. The outbound UUID is not an authenticated local-peer identity and must not
 create duplicate managed accounting on the carrier.
 
-Init prepares the destination and initializes the next node. The first eligible
-payload may precede transport Est, reenter Est or arrive after advisory Pause.
-It sends immediately without awaiting a response.
-Publish request ownership, expected response marker and both codec contexts before
-the first outward Payload. Direct TCP forwards every Est promptly, including repeats;
-UDP maps the carrier's first Est once. Start the idle deadline after the next
-node's Init returns with the line alive and the request unsent. For UDP this is
-the carrier's next Init. Direct TCP due output proceeds through advisory Pause.
-An owned UDP carrier defers only its idle header while that exact carrier is paused. Empty TCP
-and empty native/oversized local UDP do not trigger a request. Packetaddr preserves empty
-application datagrams through a nonempty address envelope. There is no separate response
-deadline because a backend can legitimately remain silent.
+Submit next Init before the request. Start the
+[first-payload window](./proxy-startup.mdx#first-payload-window) when that
+helper returns.
+The owned carrier's Init may still be queued. Keep its target and state
+available until dispatch delivers or cancels that work. A zero window can
+submit the header before an Est-generated body. Publish the request marker
+and both codec contexts before handing off the first bytes. Forward every
+direct TCP Est and map the carrier's first Est to the UDP application once.
 
-Independent TX/RX guards preserve each admitted FIFO across nested payloads and
-synchronous responses. Drain complete records incrementally through advisory Pause,
-stopping on closure. Keep the client active for the whole connection, including NONE
-and zero; no successful-TCP permanent bypass applies. UDP records preserve datagram
-boundaries, and authenticated empty records terminate only after tag verification.
+Eligible input sends immediately, even before Est or during advisory Pause.
+Direct TCP idle output also proceeds through Pause. A UDP carrier's idle timer
+waits for queued feedback on that carrier and leaves its header due while
+paused. Resume of that carrier releases the header. Empty TCP input, empty
+native UDP datagrams and oversized UDP datagrams do not start a request.
+Packetaddr preserves empty application datagrams in a nonempty envelope.
+A backend may remain silent indefinitely, so there is no response deadline.
 
-Finish publishes the sender's closed side before any outward callback, detaches
-associations, cancels timers, settles buffers and wipes session material. Protocol
-termination may go only toward an open wire side after request submission when
-`send-termination` is true (the default). False omits that record and uses the same
-full-close path, including strict counter exhaustion. Incoming valid EOF remains
-accepted independently. Finish never starts a request. Never reflect Finish or pressure toward its closed sender.
-An owned carrier receiving Finish must be logically dead before returning, including
-when Finish reenters final-record handoff. On direct TCP, a nested wire-side Finish
-also clears local state and synchronously delivers the owed owner-facing Finish
-before returning. Capture and mark the close obligation before that callback; never
-dereference its close context afterward. An owner-originated Finish does not reflect
-back to the owner, and the suspended final-record frame sends no duplicate notification.
-Temporary references preserve allocation; recheck logical life and association membership
-after callbacks. Borrowed application lines remain their source owner's responsibility
-during normal close and shutdown.
+Keep the codec active throughout the connection, including NONE and zero.
+The client can write the current plaintext locally and keep a receive
+cursor for future input. A single wire read can contain many datagrams.
+To let other callbacks run, limit how many the client submits at once.
+In `common/input.c` the client processes at most 64 UDP records per batch
+and yields when the application already has 64 pending deliveries. The
+carrier keeps the unread wire suffix charged to its existing input budget.
+One owner-loop wake validates the carrier and application before resuming.
+If an independent handoff queues feedback on either line, leave later
+records in the charged reader until both settle. Complete records
+continue through advisory Pause. A verified empty outer record terminates the
+association. Each accepted application datagram retains its record boundary.
+
+Mark the association closed before the last eligible write. With
+`send-termination=true` (the default), submit at most one final record
+toward an open wire side after request submission. False omits that record
+and preserves full close, including strict counter exhaustion. Both settings
+accept valid incoming EOF. Finish never starts a request.
+
+Use [managed close](../part2-lines-and-callbacks.mdx#managed-close) on
+local failure. A received direct TCP Finish cleans its slot and forwards
+only away from the sender. Each UDP leg is an endpoint. Its cleanup unlinks
+both sides before requesting closure of the other line. A competing received
+Finish can own that cleanup. Leave each timer, wake, reservation and session
+key with its slot until the slot destructor cancels, releases or wipes it.
+Reverse notifications can wait past the final write. Never retain a pointer
+to the initiating stack frame. The source owner's drain settles the borrowed
+line and its dependent carrier while their worker and pools remain available.
+
+See `queuedCarrierStartup`, `queuedCarrierTimer`, `coalescedUdp` and
+`directTerminalFinishPostcondition` in `tests/unittests/tunnels/vmess/vmess_client_runtime_test.c`.
 
 ## VmessCommon and VmessClient ordinary records {#vmesscommon-and-vmessclient-ordinary-records}
 
@@ -162,11 +176,17 @@ or request emission. An empty framed record is termination;
 verify its encrypted tag before accepting EOF.
 
 Each client direction has inclusive 2 MiB logical and 8 MiB allocation
-charge limits. Active popped buffers and incomplete fragments retain reservations;
-compact fragments when that reduces retained storage. Release reservations and owned
-buffers exactly once on handoff, refusal or close. Separate TX/RX guards retain input
-only for incomplete parsing or FIFO ordering; complete decoded records are delivered
-incrementally without a pressure-only output queue. Server unauthenticated input stays
+charge limits. Compact short ordinary fragments into a smaller pool
+tier when beneficial before admission. Apply these limits at delivery,
+including reader workspace acquired between handoffs. Later input waits in
+the [worker FIFO](../part2-lines-and-callbacks.mdx#busy-input-admission)
+until the active callback returns.
+Retained remainders and incomplete fragments keep reservations. Release
+each reservation and owned buffer once on handoff, refusal or close.
+Deliver complete decoded records incrementally. The receive queue and
+wake cover coalesced UDP input that cannot finish in one turn.
+
+Server unauthenticated input stays
 limited to 64 KiB: a large early plaintext burst can exceed that wire allowance after
 framing during identification. No response acknowledgement barrier, implicit pacing
 or enlarged server limit hides that admission refusal.
@@ -216,9 +236,8 @@ fallback bypasses that helper. TLS and WebSocket remain separate preceding nodes
 and require no VMess chain-introspection setting.
 
 For TCP, `lineCopyContext()` copies ingress and selected destination context,
-observed ports and authenticated identity to B. The node explicitly copies an
-observed name attached to the source IP into private service storage because the
-generic address helper copies that IP alone. The authenticated VMess target
+observed ports and authenticated identity to B. The [ingress snapshot](../runtime/routing-context.mdx#copy-context)
+includes any observed name on the source IP. The authenticated VMess target
 replaces cover-transport destination context; no cover destination label leaks
 into it. Copy the routing mark explicitly; B starts with fresh establishment,
 read preferences and per-line state. A owns
@@ -230,17 +249,49 @@ the split. UserController sees that application once. Public `applications` and
 
 ### TCP service close {#tcp-service-close}
 
-A Finish received on B detaches the association, unregisters B, clears its state
-and destroys B before returning, including Finish nested inside response output or
-Est. A nonrecursive response pump may remember only A's independent response-close
-continuation. Preserve the active suffix reservation and accepted FIFO while it
-finishes ciphertext and the configured authenticated termination record on A;
-then finish A through its owner. No later Est, pressure or decoded body targets B.
-The byte, charge and framing limits still apply. Wire closure and
-terminal protocol/admission failure settle A's state and any attached service
-synchronously. On raw wire Finish release the parser, codecs, queue and reservations.
-Raw fallback remains a borrowed same-line selected branch with
-synchronous final replay; it never receives a TCP service line.
+Publish B's ownership in `owned_backends[wid]` and the association on both
+lines before submitting Init. Keep the authenticated target, copied identity
+and service role valid if that submission queues. Submit outstanding receiver
+pressure and the first body records behind Init, even before Est. The service
+maps repeatable Est and pressure back to A. If shutdown cancels a queued
+Init, settle the creator without sending Finish to a service that never joined.
+
+When the authentication callback opens a service directly, an Est from
+Init can trigger a newer Pause or Resume. For a remembered Pause with
+unsettled feedback, `startTcpService()` keeps the first body in the wire
+reader until `tunnelAfterLinkedFeedback()` settles both lines. A newer signal
+supersedes the replay. A fallback opening uses the same wire-owned decision
+with its transcript in `FallbackReplay`. Neither branch needs an Est to
+make progress. See `branchStartupPause` and `yieldedServicePressure` in
+`vmess_runtime_test.c`.
+
+When B receives Finish, unlink both sides, remove B from its worker inventory
+and clear the service slot. [Managed close](../part2-lines-and-callbacks.mdx#managed-close)
+retires each exact slot. The dispatcher releases the creator reference.
+The callback that submitted a request on another line can return before
+any of this work runs.
+
+Only A owns the remaining response, record ordinals and optional terminal
+record. Before handing off a TCP record, put any unsent plaintext suffix
+back at the head of the response FIFO with its existing reservation.
+New replies join the tail. Wait for a fresh dispatch boundary before
+taking more backlog. An owner-loop wake continues the pump when the
+previous handoff queued. If B has detached, finish the accepted bytes
+on A in order, send at most one authenticated EOF when configured and
+request local close. A wire callback can observe an earlier record after
+the sender has already sealed EOF.
+
+There is no second response deadline or wait for peer acknowledgement.
+The absolute handshake deadline applies only during authentication. Wire
+loss cancels outstanding wakes, discards untransferred bytes and requests
+retirement of attached services. A received wire Finish never sends output
+back to its source. Raw [fallback](./fallback.mdx) selects its callable
+entry on A and has no separate service. On incoming Finish, hand off any
+eligible replay and forward Finish only toward that entry.
+
+See `queuedServiceInit`, `serviceFinishDuringPartialResponse`,
+`cancelWireResponse` and `serverTerminationReentry` in
+`tests/unittests/tunnels/vmess/vmess_runtime_test.c`.
 
 ### UDP destinations {#udp-destinations}
 
@@ -259,17 +310,22 @@ Replies carry that backend's immutable target and queued reply bytes remain
 independently owned. Capture the application length before adding the envelope
 and count it only after the response queue accepts the datagram.
 
-Publish table removal, inventory removal and association detachment before callbacks.
-Recheck logical life and exact membership after reentry; references preserve allocation
-only. Before the first backend Finish, carrier closure stops admitting new backends
-and backend replies. A still-live backend may report Est and deliver bytes while
-its peer drains. Keep the carrier in Closing, discard the reply and settle each
-backend's own Finish synchronously. Carrier closure drains every owned entry. During normal operation, release
-the carrier's source hold when the last paused backend closes. See
-[worker drain](#worker-drain) for late backends and Resume during shutdown.
-Pressure relays retain the exact-line head/tail roles and finite response
-FIFO; packetaddr does not grant ordinary transforms a new producer gate. All these
-lines are normal lines, and only their creators destroy them.
+A backend holds one physical reference to A for the association.
+On backend Finish remove its entry and any contribution to the aggregate
+source hold before releasing the reference. Reconcile permission on a
+still-eligible carrier. A response to an old destination remains independent
+of a replacement using the same address.
+
+On carrier loss block new replies and detach the group before external
+notifications run. Cross-line retirement keeps each backend in the owner
+inventory until its own slot cleanup. A competing received Finish can take
+that cleanup. For a table with multiple destinations, notify producers on
+an independent owner turn when a wire traversal is active. Recheck the
+table between notifications. If the preceding handoff queued work on A or
+the next destination, wait before notifying that member. A queued close can
+retire the sibling or A itself. A final response write can also queue wire
+pressure before a single producer's Resume. See `packetaddrPermissionReentry`
+and [worker drain](#worker-drain) for the quiescence boundary.
 
 ### Authentication and replay {#authentication}
 
@@ -317,8 +373,9 @@ incremental authenticated-header and record parsing, body codecs, response FIFO 
 reservations. Authenticated TCP uses a separately owned service line on the same worker; that
 service slot holds its role, links and inventory membership, without duplicating protocol queues
 or budgets. Each native or packetaddr UDP backend remains a separately owned normal line.
-Never copy VLESS's initial-callback UUID requirement or successful TCP bypass into VMess:
-its AuthID/header may be split at any byte, and encrypted records remain active for the connection lifetime.
+VMess accepts its AuthID and header split at any byte. Its record codec
+remains active for the connection lifetime. The [VLESS](./vless.mdx)
+initial UUID rule and transparent TCP handoff apply only to that protocol.
 
 The AEAD request prefix is 42 bytes, followed by at most 316 plaintext-header bytes plus a
 16-byte tag. Validate the authenticated length before allocating or opening that header. Decode
@@ -336,6 +393,22 @@ fallback queues have inclusive 2 MiB logical and 8 MiB allocation-charge bounds.
 Popped active buffers retain their reservations across callbacks. Incomplete bodies have one
 bounded ordinary allocation; completed bodies are handed onward before parsing later records.
 No queue is maintained solely because an ordinary TCP consumer sent advisory Pause.
+
+A TCP service or UDP backend is a different normal line. A single wire
+read can decode into many separate deliveries. To give other callbacks
+a turn, allow up to 64 records per pass, counting pending deliveries from
+previous wire reads across all associated destinations against that
+limit. The wire retains the remaining input,
+including its active head and reservation. Further bytes join behind it.
+The owner wake checks for earlier dispatch on the carrier and its linked
+destinations. It continues through advisory Pause without waiting for
+Resume. Test `recordBurstAcrossTurns` with TCP, native UDP and packetaddr.
+Each mode covers 4,097 records, a later arrival, preserved charge and
+exact byte order. Packetaddr also splits the burst across wire buffers
+within a single callback. During an independent pass, a UDP destination
+can retire on the first write. Keep the remaining records in the reader
+until that destination's Finish runs. Both UDP modes exercise replacement
+without losing or replaying the next datagram.
 
 At [TCP service close](#tcp-service-close), only the independent wire can
 continue draining accepted output.
@@ -362,14 +435,25 @@ never assumes a neighbor's drain order. Effective owner-loop quiescence suppress
 source Resume when closing a paused UDP backend. A pending request alone still
 permits that permission release during the admitted turn.
 
-A final synchronous payload on a surviving borrowed carrier can create a transient
-UDP backend after VmessServer's own Stop hook. The backend remains linked to both
-the carrier and the worker inventory. The carrier owner's mandatory Finish settles
-all current backends before returning; no second VmessServer Stop is required.
-Packetaddr carrier closure publishes Closing before the first backend callback,
-removes each exact destination and ownership link before notification, and restarts
-lookup after callbacks that can retire siblings. Closing prevents nested backend
-creation. Ready replies own independent encoded bytes. After all source owners
-have drained, every owned backend must be dead and the inventory empty.
+During [worker drain](../part7-shutdown-and-signals.mdx#8-lines-during-drain),
+the dispatcher cancels a queued backend Init without calling the service.
+The server must release the prepared slot, association and inventory
+entry. A relay can still submit a final same-line write before Finish.
+Raw fallback can forward it on that line. A protected service would need a
+different line, so the server recycles the buffer without creating a
+backend or counting application bytes. See `packetaddrPendingInitAtWorkerDrain`
+and `packetaddrTerminalFlushDuringDrain`.
+
+A surviving owner can submit a final same-line payload before forwarding
+Finish. Once the loop is quiescing, recycle that payload without opening
+or charging a new backend, even before the worker publishes Quiesced.
+`packetaddrStoppedSourceSettlesFinalPayload` isolates that interval.
+`packetaddrRequestedQuiesceAllowsResume` covers the earlier request,
+when a resumed source can still create a replacement.
+
+Loop quiescence may cancel a parser, response or permission wake without
+running its callback. The wire keeps its charged buffers until cleanup.
+Withdraw live wakes before releasing reachable state. After all owners
+drain the worker inventory must be empty.
 
 See [independent peer coverage](../reference/specialized-validation.mdx#vmess-independent-client-coverage) for the interoperability matrix.
