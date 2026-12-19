@@ -38,24 +38,33 @@ verify that the socket still belongs to the slot. Use
 `tunnelAfterFeedback()` for the [pressure decision](#transport-pressure).
 Slot cleanup cancels the decision before clearing state.
 
-At entry to the TCP read, connect and write-completion callbacks, WIO
-userdata identifies the attached adapter slot. Local socket loss, idle
-expiry and write overflow detach that pointer before requesting
-`tunnelCloseFrom(t, line, cleanup)`. Received Finish detaches all callbacks
-and userdata before flushing any remaining output on a healthy socket.
-If Finish wins a race with [terminal notification](./sockets.mdx#wio-descriptor-ownership),
-it removes the idle item, takes over cleanup and leaves no callback pointing
-at the retiring slot. Detached linger installs its own callbacks only on a
-healthy transport.
+An attached TCP socket registers its slot with
+[`wioSetCallBackTerminal()`](./sockets.mdx#wio-descriptor-ownership).
+When the socket becomes terminal, the callback removes the idle item,
+detaches the WIO and requests [managed close](../part2-lines-and-callbacks.mdx#managed-close)
+immediately. A connect failure, failed read registration, fatal write,
+timeout or later backend failure all take this path. A clean EOF can
+still allow accepted output to drain before the socket becomes terminal.
 
-A hard write failure makes the socket terminal immediately. The close
-callback waits for the outer callback to return, so both adapters can
-finish accounting without polling line life after each write. Recycle
-further input for that terminal socket, including queued input in the
-same wake. Both close paths leave the creator reference to the
-[dispatcher](../part2-lines-and-callbacks.mdx#managed-close).
-See `tests/unittests/tunnels/tcp/tcp_adapter_pause_close_test.c` for rejection,
-DNS cancellation, loopback replay, transparent forwarding and early close.
+A write can therefore destroy the caller's slot before returning.
+`tcpAdapterWrite()` handles both direct writes and the FIFO. On
+`kWioWriteTerminal` it skips `awqAfterWrite()`. The destructor already
+settled the reservation and queued suffix. A refusal during quiescence
+can leave the socket open. In that case the queue remains blocked until
+owner cleanup. Both failures return `kAwqWriteFailed`. Propagate that
+result immediately without reading the slot, retrying the buffer or
+issuing another close. Stop on failed read registration too.
+
+During Payload, the dispatcher queues reverse Finish. A close on an
+idle line can deliver Finish inline. Neither path waits for the loop to
+[release the descriptor](../runtime/event-dispatch.mdx#wio-lifetime).
+Idle expiry, overflow and received Finish take over cleanup by detaching
+callbacks and userdata first. Flush remaining accepted output on received
+Finish and install detached linger only on a healthy transport.
+
+See `runDirectWriteFailureReentryCase()`, `runQueuedWriteFailureCase()`,
+`runSmallPartialWriteCase()` and `runTerminalSocketLoss()` in
+`tests/unittests/tunnels/tcp/tcp_adapter_pause_close_test.c`.
 
 ## Transport pressure {#transport-pressure}
 
@@ -152,9 +161,9 @@ or terminal cleanup. `awqNextToWrite()` transfers FIFO accounting into that acti
 reservation without admitting or charging it again; empty entries are recycled.
 During a FIFO drain, suppress WIO's synchronous write-completion callback.
 Stop at the first blocked or failed write. Restore the callback only for
-a blocked write. On failure retain the active bytes and charge until
-terminal cleanup even if WIO reports zero pending bytes. The unsubmitted
-suffix remains in the adapter FIFO. No failure path issues Resume.
+a blocked write. On failure keep the active reservation and unsubmitted
+FIFO suffix until the slot destructor settles both. A [terminal failure](#tcp-dispatch)
+runs that destructor before the write returns. No failure path issues Resume.
 Pressure ordering belongs to the
 [adapter flow contract](../part2-lines-and-callbacks.mdx#flow-control-roles-and-admission).
 
@@ -359,17 +368,16 @@ Incomplete pipe-backed datagram assembly retires only the affected socket.
 The socket owner runs the complete `udpSendBuffer()` assembly. WIO settles
 the input on every result. An ordinary failed datagram leaves its socket
 usable. [Failed assembly](../reference/splice-buffers.mdx#udp-retirement)
-makes it terminal immediately. Exclude it from reuse before the next send
-in the same batch, including through another peer binding. A direct DNS
-completion holds its line through the write and checks binding ownership
-on error before following any old socket pointer.
+makes it terminal immediately. The callback can free the binding and
+remaining DNS queue before the write returns. A DNS drain stops on
+`kWioWriteTerminal` without inspecting either.
 
-On a terminal write, UdpConnector marks every line sharing that socket
-lost so a packet-balanced sibling cannot acquire another binding. At
-notification in `UdpConnector/common/socket_pool.c`, unlink the socket
-and pin each affected line. Mark socket loss, detach all bindings
-for those lines, invalidate their DNS requests and release their queues
-before the first [managed close](../part2-lines-and-callbacks.mdx#managed-close).
+In `UdpConnector/common/socket_pool.c`, the terminal callback unlinks
+the failed socket and pins each affected line. Mark socket loss, detach
+all bindings for those lines, invalidate their DNS requests and release
+their queues before the first [managed close](../part2-lines-and-callbacks.mdx#managed-close).
+One socket can serve several lines. A failure during Payload retires
+the current slot inline and queues sibling cleanup behind earlier work.
 Older admitted input can still reach a sibling and must drop without
 reacquiring a socket. Request managed close for each pinned line, then
 drop its physical hold. If a sibling Finish already retired a slot, the
@@ -431,7 +439,7 @@ the endpoint's line and save the handle before sending Init. After a
 direct Init or a [deferred receive](#udp-dispatch), resolve the saved
 handle on its owner and verify that it still names the same active line.
 Finish can detach the line and leave the endpoint active. A terminal WIO
-hides its handle immediately, even before notification. Drop input on
+retires the endpoint inline and invalidates the handle. Drop input on
 either loss of association. Subsequent reads take the line directly
 from the active endpoint.
 
