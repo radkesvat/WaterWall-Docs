@@ -45,16 +45,23 @@ in the two bridge scheduling fixtures.
 
 ## lwIP engine ownership {#lwip-engine-ownership}
 
-Stack entry must select the explicit engine and prove its owner WID and saved loop identity.
-Private thread-local storage selects an already-owned context and never grants foreign access.
-The worker binding and saved loop remain fixed throughout an entered scope.
-Private module-field access reuses that validated scope, with missing-scope and
-module-index guards in every build and repeated owner validation in Debug.
-Raw stack entry and PCB/netif ownership checks retain their full owner guards.
-Nodes detach their objects during owner drain. Only runtime teardown destroys
-engines. Recursive packet input and timeout dispatch are refused.
+Each WaterWall engine embeds one SYNapse raw stack. `ww/lwip/lwipopts.h`
+enables `LWIP_MULTI_INSTANCE` with `NO_SYS=1`. Enter through
+`wwLwipEngineEnter()` and pair every success with `wwLwipEngineLeave()`.
+The adapter in `ww/lwip/engine.c` checks the worker ID and saved loop before
+selecting the instance. Its user pointer identifies the engine in callbacks.
+The thread-local pointer only selects an already-owned stack. A nested entry
+can select the same instance. A foreign worker or a switch to another instance
+inside a scope fails without changing the selection.
 
-TCP/UDP lists, input scratch, protocol tables and timers belong to the engine.
+SYNapse owns the TCP/UDP lists, input scratch, protocol tables, timers and
+pending ACKs. Missing instance selection and invalid module access are fatal.
+Use `wwLwipEngineInput()` for a registered interface. It calls
+`lwip_instance_input()`, which transfers the pbuf on success. A rejected
+submission leaves the pbuf with its caller. Recursive input and timer dispatch
+are refused. Only the runtime destroys an engine, after nodes detach their
+objects during owner drain.
+
 Shared backing pools, port occupancy, generated packet IDs, node fake DNS and
 aggregate drain quotas retain short synchronization. Those locks must not cover
 protocol traversal, custom-pbuf destruction, neighbor callbacks or worker posts.
@@ -70,6 +77,13 @@ workers. The runtime lazily constructs an engine on its ordinary owner worker.
 The standalone engine constructor can return `NULL`. A failed
 construction leaves the slot empty and the affected packet/flow refused.
 A tunnel constructor must not create foreign engines or publish partial netifs.
+
+Zero-initialize the netif before its first add. Both bridge constructors use
+`netif_add_noaddr()` with `ip_input` on the owner. Check
+`tcp_bind_netif_checked()` or `udp_bind_netif_checked()` before publishing a
+PCB. A failed bind preserves its old binding. Release exact listeners and
+UDP PCBs before `netif_remove()`. An ordinary removal callback may free the
+allocation containing the interface. See `common/netif.c` in each bridge.
 
 TunDevice and PTC advertise checksum capabilities on their templates.
 The active bits start clear. TunDevice publishes the applicable bits after
@@ -154,13 +168,17 @@ Netif indices and generations are engine-local and may coincide across engines.
 Identity includes the engine and exact netif. Multiple nodes may use identical
 tuples on different netifs. Each engine has its own 255-index namespace, including
 its loopback. Netif exhaustion refuses the affected attachment promptly.
+SYNapse assigns a nonzero generation on a successful add. Exact bindings
+distinguish interfaces that share an address, including during address changes
+and TCP TIME_WAIT teardown. `pretend_patch.cmake` extends those checks to the
+separate transparent binding. Keep the primary output binding exact as well.
 
 ### Datagrams and fake DNS {#datagrams-and-fake-dns}
 
 Both bridges still require complete IPv4 datagrams and reject fragments at input.
 Device reassembly precedes worker selection by default. Output fragmentation and
-MTU behavior remain supported. Generated IPv4 IDs and IPv6 fragment IDs use
-separate shared sequences. Short TCP packets also draw from the IPv4 sequence
+MTU behavior remain supported. The SYNapse hooks `LWIP_HOOK_IP4_ID` and
+`LWIP_HOOK_IP6_FRAG_ID` use separate shared sequences in WaterWall. Short TCP packets also draw from the IPv4 sequence
 because TUN aggregation checks consecutive IDs through the last segment.
 Caller-supplied IPv4 headers keep their IDs. Direct bridge pairs
 still require reassembly when exchanging fragments.
@@ -321,8 +339,13 @@ tokens and unfinished quanta remain queued. Same-worker input is not delivered
 during native read collection. Other workers may drain their queues concurrently.
 `wwLwipEngineBeginAckBatch()` and `wwLwipEngineEndAckBatch()` require the owner
 outside stack entry or dispatch. They must pair synchronously, without nesting
-or an event-loop yield. End flushes current cumulative ACK/window state before
-returning. Batching introduces no cross-burst timer or delay policy.
+or an event-loop yield. Each boundary briefly enters the owner and calls
+SYNapse's `tcp_ack_batch_begin()` or `tcp_ack_batch_end()`. No selection is
+retained between packets. With `LWIP_TCP_ACK_BATCH=1`, SYNapse keeps one pending
+entry per connection and attempts the latest cumulative ACK and window at end.
+WaterWall supplies the receive quantum and any window redistribution prompted
+by a change in the [owner budget](#receive-window). Batching introduces no
+cross-burst timer or delay policy.
 
 ### When to send a window update {#window-updates}
 
@@ -349,15 +372,16 @@ See `ww/lwip/bridge_credit.h`, `caseCreditWaitsForWholeWake` in
 and owner-close cases in `connectiontopackets_schedule_rejection_test.c`.
 
 PTC and CTP return each complete deferred delivery or Resume credit amount through
-`wwLwipTcpRecved()` while its owner engine is entered. The helper evaluates
+`tcp_recved32()` while its owner engine is entered. The helper evaluates
 window-update policy once for the full amount. The standard `tcp_recved()` API
-retains its 16-bit argument. This does not open a batch. Standalone credit-only
-updates use `min(64 KiB, negotiated receive capacity / 4)` while the last
+retains its 16-bit argument. Neither operation opens a batch. WaterWall's
+`LWIP_HOOK_TCP_WND_UPDATE_THRESHOLD` sets the standalone credit threshold to
+`min(64 KiB, negotiated receive capacity / 4)` while the last
 successful wire advertisement leaves more than that much space. Unknown, closed
 or near-closed windows, pending ordinary ACK intent, recovery (including RACK),
 connection-control state and retained out-of-order/SACK state use the original
-update threshold. During RACK recovery, data ACKs bypass WaterWall batching and
-follow lwIP's usual delayed ACK rules.
+update threshold. During RACK recovery, `LWIP_HOOK_TCP_ACK_BATCH_BLOCKED`
+excludes data ACKs from batching and leaves lwIP's usual delayed ACK rules in force.
 Independently returned deliveries can still produce separate window updates.
 
 Eligible receive-credit updates share the queue. Accepted payload that advances
