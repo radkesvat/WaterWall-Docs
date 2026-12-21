@@ -111,9 +111,9 @@ fields on another thread, even in a Debug assertion.
 | Operation | Effect |
 | --- | --- |
 | `lineRef(line)` | With owner or exclusive access, check logical life and take a physical reference. Referencing a dead line here is fatal in every build. |
-| `lineRetainAllocation(line)` | Increment only the atomic `refc` while the caller independently protects the allocation through the increment. A raw pointer is insufficient. This operation grants no work permission and cannot revive a line. |
+| `lineRetainAllocation(line)` | Increment only the atomic `allocation_refs` while the caller independently protects the allocation through the increment. A raw pointer is insufficient. This operation grants no work permission and cannot revive a line. |
 | `lineUnref(line)` | Drop exactly one physical reference. Only the [final releaser](#reclamation-across-workers) may reclaim storage. Releasing a live line to zero is fatal. |
-| `lineDestroy(line)` | Discard a raw allocation or release a packet line at chain teardown. Requires one hold, no creator and no participants. Consume that hold and release the initial reference. A flow handler never calls this. |
+| `lineReleaseUnregistered(line)` | Discard a raw allocation or release a packet line at chain teardown. Requires one hold, no creator and no participants. Consume that hold and release the initial reference. A flow handler never calls this. |
 | `lineCanStartWork(line, t)` | Check [independent work](#protecting-a-line-across-re-entrant-callbacks) on the owner worker. Forced cleanup bars all work. A registered normal line requires the exact attached, enabled slot with no pending cleanup or received Finish. Attachment proves life. Raw and packet lines require a hold, and a supplied packet target must be enabled. Also check resource ownership and pressure. |
 | `lineTunnelIsAttached(line, t)` | This participant still occupies its hop on a normal line. A transparent relay stays attached after its protocol state has been cleared. |
 | `tunnelIsTransparentForLine(t, line)` | The dispatcher forwards through this normal-line hop using the defaults. The tunnel has no remaining protocol work on this line. |
@@ -192,12 +192,13 @@ that participant out of cleanup and keep the line alive. See
 
 | Where dispatch begins | Upstream | Downstream |
 | --- | --- | --- |
-| Adjacent tunnel | `tunnelNextUpStream*` | `tunnelPrevDownStream*` |
-| Resolved target, including the target itself | `tunnelUpStream*` | `tunnelDownStream*` |
+| Adjacent tunnel | `tunnelNextUpstream*` | `tunnelPrevDownstream*` |
+| Resolved target, including the target itself | `tunnelUpstream*` | `tunnelDownstream*` |
 
-Use these helpers for every inter-tunnel flow event. In `ww/net/tunnel.h`
-the target helpers for Finish end in `Fin` and the adjacent helpers end in
-`Finish`.
+Use these helpers for every inter-tunnel flow event. For example,
+`tunnelNextUpstreamFinish(self, line)` starts at the selected neighbor,
+while `tunnelUpstreamFinish(target, line)` starts at the supplied target.
+See `ww/net/tunnel.h`.
 
 **Use one route for an ordered stream.** On a normal line send every
 payload, pressure signal and Finish through the same selected hop in
@@ -210,9 +211,9 @@ default links must stay active.
 
 Neighbor helpers carry the sender's identity, including from resource
 and companion callbacks. For an alternate path submit
-`tunnelSelectUpStreamInit(self, line, entry)` with the actual sender and
+`tunnelSelectUpstreamInit(self, line, entry)` with the actual sender and
 [callable entry](./runtime/topology.mdx#selected-edges). A target-only
-`tunnelUpStreamInit(entry, line)` requires an unambiguous `entry->prev`.
+`tunnelUpstreamInit(entry, line)` requires an unambiguous `entry->prev`.
 The worker records nonreciprocal edges before delivery. A merge returns
 through the input that joined this line. When starting work independently,
 check the producer's permission and the selected association.
@@ -222,7 +223,7 @@ sends `i` directly to B, B can receive it before C forwards `x`.
 The dispatcher orders work at each receiver. It cannot infer an order
 across different destinations.
 
-Treat the `fnInit*`, `fnEst*`, `fnPayload*`, `fnFin*`, `fnPause*` and
+Treat the `fnInit*`, `fnEst*`, `fnPayload*`, `fnFinish*`, `fnPause*` and
 `fnResume*` fields as registration slots. Constructors may assign handlers.
 Production tunnel code must never read, invoke, cache, copy or pass the
 fields to other functions. Their visibility lets the framework implement
@@ -234,7 +235,7 @@ external callback that starts Init on a resolved target and then wants to
 start reading must check the result.
 
 ```c
-if (! lineCallWithRef(line, tunnelUpStreamInit, target) || ! lineCanStartWork(line, t))
+if (! lineCallWithRef(line, tunnelUpstreamInit, target) || ! lineCanStartWork(line, t))
 {
     return; // No pending local payload in this example.
 }
@@ -244,7 +245,7 @@ In a separate Payload handler, if forwarding is the last operation, transfer
 ownership and return. The target must still be selected and initialized.
 
 ```c
-tunnelUpStreamPayload(target, line, payload);
+tunnelUpstreamPayload(target, line, payload);
 return;
 ```
 
@@ -298,7 +299,7 @@ packet traversal.
 
 In `caseBusyAncestor()`, B handles `x` upstream. It submits a Pause to
 itself and forwards `x` to C. The test's C handler explicitly calls
-`tunnelUpStreamPayload(busy, l, payload(l, 'y'))` with B as the resolved
+`tunnelUpstreamPayload(busy, l, payload(l, 'y'))` with B as the resolved
 target. The same worker is still running C, so this call **queues** `y`.
 No second read or concurrent worker is involved. After C returns, B can
 forward `z` to the now idle C inline. Only when B also returns can its
@@ -352,9 +353,9 @@ concurrently.
 An upstream handler can submit this sequence directly.
 
 ```c
-tunnelPrevDownStreamPause(t, line);
-tunnelNextUpStreamPayload(t, line, buf);
-tunnelPrevDownStreamResume(t, line);
+tunnelPrevDownstreamPause(t, line);
+tunnelNextUpstreamPayload(t, line, buf);
+tunnelPrevDownstreamResume(t, line);
 ```
 
 Pause and Resume wait in order. The upstream Payload runs inside the
@@ -411,18 +412,27 @@ taking another item **and** before releasing the hold after its last
 write. It requires a live line outside abort, no active traversal or
 FIFO drive, no runnable events on that line and a dispatcher still accepting
 work. A write can change those conditions.
-`tunnelDispatchHasFeedback(line)` tests only runnable work on that line.
-Both exclude [parked input](#blocking-payload). A decision that can make a
+`tunnelDispatchHasRunnableEntries(line)` checks whether the worker FIFO
+contains any entries for this line, including callbacks in either direction
+and ordered cleanup. It reads `lineRunnableEventCount(line)`.
+Both checks exclude [parked input](#blocking-payload). A decision that can make a
 receiver ready must be able to run while that input waits. Neither predicate
 grants slot or resource permission.
+
+For example, a receiver can hold an upstream payload while the worker FIFO
+is empty. Then `tunnelPayloadPending(line, true)` is true and
+`tunnelDispatchHasRunnableEntries(line)` is false. See `caseBlockedReplay()`
+in `tests/unittests/net/tunnel_dispatch_buffering.h`.
 
 For an in-tree decision without such a wake, use `tunnelAfterFeedback()` in
 `ww/net/tunnel.h`. Use `tunnelAfterLinkedFeedback()` for an operation
 that needs both the primary and a companion line on this worker.
 
 1. Publish the exact association and local hold before sending. Keep a
-   zero-initialized `tunnel_feedback_t` in stable owner storage. Retain
-   any data, route, generation and external context independently.
+   zero-initialized `tunnel_feedback_wait_t` in stable owner storage.
+   `tunnelFeedbackPending(&item)` tells whether that specific callback is
+   registered. Retain any data, route, generation and external context
+   independently.
 2. Register once and handle refusal, including during quiescence. Identical
    requests coalesce. A different request cannot replace a pending record.
    A direct registration outside a callback can run before returning.
@@ -459,8 +469,8 @@ It waits only for that slot's parked input and the line's runnable feedback.
 For example, DNS can still have uploads held behind an HTTP CONNECT wait.
 CONNECT must be able to release DNS before those uploads reach the proxy.
 A middle writer can wait for the selected neighbor to open and drain
-with `tunnelAfterNextPayload()` while it holds its own input.
-`tunnelNextPayloadBlocked()` detects even an empty block. During a
+with `tunnelAfterNeighborGateClears()` while it holds its own input.
+`tunnelNeighborPayloadBlocked()` detects even an empty block. During a
 received Finish, an open receiver still draining older input can accept
 fitting final output behind it. A receiver that remains blocked or
 blocks again cannot. These delivery waits run independently of the ordered
@@ -647,13 +657,13 @@ UDP peer can fail independently of its shared socket. At the [network edge](./pr
 drop fresh arrivals for a paused peer. A [worker packet line](./part4-packet-tunnels.mdx#what-a-packet-line-is)
 has no such gate or directional limit.
 
-For independent stream output, aim for `kTunnelPayloadHandoff` (1 MiB)
+For independent stream output, aim for `kTunnelPayloadHandoffBytes` (1 MiB)
 of data plus framing. A larger wire message can span several handoffs.
 Two 1 MiB buffers fit exactly. Adding an eight-byte header to each makes
 the second exceed the allowance while the first waits. Check
-`tunnelPayloadFits(line, upstream, buf)` while still owning the buffer.
+`tunnelPayloadFitsQueue(line, upstream, buf)` while still owning the buffer.
 This checks queue space without reserving it or transferring ownership.
-For a middle writer whose own input is parked, `tunnelNextPayloadFits()`
+For a middle writer whose own input is parked, `tunnelNeighborPayloadFits()`
 also allows an immediate forward to the selected neighbor. This covers
 one hop. A later hop can still need queue space.
 Keep the suffix and [wait for delivery and feedback](#waiting-for-feedback)
@@ -675,7 +685,7 @@ See `caseReceiverOrder()` and `caseTransparentReplay()` in
 `tests/unittests/net/tunnel_dispatch_test.c`.
 
 Two in-tree checks in `tunnel_admission.h` describe this specific ordering.
-In the receiving frame, `tunnelPayloadWaiting()` indicates that a payload
+In the receiving frame, `tunnelFrameHasQueuedReplay()` indicates that a payload
 was submitted to that busy receiver in the same direction. At delivery
 of such a payload, `tunnelPayloadIsReplay()` identifies it. Neither check
 measures the line's whole backlog. See [resolver startup](./protocols/dns.mdx#application-backlog)
@@ -725,7 +735,7 @@ Init reaches it.
 :::danger An Init helper can return before delivery or after close
 Publish state, inventory and associations **before** dispatching Init.
 A direct call outside a callback can run reverse Finish before
-`tunnelNextUpStreamInit()` returns. Inside a wake the reply waits for
+`tunnelNextUpstreamInit()` returns. Inside a wake the reply waits for
 the [whole wake](#callback-boundary). A call for a companion during a
 traversal queues Init. A successful lifetime check alone cannot tell
 you that the receiver ran. Keep preparation storage valid until the
@@ -806,8 +816,10 @@ Use `lineCopyContext(destination, source)` when the companion also inherits the
 destination address context. This helper requires both lines to belong to the
 current worker. Both helpers take an owned source snapshot, including
 an observed name attached to an IP, and use `lineCopyUsers()` for identity.
-A copied destination domain is independently owned too. They dispatch no callbacks and preserve
-line lifetime, pool and worker ownership, establishment, tunnel state and both slot masks.
+A copied destination domain is independently owned too. The helpers dispatch no
+callbacks and preserve line lifetime, pool and worker ownership, tunnel state
+and both slot masks. Report [transport Est](#est-is-transport-readiness)
+separately on the companion.
 Read preferences, fallback, the detected peer write-shutdown marker and the final endpoint/protocol
 selection remain explicit in the node. A line mark belongs to the logical connection.
 Neither generic context-copy helper transfers it to a new line. The cross-worker
@@ -919,7 +931,7 @@ Here `startReads` validates the socket and pressure, and `cleanup` cancels
 `ls->startup` before clearing state.
 
 ```c
-if (! lineCallWithRef(line, tunnelNextUpStreamInit, t) || ! lineCanStartWork(line, t))
+if (! lineCallWithRef(line, tunnelNextUpstreamInit, t) || ! lineCanStartWork(line, t))
 {
     return;
 }
@@ -936,7 +948,7 @@ An external producer forwarding a buffer can use the buffered variant
 if it needs to continue.
 
 ```c
-if (! lineCallWithRefWithBuf(line, tunnelNextUpStreamPayload, t, buf))
+if (! lineCallWithRefWithBuf(line, tunnelNextUpstreamPayload, t, buf))
 {
     return;
 }
@@ -963,8 +975,8 @@ line 2. B can submit Init and a final batch to its neighbor C on line 2.
 
 ```c
 lineRef(line2);
-tunnelNextUpStreamInit(t, line2);
-tunnelNextUpStreamPayload(t, line2, buf);
+tunnelNextUpstreamInit(t, line2);
+tunnelNextUpstreamPayload(t, line2, buf);
 tunnelCloseFrom(t, line2, cleanup);
 lineUnref(line2);
 return;
@@ -999,7 +1011,7 @@ Est and checks its own permission before arranging a decision.
 ```c
 lineRef(line);
 
-tunnelPrevDownStreamEst(t, line);
+tunnelPrevDownstreamEst(t, line);
 
 if (! lineCanStartWork(line, t))
 {
@@ -1029,7 +1041,7 @@ instance all leave that route intact.
 ### Normal-line slot states {#normal-line-slots}
 
 `chain_index` selects an attachment bit in `attached_tunnels_mask` and
-a protocol bit in `active_tunnels_mask`. All 256 positions are available
+a protocol bit in `enabled_tunnels_mask`. All 256 positions are available
 for tunnel slots. The masks survive destruction of a tunnel's protocol
 storage. See `ww/net/line_types.h`.
 
@@ -1052,7 +1064,7 @@ Neither bit can be restored in the same lifetime, including by a context
 copy, a route change or another Init. Use
 `lineTunnelIsAttached(line, t)` to check participation and
 `lineCanStartWork(line, t)` for independent work. The latter also
-checks admission during cleanup. `tunnelIsActiveForLine(t, line)` reads
+checks admission during cleanup. `tunnelIsEnabledForLine(t, line)` reads
 only the protocol bit, which can still be set before Init. A transparent
 slot stays attached and rejects protocol work, including
 [scheduled tasks](./runtime/line-tasks.mdx#scheduled-line-tasks) and DNS
@@ -1076,7 +1088,7 @@ keeps its position. Forward it once through the default
 without referring to cleared state. An earlier close instead discards it.
 
 ```c
-tunnelNextUpStreamPayload(t, line, buf);
+tunnelNextUpstreamPayload(t, line, buf);
 tunnelMakeTransparent(t, line, cleanup);
 return;
 ```
@@ -1115,8 +1127,8 @@ Only a [worker packet line](./part4-packet-tunnels.mdx#what-a-packet-line-is)
 allows `tunnelBypassLine(t, line)`. Using it on a normal line is fatal.
 On the packet line's owner worker, release and zero
 the complete aligned slot before bypass. Debug builds verify the cleared
-bytes. Bypass permanently clears the active bit for every packet using
-that line. `tunnelIsActiveForLine(t, line)` queries this bit.
+bytes. Bypass permanently clears the enabled bit for every packet using
+that line. `tunnelIsEnabledForLine(t, line)` queries this bit.
 
 At delivery, target helpers include their supplied target in the search
 and neighbor helpers start at the neighbor. Both follow actual `next` or
@@ -1129,10 +1141,17 @@ an uncertified neighbor. Only chain teardown releases the packet line.
 
 ### Est is transport readiness {#est-is-transport-readiness}
 
-Adapters originate and consume transport establishment for their connection.
-`Est` may arrive more than once for the same live, initialized line. It reports
-transport readiness. It does not initialize or restart the connection. Every
-supported recipient must tolerate repeated notifications. `Est` does not clear
+On a normal line, **downstream `Est` is the only way to report transport
+establishment between tunnels**. The connecting adapter sends it toward the
+creator. Even when a pool supplies an already connected transport, it must
+send `Est` on the new application line. For example,
+`PreConnectClient` does this in `tunnels/PreConnectClient/common/handoff.c`.
+Returning from `Init` says nothing about whether the notification has arrived.
+The [dispatcher](#directional-dispatch) can still have it queued.
+
+Every recipient must tolerate repeated `Est` notifications on the same live,
+initialized line. The [event directions](#the-six-flow-callbacks) and disabled
+adapter edges still apply. `Est` does not initialize or restart the connection, clear
 Pause or release a producer controlled by an adapter, exact-line endpoint or
 SpeedLimit.
 
@@ -1141,7 +1160,7 @@ On a continuing same-line path, an intermediate node must forward every received
 its request header, first application payload, authentication, protocol reply,
 handshake completion, timer or consumer Resume. Do not keep a notification latch
 solely to suppress forwarding. On a normal line `Est` continues toward
-`prev` with `tunnelPrevDownStreamEst()`.
+`prev` with `tunnelPrevDownstreamEst()`.
 
 Transport establishment and protocol readiness are different facts. A middle
 node may record transport state and perform required protocol work, but it must
@@ -1151,10 +1170,11 @@ or another negotiation. Use explicit protocol state and, where two cooperating
 nodes need notification, a dedicated protocol-completion hook. Do not send a
 second transport `Est` when that protocol work completes.
 
-Middle nodes may still use `Est` for their own logic. Guard work that must happen
-once separately from forwarding. Repeated notifications must not resend a
-greeting, recreate resources, restart a deadline or repeat an accounting
-transition. Publish that local state before forwarding, because the previous
+Keep any one-time guard in the receiving tunnel's private state. A shared
+flag cannot tell which tunnels have received `Est` or acted on it.
+Repeated notifications must not resend a greeting, recreate resources,
+restart a deadline or repeat an accounting transition.
+Publish that local state before forwarding, because the previous
 node can synchronously submit Payload, Est, Pause, Resume or Finish. Keep accepted
 payloads ordered and bounded until their protocol can carry them. Preserve the
 required wire order, including control messages before application bodies, even
@@ -1174,15 +1194,6 @@ an owned helper line into a neighbor that was never initialized for it, broadcas
 one child's Est to unrelated children, or manufacture establishment before the
 relevant transport or local lifecycle endpoint exists. Boundary ownership is not
 permission to delay a continuing line's Est behind protocol negotiation.
-
-`lineIsEstablished()` / `lineMarkEstablished()` describe line establishment,
-not protocol readiness. `lineMarkEstablished()` is idempotent. Marking an already
-established live line leaves it established and does not dispatch a callback.
-A downstream endpoint may mark the shared line before forwarding Est, so the
-shared marker does not prove that this transform has performed its own one-time
-work and must not suppress forwarding. Retain a local guard when that work needs
-one. The [event directions](#the-six-flow-callbacks) and disabled adapter
-edges apply even when the line is already established.
 
 ### Start valid protocol traffic after Init {#startup-without-est}
 
@@ -1419,7 +1430,7 @@ static void closeLocal(tunnel_t *t, line_t *line)
 ```
 
 Both `tunnelCloseFrom()` and `tunnelMakeTransparent()` take a
-`TunnelLineCleanup` routine with signature `void cleanup(tunnel_t *, line_t *)`. Pass
+`TunnelSlotCleanup` routine with signature `void cleanup(tunnel_t *, line_t *)`. Pass
 `NULL` only if no cleanup is owed and the slot is already zero. The
 routine detaches producers and inventory entries, settles resources,
 buffers, timers and references, and zeros the entire aligned reservation,
@@ -1467,7 +1478,7 @@ attached and forwards Finish.
 On **received Finish**, the handler already owns cleanup. A middle node
 hands off any bounded final output in the incoming direction, clears its
 state and forwards Finish once in that direction. An endpoint cleans up
-and returns. Neither calls `tunnelCloseFrom()` or `lineDestroy()`. The
+and returns. Neither calls `tunnelCloseFrom()` or `lineReleaseUnregistered()`. The
 dispatcher retires the participant on return. A request for this same
 slot during Finish cannot cause a second cleanup or a second traversal.
 See `testFinishQueuesCompanion()` in `tests/unittests/net/tunnel_bypass_test.c`.
@@ -1666,10 +1677,10 @@ A borrowing middle tunnel with no final bytes destroys its state before
 forwarding. This example follows `tunnels/EncryptionClient/upstream/fin.c`.
 
 ```c
-void encryptionclientTunnelUpStreamFinish(tunnel_t *t, line_t *l)
+void encryptionclientTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
     encryptionclientLinestateDestroy(t, l);
-    tunnelNextUpStreamFinish(t, l);
+    tunnelNextUpstreamFinish(t, l);
 }
 ```
 
@@ -1820,7 +1831,7 @@ TcpListener -> ObfuscatorClient -> TlsClient -> TcpConnector
 
 ```text
 client bytes arrive at TcpListener's socket
-  TcpListener: tunnelNextUpStreamPayload(t, line, buf)
+  TcpListener: tunnelNextUpstreamPayload(t, line, buf)
     -> ObfuscatorClient.fnPayloadU: scramble bytes, forward upstream
       -> TlsClient.fnPayloadU: encrypt via BoringSSL, forward upstream
         -> TcpConnector.fnPayloadU: write ciphertext to the remote socket
@@ -1830,7 +1841,7 @@ client bytes arrive at TcpListener's socket
 
 ```text
 remote bytes arrive at TcpConnector's socket
-  TcpConnector: tunnelPrevDownStreamPayload(t, line, buf)
+  TcpConnector: tunnelPrevDownstreamPayload(t, line, buf)
     -> TlsClient.fnPayloadD: decrypt, forward downstream
       -> ObfuscatorClient.fnPayloadD: unscramble, forward downstream
         -> TcpListener.fnPayloadD: write plaintext to the accepted client
