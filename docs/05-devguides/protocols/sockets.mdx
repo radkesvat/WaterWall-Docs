@@ -14,21 +14,24 @@ Trace descriptor lifetime, readiness callbacks, endpoint sharing and listener se
 
 ## WIO Descriptor Ownership {#wio-descriptor-ownership}
 
-A `wio_t` stores its primary descriptor directly as `int fd`, defined in
-`ww/event/wevent.h`. `wioGetFD()` returns that descriptor, or `-1` after it has
-been closed or released. Descriptor zero is valid. The descriptor has no separate
-allocation, reference count or pool. Only the WIO allocation has deferred
-lifetime protection.
+A `wio_t` stores its descriptor directly as `int fd` in `ww/event/wevent.h`.
+Descriptor zero is valid. The handle expires at terminal close. Save the
+descriptor and WIO ID before calling out if you must identify the original
+socket later. Never read a retired handle to check whether it has closed.
 
-`wioGet()` adopts a new descriptor or returns an existing owned handle.
-An unsupported descriptor or refused admission returns `NULL` and leaves
-the new descriptor with the caller. A terminal socket or
-[borrowed watcher](#descriptor-transfer) also refuses lookup while retaining
-its original reservation. Once adopted, a socket that fails nonblocking
-setup returns a terminal WIO responsible for releasing the descriptor.
-`wRead()` and `wWrite()` return `NULL` without installing a callback on
-that terminal reservation. The write still consumes its buffer. See
-`testHighLevelAdoptionFailure()` in `tests/unittests/net/event/wio_fd_test.c`.
+`wioGet()` adopts a fresh descriptor or looks up its existing open owner.
+For a fresh descriptor, `NULL` leaves ownership with the caller, including
+on unsupported numbers, refused admission and failed nonblocking setup.
+A [borrowed watcher](#descriptor-transfer) or a WIO inside its close
+callback also refuses lookup. Its existing owner keeps the reservation.
+
+Separate adoption from registration when cleanup depends on which step
+failed. For example, `tunnels/UdpConnector/common/socket_pool.c` closes the new
+socket on `wioGet()` refusal. After successful adoption, a failed first
+`wioRead()` closes that socket itself. Release only the unpublished pool
+state in that case. High-level helpers such as `wRead()` can return `NULL`
+at either step. See `testHighLevelAdoptionFailure()` in
+`tests/unittests/net/event/wio_fd_test.c`.
 
 `wioAdd(io, cb, mask)` adds the requested readiness interests to existing
 ones. An upgrade from read to read/write registers the missing write interest.
@@ -43,77 +46,88 @@ registration returns `NULL` and leaves the existing callback in place.
 An active reader can still receive bytes while output drains. See
 `testQueuedWriteOnEOF()` in `tests/unittests/net/event/wio_fd_test.c`.
 
-The owner separates the transport decision from notification and reclamation.
-NIO and native IOCP use the same close path in `ww/event/wevent.c`.
+For outbound TCP, `connecting` stays set while the owner loop awaits the
+connect result, even if `connect()` succeeded immediately. On success,
+`wioConnectCallBack()` clears `connecting` and sets `connected` before
+starting queued writes.
 
-| State | `wioIsOpened()` / `wioIsClosed()` | Descriptor and operations |
-| --- | --- | --- |
-| Open | true / false | The owner can start admitted I/O. |
-| Graceful drain | true / false | The socket and table entry remain live. Drain queued TCP writes, including output appended by completion callbacks. New read, accept and connect requests fail. |
-| Terminal, including notification | false / true | Stop ordinary I/O immediately. `wioGetFD()` still identifies the owned descriptor. `wioExists()` sees the reservation while `wioGet()` refuses adoption. |
-| Released | false / true while the closed wrapper is retained | `wioGetFD()` returns `-1`. A later adoption can reuse the number with a new WIO ID. Never inspect a wrapper after relinquishing its allocation with `wioFree()`. |
+`accept_mode` belongs to the listener. Each socket it accepts is already
+usable with both `connecting` and `connected` clear. That is why
+`wioWriteStream()` tries a direct write when `connecting` is clear and
+there is no pending output. Requiring `wioIsConnected()` would leave
+accepted sockets waiting for a connect callback that never runs.
 
-A clean TCP EOF stops read interest and preserves queued output. The first
-graceful close sets one deadline. Repeated close requests and completion
-writes cannot renew it. A confirmed peer write shutdown with detection enabled,
-a hard error, expiry or `wioFree()` forces terminal close. On a terminal write
-error, zero pending bytes can mean discarded output. Check the write result.
-Late writes consume their input and preserve the original error.
+NIO and native IOCP share the close path in `ww/event/wevent.c`.
 
-On terminal close, the owner disables watchers, cancels timers and native
-operations, and recycles its software queue. The owner loop retains the
-WIO on a private FIFO through descriptor release. No wake post is needed.
-Choose the [close owner](../runtime/event-dispatch.mdx#wio-lifetime) when
-attaching the socket. `wioSetCallBackTerminal()` runs the owner inline.
-`wioSetCallBackClose()` schedules cleanup at the outer callback exit.
-Both use control authority and the same callback slot. The most recent
-registration on a live socket replaces the previous one.
+| Operation | Effect |
+| --- | --- |
+| `wioClose(io)` | Stop I/O immediately, discard queued writes, notify once and release the owned descriptor before returning. This also ends an existing drain. |
+| `wioCloseWithError(io, error)` | Record the nonzero error for the close callback and close immediately. |
+| `wioCloseAfterDrain(io)` | Allow healthy established TCP output to drain under one fixed deadline. This call can close immediately. |
+| `wClose(loop, fd)` | Close the owner or directly close a valid unregistered descriptor, even during teardown. Leave borrowed descriptors and a close already in progress alone. |
 
-A failed owner write that invokes the terminal callback returns
-`kWioWriteTerminal`. The caller must stop immediately. Read and connect
-registration can also retire the owner before returning an error.
-A successful write can run a write-completion callback inline. Suppress
-that callback while [draining a TCP queue](./adapters.mdx#tcp-adapter-write-accounting).
-Keep the registered callback and userdata valid through delivery. If Finish
-takes over first, detach the owner before flushing or releasing its state.
-After terminal close, setters allow clearing and reject new callbacks or
-userdata. Never offer a terminal socket to [detached linger](./adapters.mdx#tcp-socket-close-lingering).
-Repeated close and free requests coalesce. A callback can request its own
-free and still identify the original descriptor through return.
+A clean TCP EOF stops read interest and requests a drain. During a drain
+the socket stays open. The close timer marks this state internally.
+Writes from completion callbacks can join the queue, but neither a write
+nor a repeated drain request extends the deadline. A pending connect,
+confirmed peer write shutdown with detection enabled, hard error, expired
+deadline or refusal to arm the timer forces immediate close. Pending
+connect output is discarded even after immediate NIO success awaiting
+owner notification. Because `wioCloseAfterDrain()` may close the socket
+before returning, rely on the registered callback for notification.
 
-After notification the owner releases the descriptor once. On Windows the
-native close kind is captured at adoption, so sockets use `closesocket()` and
-CRT descriptors use `_close()` even if the logical type changed. The separate
-`io_slot` preserves table bookkeeping after release and never supplies an I/O
-descriptor. Close alone retains the wrapper for its loop. Free detaches its
-matching entry after descriptor release and defers recycling through pending
-dispatch and [outstanding native operations](../runtime/event-dispatch.mdx#iocp-operations).
-After control admission closes, `wClose()` still adopts an unregistered
-descriptor for cleanup. It also frees that temporary wrapper, because the
-loop's final sweep may already have passed the descriptor number.
+`wioSetCallBackClose()` registers one [inline close owner](../runtime/event-dispatch.mdx#wio-lifetime).
+The latest registration on a live socket replaces the previous one.
+Keep the context valid through notification or detach with `NULL` before
+taking over cleanup. A close can interrupt a read, write, timer or another
+socket's close callback. Inside the callback `wioIsClosed()` is true,
+`wioGetFD()` still identifies the descriptor and `wioExists()` sees
+the reservation. A nested close of this same socket does nothing.
+Setters allow clearing and reject new callbacks or userdata.
+The same timing applies to `wloopCreateTcpClient()`. Its close callback
+can run on a synchronous connect failure before the constructor returns.
+
+After notification the descriptor number can immediately belong to
+another socket. The loop retains no closed handle in its table. On Windows
+the native close kind is captured at adoption, so sockets use `closesocket()`
+and CRT descriptors use `_close()` even if the logical type changed.
+
+A failed owner write that closes the socket returns `kWioWriteTerminal`,
+even without a registered callback. Return immediately without inspecting
+the WIO or any owner state the callback could have destroyed. A zero
+pending count in the close callback can mean output was discarded.
+Read and connect registration can also retire the owner before returning
+an error.
+A successful write callback can close or transfer the socket inline.
+[TCP adapters](./adapters.mdx#tcp-adapter-write-accounting) detach all
+callbacks before relinquishing their socket.
 
 `wioCloseAsync()` and immediate NIO connect notifications record the
-descriptor-table slot and WIO ID. The originating loop resolves the same
-open generation at delivery. An asynchronous close refusal returns `-1` and
-leaves the caller responsible. Protect the original handle through submission.
+descriptor number and WIO ID. The originating loop resolves the same
+open generation at delivery. A stale event cannot act on a replacement
+or follow a transfer to another loop. An asynchronous close refusal,
+including on a detached handle, returns `-1` and leaves the caller
+responsible. Protect the original handle through submission.
 This API grants no [foreign socket access](../runtime/workers.mdx#io-ownership).
 
 `wWrite()`, `wSend()` and `wSendTo()` can run the write callback before returning.
 They return a handle only if the original loop still owns the same open WIO.
-If the callback closes, frees or transfers the socket, the helper can return
-`NULL` even after writing bytes. Callers must not retry a buffer on that basis.
+If the callback closes or transfers the socket, the helper can return
+`NULL` even after writing bytes. The buffer is consumed on every result,
+including adoption failure. Never retry that buffer.
 See `tests/unittests/net/event/wio_fd_test.c` and
 `tests/unittests/net/event/iocp_native_test.c` for ownership through write,
-accept, connect, timer and close callbacks. With `TcpAdapterCommon` enabled,
-`testAdapterWriteFailure()` also checks an IOCP drain that sends a prefix,
-fails on the next write and settles [active accounting](./adapters.mdx#tcp-adapter-write-accounting)
-during the terminal callback. A separate case detaches before the final flush.
+accept, connect, timer and close callbacks. `testConnectWithPreBoundSocket()`
+exercises queued ConnectEx output, including cancellation before delivery
+of a successful completion. `testAdapterWriteFailure()` checks IOCP failure
+with an attached owner and after detach, plus overflow while a write is
+already in progress.
 
 ### Private pipes and pending operations {#pending-operations}
 
 NIO splice reads move socket bytes into a wrapper's private pipe before invoking
 the callback. The wrapper contains neither a source pointer nor a source reference;
-its length reflects the actual transfer. Callbacks can request close or free
+its length reflects the actual transfer. Callbacks can close the socket
 before consuming the body. The pending dispatch still holds the WIO while it
 checks whether the write side of the same readiness event remains eligible.
 
@@ -127,32 +141,52 @@ This source-independent lifetime does not make pipe bytes ordinary pointer data:
 parsers and retaining transforms follow the [BufferStream representation contract](../reference/buffer-containers.mdx#bufferstream-representation-inspection-and-extraction-contracts).
 
 Pending-list membership lasts through the current callback and its exit
-boundary. Shutdown releases suppressed pending entries before destroying
-the WIO pool. The close FIFO independently holds a terminal socket even
-when its pending-list entry retires first.
-
-`pending` also prevents reuse of the allocation for a new descriptor. If the OS
-reuses an fd whose closed NIO is still pending, `wioGet()` retires that old object
-on its original loop and creates a fresh WIO for the new connection. The old
-pending entry never follows an accepted socket to another worker. A closed NIO
-whose pending dispatch has finished can still be reused in place.
+boundary. Shutdown releases suppressed entries before destroying the WIO
+pool. [Internal references](../runtime/event-dispatch.mdx#wio-lifetime)
+keep the old allocation alive even if the OS reuses its descriptor number
+for an accepted socket that immediately moves to another worker.
 
 ### Detach and transfer a descriptor {#descriptor-transfer}
 
-`wioDetach()` runs on the original owner thread. Stop read/write interest,
-let pending dispatch finish and disarm the WIO's timers before handoff. A
-heartbeat or timeout otherwise still belongs to the original loop. On native
-Windows IOCP, hand off the socket before it is associated with a completion
-port. SocketManager transfers freshly accepted sockets at this point.
+`wioDetach()` runs on the original owner thread. Finish queued writes,
+stop read/write interest, let pending dispatch finish and disarm the WIO's
+timers before handoff. A heartbeat or timeout otherwise still belongs to
+the original loop. On native Windows IOCP, hand off the socket before it
+is associated with a completion port.
 
-Detach clears the original table entry and sets `io_slot` to `-1` while keeping
-the descriptor open. The handoff owns the detached WIO. On delivery,
-`wioAttach()` installs the destination slot on its owner thread. SocketManager
-hands off a freshly accepted socket without a close callback. Cancellation
-can free that detached WIO without consulting the original descriptor table.
-With a registered close owner, attach before closing on the destination worker.
-Cancellation on the original worker restores its table reservation before
-requesting notification. A terminal socket cannot transfer.
+Clear any close callback with `wioSetCallBackClose(io, NULL)` before
+detaching. Detaching with a close callback is fatal because cancellation
+can run outside both workers. Install a new callback after `wioAttach()`.
+
+Transfer requires the sole reference. Detach clears the original table
+entry and marks the WIO detached while keeping the descriptor open.
+The handoff now owns that reference. Once the source publishes the
+handoff, it must stop using the handle. The destination can already be
+running before the accept callback returns. On delivery, `wioAttach()`
+installs the WIO in an empty slot on the destination worker.
+
+While detached, the exclusive holder can read `wioGetFD()` for diagnostics,
+attach on the destination worker or cancel with `wioClose()`. An attempted
+`wioCloseAsync()` returns `-1` and leaves the handoff with its holder.
+The WIO still points to the source loop. For example, setting a read
+timeout here would put the timer on the wrong worker.
+
+All other WIO operations require attachment, including calls through the
+shared `wevent*` accessors. Both Debug and Release abort on I/O, timer
+operations, setters (even clearing with `NULL`), and access to the loop,
+context, callbacks or addresses. The last-read and last-write timestamps
+also require the loop. Simple queries such as `wioGetError()` and
+`weventGetPriority()` assert attachment in Debug. These checks cannot
+detect a stale pointer after another worker has attached the socket.
+See `testDetachedAccess()` in `tests/unittests/net/event/wio_fd_test.c`.
+
+SocketManager hands off freshly accepted sockets. If delivery fails or
+TcpListener is stopping before attachment, the holder calls `wioClose()`
+directly. This releases the detached socket without attaching it to either
+loop. A terminal socket cannot transfer. See `testCanceledSocketHandoff()`
+and `testInvalidReferences()` in `tests/unittests/net/event/wio_fd_test.c`
+and the off-worker cancellation in
+`tests/unittests/devices/socket_manager/socket_manager_lifetime_test.c`.
 
 For c-ares and [Linux TUN and Capture](../packets/shutdown.mdx#linux-capture),
 the event layer borrows a descriptor with `wioGetBorrowed()`. The caller owns
@@ -161,11 +195,11 @@ returns a live, exclusive watcher or `NULL`. Even a failed nonblocking setup
 or raw loop destruction leaves the descriptor open. A competing `wioGet()`,
 `wioGetBorrowed()` or `wClose()` cannot take over a live watcher.
 
-`wioReleaseNoClose()` removes watcher interest, detaches the WIO's array slot and sets
-`fd` to `-1` without closing the external descriptor. The external owner remains
-responsible for closing it. Pending dispatch and native operations still hold
-the allocation. Release without close cannot take ownership away from an
-already draining or terminal socket. See `testBorrowedWatcher()` in
+`wioReleaseNoClose()` removes watcher interest, clears the table slot and
+releases the WIO without notifying or closing the external descriptor.
+The external owner remains responsible for closing it. Release without
+close cannot take ownership away from an already draining or terminal
+socket. See `testBorrowedWatcher()` in
 `tests/unittests/net/event/wio_fd_test.c`.
 
 ## SocketManager endpoints and selection {#socketmanager-endpoints-and-selection}

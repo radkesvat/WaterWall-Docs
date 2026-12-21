@@ -22,12 +22,17 @@ owns the callback stack, queued events and one loop wakeup.
 The traversal has one line and one direction. For a normal forward, the
 dispatcher first walks the private parent frames for the resolved receiver,
 even when the line has no pending work. A match anywhere forces FIFO
-delivery. The walk is bounded by the chain length. The active and live
-masks track protocol handling and participation. Depth includes cleanup
-holds. None of these fields identifies a running handler.
+delivery. The walk is bounded by the chain length. The active and attached
+masks track protocol handling and participation. The line's lifetime holds
+also cover cleanup and the initial hold of a raw or packet line. Only the
+worker's frame stack identifies running handlers.
 
-Each line has `size_t` counts for all pending entries and upstream events.
-An idle receiver on a line with no queued work needs no queue lookup.
+Each line has `size_t` counts for runnable entries and runnable upstream
+events. [Blocked deliveries](../part2-lines-and-callbacks.mdx#blocking-payload)
+share the line's directional allowances and backlog reference. Each gate
+is indexed by its receiver and direction on the line and belongs to the
+worker's shutdown inventory. An idle receiver on a line with no queued
+work or gates needs no queue lookup.
 With one entry the worker can compare it directly. With more, a worker
 index by line, receiving slot and direction tracks waiting events and
 pending Init. Never save a pointer to a table bucket across a call.
@@ -36,8 +41,8 @@ remain intact until delivery or cancellation.
 
 Reversals, calls to a different line including its first Init, and work
 behind a pending transition or an older delivery at the hop all queue.
-A normal upstream Finish also queues behind upstream work for other
-receivers on that line. A [captured wake](../part2-lines-and-callbacks.mdx#callback-boundary)
+A normal upstream Finish also queues behind runnable upstream work for
+other receivers on that line. A [captured wake](../part2-lines-and-callbacks.mdx#callback-boundary)
 includes all its messages, control and custom batches. A worker-message
 retry also finishes its batch before any queued reversal can run. The
 worker arms an owner-only exit hook on its exact loop. The hook consumes
@@ -49,25 +54,34 @@ On normal lines, [transparent forwarding](../part2-lines-and-callbacks.mdx#compl
 preserves every destination. Only [packet bypass](../part2-lines-and-callbacks.mdx#packet-line-bypass)
 can redirect queued work around a tunnel. A packet reply also retains
 its sender identity so the dispatcher can discard a reply whose sender
-has bypassed the packet line.
+has bypassed the packet line. When a packet relay bypasses itself, its
+last active callback finishes forwarding first. The dispatcher then
+moves that relay's waiting input behind its output and updates the
+affected entries in the worker's hop index. A later forward to the same
+receiver must wait behind them, even if another line drains in between.
+See `casePacketAndStop()` in `tests/unittests/net/tunnel_dispatch_test.c`.
 
 A [local close](../part2-lines-and-callbacks.mdx#managed-close) can run
 cleanup immediately. A [cross-line request](../part2-lines-and-callbacks.mdx#other-line-reentry)
 waits behind earlier submissions to the target line. Both block new
-independent work for that exact slot immediately. When
-`has_retiring_slots` is set, `lineCanStartWork()` checks the slot's
-status in the active frames and queued cleanup requests.
+independent work for that exact slot immediately. For an attached,
+enabled normal slot, `lineCanStartWork()` checks the active frames and
+queued cleanup requests. It can skip both checks when the line has no
+lifetime holds and no runnable entries. A running Finish or cleanup
+holds the line, and an ordered cleanup has a queue entry until it starts.
+Forced cleanup closes admission for the whole line.
 
 For a normal line with a [branch or merge](./topology.mdx#selected-edges),
-the dispatcher stores the path's endpoint and exceptional pairs in a
-worker-local table keyed by line. Reciprocal paths allocate no entries.
+the dispatcher stores the path's endpoint and first exceptional pair
+together in `line->selected_route`. A path that follows reciprocal
+`next` and `prev` links leaves this pointer null and allocates no route.
 Extending a selected path advances its endpoint even across an ordinary
 reciprocal hop. Each pair identifies the
 actual predecessor and successor independently of slot state. The bounded
 list has at most one edge per joined step and one pending choice, at most
 255 edges in a full chain. Forced cleanup follows those edges across
-retired gaps and handles the creator last. Logical death removes the
-line's entries before its initial reference is released. Stale queued
+retired gaps and handles the creator last. Logical death frees the
+line's route before its initial reference is released. Stale queued
 work keeps only the allocation alive.
 
 The worker tracks queued cleanup by line and tunnel, separately from
@@ -138,11 +152,25 @@ events are reserved for non-owning loop operations.
 
 ### Line-bound work {#line-handoff}
 
-The four `lineSchedule*Task*()` functions allow submission from any thread.
-The caller needs a reference **and** a gate or registry operation that prevents
-`lineDestroy()` until the scheduler acquires its own reference. Never queue a raw
-line pointer as a substitute for this contract. The tunnel must independently
-outlive execution or cancellation. A reference alone protects the allocation.
+Apply the [line reference contract](../part2-lines-and-callbacks.mdx#line-lifetime-refcount-and-alive)
+before publishing a line to another worker. A registry can keep a line
+allocated while its owner changes the attachment mask. A foreign sender
+uses `lineRetainAllocation()` while that protection holds. Leave
+`lineRef()`, `lineIsAlive()` and slot checks to the owner or a caller with
+exclusive access. This applies to Debug assertions too.
+
+The chain keeps each [worker packet line](../part4-packet-tunnels.mdx#what-a-packet-line-is)
+allocated through drain. Its hold count still changes during dispatch.
+In `ww/net/packet_affinity.c`, the first producer scheduling a destination
+FIFO takes one physical reference under the affinity mutex. The destination
+worker checks the receiving tunnel before delivery. Drain or cancellation
+releases the reference.
+
+The four `lineSchedule*Task*()` functions allow submission from any thread
+with a [synchronized live handle](./line-tasks.mdx#submission-precondition).
+Keep the line logically alive until the scheduler takes its reference.
+The worker's `control_mutex` protects message admission. The caller must
+separately protect the line and keep the tunnel through settlement.
 
 The following fragment runs inside that protected submission window, with
 pending ownership published before the call. The caller owns `buf` on entry
@@ -209,10 +237,12 @@ Cross-worker producers send the buffer, destination and supported adapter
 handle through the adapter's message interface. The owner resolves the WIO,
 sends and retires it. Cancellation can destroy a detached buffer but cannot
 access the WIO or owner pool. `wioClose()` does not dispatch a foreign caller.
-`wioCloseAsync()` requests deferred close on the owner loop without granting
-foreign access. [Terminal close](./event-dispatch.mdx#wio-lifetime)
-makes the socket unusable immediately. Keep its callback owner valid
-until notification or explicit detachment.
+`wioCloseAsync()` posts the loop, descriptor and WIO ID for owner-side
+resolution. The caller must guarantee the handle stays valid through
+submission. [Internal WIO references](./event-dispatch.mdx#wio-lifetime)
+are non-atomic. An [exclusive handoff](../protocols/sockets.mdx#descriptor-transfer)
+moves the sole reference. Keep the callback owner valid until inline
+notification or explicit detachment.
 
 Ordinary `<node>TunnelApi()` entry points run on an event worker and consume
 the request through `tunnelapiRecycleMessage()` or `tunnelapiUnsupportedMessage()`

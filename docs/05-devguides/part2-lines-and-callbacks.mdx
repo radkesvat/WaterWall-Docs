@@ -85,20 +85,45 @@ Trace the creator separately for each companion.
   normal UDP ingress. [PacketsToConnection](./packets/lwip.mdx#packetconnection-bridge-ownership)
   owns the inner normal lines it creates.
 
-## Line lifetime, references and `alive` {#line-lifetime-refcount-and-alive}
+## Line lifetime and references {#line-lifetime-refcount-and-alive}
 
-A normal line has one logical lifetime. Its allocation can survive that
-lifetime while other frames hold references. See `ww/net/line.h`.
+`lineIsAlive(line)` is true when `lifetime_holds` is nonzero or
+`lineHasParticipants(line)` finds an attached tunnel in any mask word.
+Each pool checkout starts with one logical hold, no attached tunnels and
+one physical reference. See `ww/net/line.h` and `ww/net/tunnel_dispatch.c`.
+
+- On the destination worker, `lineRegisterCreator()` attaches the normal
+  creator **before** consuming the initial hold. At rest an attached
+  participant is enough to keep the line alive. The creator remains the
+  route boundary even after its slot retires. Registration cannot repeat.
+- Delivery, local cleanup and forced cleanup each take a temporary hold.
+  The last participant can retire while an outer operation still needs
+  the line. The [last operation to return](#managed-close) then releases
+  the initial reference. Attaching or retiring a slot costs no reference.
+- A [worker packet line](./part4-packet-tunnels.mdx#what-a-packet-line-is)
+  keeps its initial hold for the chain. It has no attached participants.
+
+The worker owns the holds, masks, creator and mutable flags. Access is also
+valid during exclusive unpublished setup, synchronized teardown and final
+reclamation after acquisition. A reference alone gives no access to these
+fields on another thread, even in a Debug assertion.
 
 | Operation | Effect |
 | --- | --- |
-| `lineRef(line)` | Increment the atomic reference count and keep the allocation present. This grants no lock, worker affinity or access to retired state. |
-| `lineUnref(line)` | Drop one reference. Releasing a live line to zero is a fatal invariant failure. |
-| `lineDestroy(line)` | Runtime release after retirement, discard of an unpublished allocation or packet-line teardown. A flow handler never calls this. |
-| `lineIsAlive(line)` | Test logical life while the caller has valid access to the allocation. |
-| `lineCanStartWork(line, t)` | On the owner worker, check whether this tunnel may [start independent protocol work](#protecting-a-line-across-re-entrant-callbacks). A normal slot must be active, with no pending cleanup or received Finish, on a live line outside forced cleanup. Also check resource ownership and pressure. |
+| `lineRef(line)` | With owner or exclusive access, check logical life and take a physical reference. Referencing a dead line here is fatal in every build. |
+| `lineRetainAllocation(line)` | Increment only the atomic `refc` while the caller independently protects the allocation through the increment. A raw pointer is insufficient. This operation grants no work permission and cannot revive a line. |
+| `lineUnref(line)` | Drop exactly one physical reference. Only the [final releaser](#reclamation-across-workers) may reclaim storage. Releasing a live line to zero is fatal. |
+| `lineDestroy(line)` | Discard a raw allocation or release a packet line at chain teardown. Requires one hold, no creator and no participants. Consume that hold and release the initial reference. A flow handler never calls this. |
+| `lineCanStartWork(line, t)` | Check [independent work](#protecting-a-line-across-re-entrant-callbacks) on the owner worker. Forced cleanup bars all work. A registered normal line requires the exact attached, enabled slot with no pending cleanup or received Finish. Attachment proves life. Raw and packet lines require a hold, and a supplied packet target must be enabled. Also check resource ownership and pressure. |
 | `lineTunnelIsAttached(line, t)` | This participant still occupies its hop on a normal line. A transparent relay stays attached after its protocol state has been cleared. |
 | `tunnelIsTransparentForLine(t, line)` | The dispatcher forwards through this normal-line hop using the defaults. The tunnel has no remaining protocol work on this line. |
+
+For a [worker handoff](./runtime/workers.mdx#worker-handoff), take the
+physical reference while the registry lock or other lifetime guarantee
+still applies. Even under that lock the owner can change a different
+participant in the same word. Check admission and association on the
+destination worker. [Line task submission](./runtime/line-tasks.mdx#submission-precondition)
+also requires a live handle through acquisition.
 
 A test can hold an observation reference while inspecting a close that
 spans more than one callback. Here `cleanup` is the initiator's
@@ -125,18 +150,20 @@ return the allocation through the thread-safe shared pool. The shared master
 must outlive outstanding references. Chain teardown treats checked-out
 line-pool items as an ordering violation.
 
-Each acquire-release decrement publishes the releasing thread's teardown
-writes. The decrement that observes `1 -> 0` acquires the release sequence
-before reading `alive`, zeroed tunnel state, routing domains or credentials. Code that adds another
-direct reference-count decrement must preserve this release/acquire protocol.
-Do not rely on worker-message locks or an unrelated readiness flag to publish
-line state to a foreign final releaser.
+Each acquire-release decrement in `lineUnref()` publishes the releasing
+thread's teardown writes. A non-final release returns immediately. The
+thread that observes `1 → 0` acquires the settled state for reclamation.
+It checks logical death before inspecting cleared slots, routing domains
+or credentials. This works even when the owner closed the line on another
+worker and no message lock publishes its cleanup. See the raw and managed
+publication cases in `tests/unittests/net/worker/worker_teardown_cases.c`.
 
 Line reference counters use `atomic_u32_t` from
 `ww/libc/watomic.h`. Access published counters through its `atomic*U32*`
 helpers, including in tests. The generic atomic API uses pointer-sized storage
-on the Windows fallback and cannot operate on these 32-bit fields. Incrementing
-a zero or maximum reference count is a fatal invariant violation.
+on the Windows fallback and cannot operate on these 32-bit fields. Both
+retain paths share one relaxed increment. Incrementing a zero or maximum
+reference count or decrementing zero is fatal.
 
 ## The six flow callbacks {#the-six-flow-callbacks}
 
@@ -227,8 +254,8 @@ can invalidate the selected association, check its
 [local validity](#protecting-a-line-across-re-entrant-callbacks) before reuse.
 
 Pause/Resume defaults forward every notification, including duplicates. Dispatch
-does not store a paused bit, count holds, gate Payload, or infer a node's role from
-its chain position. An active node can use the Pause/Resume defaults while
+keeps [explicit receiver blocks](#blocking-payload) separate from producer
+pressure. A Pause alone never prevents Payload delivery. An active node can use the Pause/Resume defaults while
 still transforming payload. A node that maps lines or combines local and
 received pressure must keep its own handlers active.
 
@@ -255,11 +282,12 @@ For an eligible event the following rules apply in priority order.
 
 | Situation | What the dispatcher does |
 | --- | --- |
-| No traversal on the worker | Start immediately if the target line has no backlog. Otherwise queue behind it, including across a yield. |
+| Normal Payload with an explicit block or replay at its receiver | [Park the input in order](#blocking-payload). An earlier runnable submission can reach the block first. |
+| No traversal on the worker | Start immediately if the target line has no runnable backlog. Otherwise queue behind it, including across a yield. |
 | Different line during a traversal | Queue either direction, even the first Init on a fresh companion. |
 | Same line, opposite direction, or a call during cleanup | Queue eligible work. Cleanup cannot send on its own line. |
 | Normal receiver is the current slot or an active ancestor | Queue it, even with an empty FIFO. [Keep the entire payload](#busy-input-admission) until delivery or cancellation. |
-| Normal upstream Finish with earlier upstream work on this line | Keep Finish behind that work, including pending Init. |
+| Normal upstream Finish with earlier runnable upstream work on this line | Keep Finish behind that work, including pending Init. |
 | Receiver has a queued close or transition to transparent forwarding | Queue deliveries in both directions behind the request. |
 | Older work at this receiver in this direction | Queue behind the earlier deliveries. |
 | Same line and direction with the receiver otherwise idle | Continue inline. |
@@ -304,15 +332,15 @@ native completions on a pending WIO, every due item in an idle-table
 sweep and nested helpers. A separate top-level event in the same poll
 can see the result.
 
-At an eligible exit the owner processes a captured set of
-[socket cleanups](./runtime/event-dispatch.mdx#wio-lifetime), the available
-tunnel FIFO quantum, then ready [decisions](#waiting-for-feedback).
+At an eligible exit the owner processes the available tunnel FIFO quantum,
+then ready [decisions](#waiting-for-feedback).
 An earlier payload keeps its place ahead of an ordered Finish. Dispatch
 checks the receiver again and settles a stale payload or grant once.
-A delivery that loses its socket can retire its own slot immediately.
-The resulting Finish follows the same direction and queue rules as any
-other managed close. No callback polls the loop or drains either queue
-recursively.
+A [socket close callback](./runtime/event-dispatch.mdx#wio-lifetime)
+can retire its own slot inside the failing delivery. The descriptor can
+already be reused by the time a queued Finish runs. Finish follows the
+same direction and queue rules as any other managed close. No callback
+polls the loop or drains the FIFO recursively.
 
 Direct traversal, cleanup or a synchronous write outside a loop callback
 uses the end of the enclosing operation. Queued work can then run before
@@ -381,11 +409,12 @@ a progress signal. An independent pump may call
 `tunnelDispatchCanStartBatch(line)` inside an event callback before
 taking another item **and** before releasing the hold after its last
 write. It requires a live line outside abort, no active traversal or
-FIFO drive, no pending events on that line and a dispatcher still accepting
-work. A write can change those conditions. See
-[resolver replay](./protocols/dns.mdx#application-backlog).
-`tunnelDispatchHasFeedback(line)` only tests pending work on that line.
-Neither predicate grants slot or resource permission.
+FIFO drive, no runnable events on that line and a dispatcher still accepting
+work. A write can change those conditions.
+`tunnelDispatchHasFeedback(line)` tests only runnable work on that line.
+Both exclude [parked input](#blocking-payload). A decision that can make a
+receiver ready must be able to run while that input waits. Neither predicate
+grants slot or resource permission.
 
 For an in-tree decision without such a wake, use `tunnelAfterFeedback()` in
 `ww/net/tunnel.h`. Use `tunnelAfterLinkedFeedback()` for an operation
@@ -413,6 +442,30 @@ that needs both the primary and a companion line on this worker.
    release references without running user code. The owner still owes
    buffer, timer and resource cleanup.
 
+An independent producer that needs to know when its handoffs have drained
+can use `tunnelPayloadPending(line, upstream)` and `tunnelAfterPayload()`.
+They include parked deliveries, even empty ones. The decision waits for
+that direction to empty and for runnable feedback in both directions.
+`tunnelDeliveryPending(line, upstream)` checks both conditions together.
+For a handoff to a different normal line, use
+`tunnelAfterLinkedPayload(source, destination, upstream, ...)`. The source
+owns the decision. It waits for the destination direction and runnable
+feedback on both lines. Recheck the association before continuing.
+While a datagram reader has no selected backend, a null destination waits
+only for runnable source feedback. Waiting for the source's parked input
+could prevent the reader from selecting a replacement.
+For a receiver releasing its own hold use `tunnelAfterReceiverPayload()`.
+It waits only for that slot's parked input and the line's runnable feedback.
+For example, DNS can still have uploads held behind an HTTP CONNECT wait.
+CONNECT must be able to release DNS before those uploads reach the proxy.
+A middle writer can wait for the selected neighbor to open and drain
+with `tunnelAfterNextPayload()` while it holds its own input.
+`tunnelNextPayloadBlocked()` detects even an empty block. During a
+received Finish, an open receiver still draining older input can accept
+fitting final output behind it. A receiver that remains blocked or
+blocks again cannot. These delivery waits run independently of the ordered
+decision list. They have the same registration, cancellation and ownership rules.
+
 For example, TcpConnector drains buffered A and reports Est. The peer
 submits BC during Est. Keep the existing Pause while BC waits. If only B
 writes, release pressure once C completes. A close cancels the decision.
@@ -434,8 +487,11 @@ submits to itself queues behind Finish. B finishes the payload first,
 then retires on Finish. The stale Pause is discarded. See
 `caseQueuedFinish()` in `tests/unittests/net/tunnel_dispatch_test.c`.
 
-Upstream Finish also waits behind all older upstream work on the same
-normal line. Consider `A → B → C → D`. C has submitted Init for D. B sends
+Upstream Finish waits behind older runnable upstream work on the same
+normal line. At each receiver, the dispatcher delivers [parked input](#blocking-payload)
+that is ready before Finish and cancels any suffix still blocked.
+
+Consider `A → B → C → D`. C has submitted Init for D. B sends
 `x` through C and initiates close. If `D(Init), D(x)` are still queued,
 Finish must wait **at C**. An inline Finish
 would retire C before D could initialize. The queue becomes
@@ -451,28 +507,28 @@ See `caseFinishBehindInit()` and `caseDeferredPredecessor()` in
 Every normal participant implements [normal close](#managed-close).
 Use the [line roles below](#normal-line-support) to find the owner on each path.
 
-**Queue growth and yielding.** The worker's tunnel FIFO has no admission
-limit on records, payload bytes or retained storage. This holds for normal
-and packet lines, including Init, Finish, packet control events and
-[cleanup requests](#managed-close). A large backlog alone cannot close a
-line, drop a packet or reject a submission. Each entry owns its transferred
-buffer and any [routing snapshot](./runtime/routing-context.mdx#queued-datagrams).
-Memory use grows with outstanding work. Heap exhaustion follows the
-[fatal allocation policy](./part5-tunnel-anatomy.mdx#heap-allocation-failure).
+**Queue growth and yielding.** Apply the [normal Payload limits](#busy-input-admission)
+before enqueue. Control events and [cleanup requests](#managed-close)
+consume no payload allowance. Each queued datagram owns its
+[routing snapshot](./runtime/routing-context.mdx#queued-datagrams).
+The dispatcher adds no worker-wide or process-wide allowance. Size the
+deployment for concurrent lines, protocol queues and socket output.
+Heap exhaustion follows the [fatal allocation policy](./part5-tunnel-anatomy.mdx#heap-allocation-failure).
 
-All queued work for one line shares **one physical line reference**. The
-first event queued for that line takes it. The worker keeps it through
+Runnable and parked events on one line share **one physical line reference**.
+The first event queued for that line takes it. The worker keeps it through
 the last event's callback or cancellation, settlement and route cleanup.
 If that callback starts a new backlog on the same line, the first new
 entry takes a fresh reference. This keeps queue length independent of the
 line's reference counter and lets cleanup outlive logical death.
+A pending decision or replay wake holds its own reference.
 
-An eligible exit processes at most **64 queued events** and has a separate
-budget for [feedback decisions](#waiting-for-feedback). Queued events
+An eligible exit processes at most **64 queued events** and yields after
+the event that reaches **2 MiB of normal payload** in that turn.
+It has a separate budget of 64 [feedback decisions](#waiting-for-feedback). Queued events
 submitted by a decision use the remaining event budget. A socket failure
 during delivery can queue Finish for the affected line. A quiet line can
-still use its decision budget while another line has a yielded backlog
-or a socket awaits descriptor release.
+still use its decision budget while another line has a yielded backlog.
 
 A single [local wakeup](./runtime/line-tasks.mdx#owner-local-deferral)
 preserves a yielded suffix. The loop polls without sleeping. Other
@@ -482,7 +538,8 @@ backlogged line join behind the earlier deliveries. See
 `caseLargeBacklog()`, `casePacketAndStop()` and the `caseCallbackQuanta()`
 and `caseFeedbackAcrossClose()` tests in `tests/unittests/net/tunnel_dispatch_boundary.h`.
 
-During [worker drain](./part7-shutdown-and-signals.mdx#8-lines-during-drain),
+On [queue overflow](#busy-input-admission) or during
+[worker drain](./part7-shutdown-and-signals.mdx#8-lines-during-drain),
 the dispatcher can force cleanup of a normal line with undelivered work.
 It sets `aborting` to stop ordinary work, walks upstream from the creator,
 settles the remaining borrowers and then settles the creator if still attached.
@@ -500,7 +557,7 @@ the supplied buffer on **every** result.
 
 | Result | What is established |
 | --- | --- |
-| `kTunnelPayloadRefused` | No handoff. A stale sender, unavailable target, closed admission or declined inline commit can cause refusal. |
+| `kTunnelPayloadRefused` | No handoff. A stale sender, unavailable target, closed admission, queue overflow or declined inline commit can cause refusal. |
 | `kTunnelPayloadInline` | Eligibility and any final commit succeeded. The optional sticky marker is set immediately before entry. The receiver can close the line before the helper returns. |
 | `kTunnelPayloadQueued` | The FIFO owns the payload, applicable route and delivery obligation. The line stays allocated through settlement. The marker is set at enqueue. Entry can still be canceled. |
 
@@ -522,7 +579,92 @@ Neither event proves transmission on the wire. See `caseCheckedPayload()`
 in `tests/unittests/net/tunnel_dispatch_test.c` for ownership and ordering
 across a yield, including large and empty buffers.
 
+#### Blocking Payload delivery {#blocking-payload}
+
+Use a receiver block on a **normal line** when its next Payload must wait
+for an independent event. The block belongs to one slot and direction.
+The receiver operates it on the owning worker. The host supplies these
+helpers through `line_ops`, including for external nodes.
+
+| Direction | Hold input | Schedule release |
+| --- | --- | --- |
+| Toward next | `tunnelBlockUpstreamPayload(t, line)` | `tunnelUnblockUpstreamPayload(t, line)` |
+| Toward prev | `tunnelBlockDownstreamPayload(t, line)` | `tunnelUnblockDownstreamPayload(t, line)` |
+
+Block before calling out. Combine local reasons in the receiver and
+unblock when the last one clears. Repeating the operation is harmless.
+The opposite direction and control callbacks remain eligible. For
+[HTTP CONNECT](./protocols/http-proxy.mdx#client-pressure), the request
+goes to the next tunnel while uploads wait. The reply returns downstream
+and can release the uploads. Never block the bytes needed for readiness.
+Keep the existing connection, idle or protocol deadline and a terminal
+cleanup path. The dispatcher has no handshake timer.
+
+Dispatch checks before inline entry and again when a queued item reaches
+the front. The receiver takes ownership only at callback entry. Apply
+protocol validation, empty-input policy and activity updates there.
+Blocked bytes cannot refresh an idle timer. The worker parks the original
+records without polling. Unblock schedules one continuation. New arrivals
+follow older input, including during replay. Between handoffs, the worker
+services queued feedback and checks for another block or retirement.
+Use [separate producer pressure](#flow-control-roles-and-admission) to
+slow the source. The receiver can use a Pause from the next hop to
+block again. Wait for the last handoff's feedback before releasing the source.
+
+**Finish ends the exchange on this line.** Ready, bounded input toward
+the live side precedes Finish, even when replay has yet to start. If the
+receiver is still blocked or blocks again, cancel the undelivered suffix.
+For example, a ready receiver with A and B hands off A, B and then Finish.
+A new block after A cancels B. Never wait for new input, another handshake
+reply or Resume on a closing line. Retirement cancels parked input in both
+directions. A transparent handoff enables forwarding through the defaults.
+An [independent surviving connection](./part5-tunnel-anatomy.mdx#choosing-line-lifetimes)
+can keep its own accepted queue.
+
 #### Queued input and receiver limits {#busy-input-admission}
+
+All slots on **one normal line** share two inclusive checks per direction,
+identical across RAM profiles. Inline delivery uses no queue space.
+
+| Direction | Logical payload | Queue charge |
+| --- | ---: | ---: |
+| Upstream | 2 MiB | 8 MiB |
+| Downstream | 2 MiB | 8 MiB |
+
+Count runnable and parked input once. Use `sbufGetLength()` including
+framing, resident prefixes and splice bodies. Use [queue charge](./reference/buffer-budgets.mdx#payload-length-versus-retained-allocation-charge)
+for the allocation, including unused capacity and padding. A saved datagram
+also costs its dispatch record, route and owned names. Keep the whole
+datagram and its sender, even for an empty payload. Moving an entry between
+queues preserves the reservation. Entry or cancellation releases it once.
+A full upload still leaves room for a reply.
+
+A failed enqueue closes admission for the affected line immediately.
+After the active traversal returns the worker runs [forced cleanup](#receiver-state-and-yielding)
+through all attached participants, settles queued cleanup and cancels
+undelivered grants. No stream continues with a missing segment. A normal
+UDP peer can fail independently of its shared socket. At the [network edge](./protocols/adapters.mdx#udp-dispatch),
+drop fresh arrivals for a paused peer. A [worker packet line](./part4-packet-tunnels.mdx#what-a-packet-line-is)
+has no such gate or directional limit.
+
+For independent stream output, aim for `kTunnelPayloadHandoff` (1 MiB)
+of data plus framing. A larger wire message can span several handoffs.
+Two 1 MiB buffers fit exactly. Adding an eight-byte header to each makes
+the second exceed the allowance while the first waits. Check
+`tunnelPayloadFits(line, upstream, buf)` while still owning the buffer.
+This checks queue space without reserving it or transferring ownership.
+For a middle writer whose own input is parked, `tunnelNextPayloadFits()`
+also allows an immediate forward to the selected neighbor. This covers
+one hop. A later hop can still need queue space.
+Keep the suffix and [wait for delivery and feedback](#waiting-for-feedback)
+before the next handoff. A buffer too large for an empty queue needs
+smaller stream pieces or a right-sized allocation. Preserve datagrams.
+Bound the turn by bytes and entries even when all handoffs run inline,
+and schedule a continuation for a runnable suffix. A coalesced reader
+can check `tunnelPayloadShouldYield()` in `tunnel_admission.h`. It signals
+1 MiB of waiting data or half the storage allowance. This is an early
+yield point. Only the hard limits determine admission. See
+`tests/unittests/net/tunnel_dispatch_test.c` and the SpeedTest sender fixtures.
 
 When B forwards `x` to C and C submits `y` to the busy B, the dispatcher
 queues the whole buffer. B can finish `x` without inspecting or accounting
@@ -744,8 +886,9 @@ The decoder returns before touching its reader again.
 use `lineCanStartWork(line, t)` unless the caller already established that
 permission and nothing could change it. Check any independently detachable
 resource too. A WIO write can make its socket terminal before returning.
-An [inline terminal callback](./protocols/sockets.mdx#wio-descriptor-ownership)
-can destroy the caller's own slot. Propagate the stop result immediately.
+An [inline close callback](./protocols/sockets.mdx#wio-descriptor-ownership)
+can destroy the caller's own slot. On `kWioWriteTerminal` propagate the
+stop result without touching the old handle or slot.
 `lineGetState()` still returns the slot address after cleanup clears it.
 
 A resource lookup can suffice when every path that invalidates the
@@ -885,19 +1028,28 @@ instance all leave that route intact.
 
 ### Normal-line slot states {#normal-line-slots}
 
-`chain_index` selects a live bit in `live_tunnels_mask` and a protocol
-bit in `active_tunnels_mask`. Both masks belong to the line and survive
-destruction of a tunnel's protocol storage. See `ww/net/line_types.h`.
+`chain_index` selects an attachment bit in `attached_tunnels_mask` and
+a protocol bit in `active_tunnels_mask`. All 256 positions are available
+for tunnel slots. The masks survive destruction of a tunnel's protocol
+storage. See `ww/net/line_types.h`.
 
-| State | Live bit | Protocol enabled | What dispatch does |
+| State | Attached | Protocol enabled | What dispatch does |
 | --- | --- | --- | --- |
-| Uninitialized | 0 | 1 | Allow the creator registration or the first valid upstream Init. |
+| Fresh | 0 | 1 | Allow creator registration or the first valid upstream Init. |
 | Active | 1 | 1 | Invoke the registered handlers. |
 | Transparent | 1 | 0 | Forward through this hop with the default handlers. |
 | Retired | 0 | 0 | Stop Finish here. Discard stale work, including Init. |
 
-A raw allocation starts with all slots uninitialized, including on pool reuse.
-Creator registration activates the creator's slot. Use
+A new allocation lifetime starts with every slot fresh, including on pool
+reuse. Only creator registration and delivery of a valid upstream Init can
+attach a fresh slot. Enqueue leaves it fresh. Delivery rechecks that the
+immediate predecessor is attached. At the receiver, the attachment bit
+must be clear and the protocol bit set. An unset attachment bit alone
+could mean the slot has retired.
+
+Transparency clears only the protocol bit. Retirement clears both bits.
+Neither bit can be restored in the same lifetime, including by a context
+copy, a route change or another Init. Use
 `lineTunnelIsAttached(line, t)` to check participation and
 `lineCanStartWork(line, t)` for independent work. The latter also
 checks admission during cleanup. `tunnelIsActiveForLine(t, line)` reads
@@ -1007,8 +1159,8 @@ node can synchronously submit Payload, Est, Pause, Resume or Finish. Keep accept
 payloads ordered and bounded until their protocol can carry them. Preserve the
 required wire order, including control messages before application bodies, even
 when application data arrives from the Est callback. Pause is independent of the
-establishment signal. Adapters, exact-line endpoints, SpeedLimit and bandwidth-enabled UserController retain
-producer control. Ordinary middle-node scheduled output need not wait for Resume.
+establishment signal. An independent producer retains the unsent
+suffix until it has permission to continue.
 Follow the [protection rules for the caller](#protecting-a-line-across-re-entrant-callbacks).
 Never forward into a finished direction or on a logically dead line.
 
@@ -1091,7 +1243,7 @@ All roles must preserve FIFO, readiness, ownership, hard limits and lifetime.
 | --- | --- |
 | Transport adapter or exact-line head/tail | Handle repeated notifications idempotently, control new reads/emissions and independent drains, serialize writes and enforce local queue limits. |
 | Ordinary middle transform or parser | Relay every Pause/Resume unless originating local pressure, in which case combine both reasons. Transform admitted input under explicit bounds. |
-| Ordinary middle node with scheduled output | Combine local producer holds with received pressure. Due timers and ready backlogs may send without Resume, in FIFO and protocol order. |
+| Ordinary middle node with scheduled output | Combine local and received pressure. An independent backlog waits for permission and feedback from the previous handoff. Protocol control follows the rules for that protocol. |
 | Association or multiplexing boundary | Map exact lines and combine pressure reasons for the producers it controls. Being in the middle of a configured chain does not remove its endpoint responsibilities. |
 | SpeedLimit and bandwidth-enabled UserController | Gate ordinary output on rate and consumer pressure. During orderly stream Finish, hand already accepted output to the live side synchronously. UserController still applies its quota, and datagram backlog alone does not hold its producer. |
 
@@ -1110,7 +1262,8 @@ emitted state before outward callbacks. [Recheck permission](#protecting-a-line-
 before continuing if the call could change it.
 
 Preserving pressure does not guarantee an instantaneous stop. A receiver can
-receive both in-flight data and later scheduled output after requesting Pause.
+receive in-flight data, the rest of an admitted parser batch and required
+protocol control after requesting Pause.
 Except for the [PipeTunnel worker handoff](./protocols/pipe-tunnel.mdx#pipetunnel-worker-handoff), each
 buffering node must enforce its own limits, with bounded retention and closure
 or its documented datagram-drop policy on refusal. An adapter cannot bound
@@ -1145,17 +1298,18 @@ and FIFO position before invoking another node. Completing this batch can emit
 multiple Payload callbacks. These are expected to reach a receiver even after
 Pause propagated synchronously through the chain.
 
-Trojan and VLESS UDP decoders continue through complete datagrams after Pause.
-One carrier read can yield many datagrams. To share the worker with other
-lines, limit each parser turn and keep the remaining input in the protocol's charged
-queue. An owner-loop continuation resumes parsing in order, even if the
-receiver never sends Resume. Quiescence and retirement cancel the continuation.
-See [proxy startup](./protocols/proxy-startup.mdx) for the applicable limits.
+Trojan, VLESS and VMess decoders can complete already admitted datagrams
+through advisory Pause. A bounded turn can leave a suffix in the parser.
+Wait for the [previous delivery](#waiting-for-feedback) and recheck the
+association on the next turn. No additional application input is required.
+Quiescence and retirement cancel the continuation. See
+[proxy startup](./protocols/proxy-startup.mdx#coalesced-udp-input) and
+[VMess](./protocols/vmess.mdx) for protocol limits.
 
-Input submitted to a busy normal receiver keeps its own
-[FIFO position](#busy-input-admission) behind older input. An ordinary
-middle node may release ready work without Resume.
-Endpoint and explicit-limiter drains retain their flow control.
+Later input at a busy normal receiver keeps its own
+[FIFO position](#busy-input-admission). A separate scheduled backlog
+waits for Resume while paused. After the last write, settle outstanding
+feedback before releasing the producer.
 
 Finish, logical death, protocol rejection and hard-limit refusal are terminal.
 Stop immediately and release the untransferred remainder. Batch completion never
@@ -1324,14 +1478,19 @@ and recycles their payloads. Before paying for another slice of final output, a 
 check `tunnelNeighborIsAttached(self, line, upstream)`. This tests the
 actual selected neighbor, including a transparent relay. It gives no
 guarantee about subsequent transport delivery. A [resolver](./protocols/dns.mdx#application-backlog)
-can flush an accepted stream FIFO during Finish. It cannot wait for new
+can hand off ready stream data before Finish. It cannot wait for new
 credit or send back toward a finished side.
 
-The creator reference lasts through the last participant and the last
-active lifetime hold on this line. When both are gone the dispatcher marks the line
-dead and releases that reference. The dispatcher discards stale work
-before releasing the [shared FIFO reference](#directional-dispatch).
-Only the final reference returns memory to the pool. Owner-side task delivery
+When `leaveLine()` drops the last temporary hold on a normal line, it
+checks all attachment words. If none remain, the line has ended. The
+owner frees selected-route metadata and drops the initial physical
+reference exactly once, as its last access through that hold.
+
+For example, the creator can leave first and the final relay can retire
+on Finish while an Init for another receiver still waits in the FIFO.
+The [shared FIFO reference](#directional-dispatch) keeps the allocation
+available for discarding that Init. It cannot reopen the line. Only the
+final reference returns memory to the pool. Owner-side task delivery
 checks the task's own participant and reports the [cancellation reason](./runtime/line-tasks.mdx#exactly-one-terminal-outcome)
 when the task can no longer run. Forced cleanup during worker drain stops
 ordinary work on the entire line.

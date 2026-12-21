@@ -39,28 +39,27 @@ verify that the socket still belongs to the slot. Use
 Slot cleanup cancels the decision before clearing state.
 
 An attached TCP socket registers its slot with
-[`wioSetCallBackTerminal()`](./sockets.mdx#wio-descriptor-ownership).
+[`wioSetCallBackClose()`](./sockets.mdx#wio-descriptor-ownership).
 When the socket becomes terminal, the callback removes the idle item,
-detaches the WIO and requests [managed close](../part2-lines-and-callbacks.mdx#managed-close)
+clears the adapter callbacks and userdata, and requests [managed close](../part2-lines-and-callbacks.mdx#managed-close)
 immediately. A connect failure, failed read registration, fatal write,
 timeout or later backend failure all take this path. A clean EOF can
 still allow accepted output to drain before the socket becomes terminal.
 
-A write can therefore destroy the caller's slot before returning.
-`tcpAdapterWrite()` handles both direct writes and the FIFO. On
-`kWioWriteTerminal` it skips `awqAfterWrite()`. The destructor already
-settled the reservation and queued suffix. A refusal during quiescence
-can leave the socket open. In that case the queue remains blocked until
-owner cleanup. Both failures return `kAwqWriteFailed`. Propagate that
-result immediately without reading the slot, retrying the buffer or
-issuing another close. Stop on failed read registration too.
+Both adapters submit each buffer to `wioTryWriteTcp()`. The call consumes
+the buffer on every result. A write can destroy the caller's slot before
+returning `kWioWriteTerminal`. Return immediately without inspecting state.
+A quiescence refusal can leave the socket open for owner cleanup. Only
+`kWioWriteOverflow` requires the adapter to [initiate close](#tcp-adapter-write-accounting).
+Stop on failed read registration too.
 
-During Payload, the dispatcher queues reverse Finish. A close on an
-idle line can deliver Finish inline. Neither path waits for the loop to
-[release the descriptor](../runtime/event-dispatch.mdx#wio-lifetime).
+During Payload, the dispatcher queues reverse Finish. The socket can
+[release its descriptor](../runtime/event-dispatch.mdx#wio-lifetime)
+before that Finish runs. On an idle line, Finish can run inside the
+close callback while the descriptor is still reserved.
 Idle expiry, overflow and received Finish take over cleanup by detaching
-callbacks and userdata first. Flush remaining accepted output on received
-Finish and install detached linger only on a healthy transport.
+callbacks and userdata first. Only a healthy established transport can
+enter [detached linger](#tcp-socket-close-lingering).
 
 See `runDirectWriteFailureReentryCase()`, `runQueuedWriteFailureCase()`,
 `runSmallPartialWriteCase()` and `runTerminalSocketLoss()` in
@@ -99,34 +98,22 @@ with data until Resume. Neither backend may skip unread bytes to observe
 a later EOF. Resume uses `wioRead()` and restores normal delivery, including
 splice on eligible chains. See `tests/reverseserver_splice_integration.py`.
 
-TCP adapters attach their FIFO to a shared byte/charge budget and transfer popped
-entries to an active WIO reservation through `TcpAdapterCommon`. A direct partial
-write requests Pause immediately, even below the queued-input threshold. When
-already blocked, admitted input requests Pause when either the logical-byte or
-independent capacity-charge watermark is reached, counting the FIFO and active WIO
-reservation together.
-The capacity watermark allows a small connecting payload in an ordinary read buffer
-without immediately pausing solely for that buffer's capacity. Both paths publish
-the latch before callback dispatch; resumed FIFO draining does not invent another
-Pause. Empty retained buffers still
-consume charge.
+A short direct write requests Pause immediately. Input arriving while the
+socket connects or an earlier write waits requests Pause at 4 KiB pending
+or 1 MiB of [storage charge](#tcp-adapter-write-accounting). This lets a
+small connecting payload occupy an ordinary read buffer. Before sending
+Pause, `tcpAdapterPauseWrite()` registers the write callback. While attached,
+that registration records the outstanding Pause.
 
-FIFO exhaustion marks writes unblocked without consuming the Resume latch.
-TcpConnector drains connecting output before Est. A blocked write still
-permits Est. A failed drain or terminal socket suppresses it. Est can
-produce a partial reply or Finish in the FIFO. Keep the existing Pause
-until that feedback settles. Both adapters coalesce write completions
-with their pending decision and verify that the socket is live, WIO has
-no outstanding bytes and the FIFO is unblocked. `awqTakeResume()` clears
-the latch before dispatching one Resume. If another write blocked, its
-completion gets the next opportunity. See `runCompletionBeforeReply()`,
+WIO starts pending writes before reporting connect success. A pending
+write permits Est. An immediate write failure suppresses Est. Keep the
+Pause through Est and queued feedback, including a reply that can start
+another write or close the line. On completion, both adapters use
+`tunnelAfterFeedback()` to coalesce the decision. `tcpAdapterResumeWrite()`
+clears the registration before sending one Resume if output is still
+empty. A later write completion gets another opportunity if needed.
+Detaching cancels any pending decision. See `runCompletionBeforeReply()`,
 `runEstReplyCase()` and `runAcceptedInitPauseCase()` in the TCP fixture.
-
-TcpListener owns its normal line and TcpConnector borrows it. Both hand accepted writes to WIO
-and retire their line state on Finish. On Linux, healthy established ordinary
-sockets use [detached linger](#tcp-socket-close-lingering)
-by default. Fallback sockets require a confirmed peer write shutdown.
-Terminal flushing emits no Resume and leaves no budget pointer in WIO.
 
 UdpConnector's embedded DomainResolver owns the initialization backlog. Once
 UdpConnector accepts packets, its per-destination DNS queues share one line
@@ -138,49 +125,53 @@ owns datagrams waiting for Init or Est separately.
 
 ## TCP adapter write accounting {#tcp-adapter-write-accounting}
 
-`TcpAdapterCommon/adapter_write_queue.h` in `tunnels/Internals/TcpAdapterCommon/`
-owns the TCP adapters' FIFO, shared budget, active reservation and
-pressure-notification latches.
-Initialize `adapter_write_queue_t` at its final stable address on the owning
-event worker; never copy it while the FIFO or reservation borrows its budget.
-The helper has no socket I/O, line access or callbacks. Buffer recycling can
-still discard private splice bodies. Callers supply the owning worker's pool.
+The socket owns one FIFO in `ww/event/wevent.c`. The adapters own the
+[pressure signals](#transport-pressure). Writes while connecting, queued
+writes and the active write share one fixed budget per socket. WIO admits
+the entire buffer before attempting a send. It accepts an exact fit at
+16 MiB of pending bytes and 16 MiB of [queue charge](../reference/buffer-budgets.mdx).
+After a short write the unsent bytes already fit in that budget, so WIO
+queues the remainder without a second limit check. An empty adapter write
+passes the same admission checks, then releases its charge immediately
+without sending or notifying.
 
-The combined FIFO and active reservation enforce `kAwqMaxRetained` independently
-for logical bytes and canonical queue-capacity charge.
-`awqAdmit()` consumes and clears its buffer argument except for `kAwqWriteNow`,
-which leaves the exact buffer caller-owned with its cost reserved for WIO.
-Refusal recycles the input once. Direct empty input undergoes admission before
-release and recycling without a socket write; blocked empty input stays queued
-and charged. Neither path treats emptiness as permission to bypass admission.
+`wioGetWriteBufSize()` reports pending bytes on a live socket. A partial
+write reduces that count by actual progress. `wioGetWriteCharge()` includes
+each buffer's original charge until WIO releases it. This covers a splice
+prefix and body, as well as a native [IOCP send](../runtime/event-dispatch.mdx#iocp-operations)
+that can outlive terminal close. Transferring a buffer from the FIFO to
+the active operation needs no second admission.
 
-After transfer, WIO owns the buffer independently. `awqRefreshPending()` reduces
-logical bytes using WIO's pending-byte count, never by reading the transferred
-buffer. The original capacity charge remains until a completed write
-or terminal cleanup. `awqNextToWrite()` transfers FIFO accounting into that active
-reservation without admitting or charging it again; empty entries are recycled.
-During a FIFO drain, suppress WIO's synchronous write-completion callback.
-Stop at the first blocked or failed write. Restore the callback only for
-a blocked write. On failure keep the active reservation and unsubmitted
-FIFO suffix until the slot destructor settles both. A [terminal failure](#tcp-dispatch)
-runs that destructor before the write returns. No failure path issues Resume.
-Pressure ordering belongs to the
-[adapter flow contract](../part2-lines-and-callbacks.mdx#flow-control-roles-and-admission).
+The socket stores `wio_write_t` entries by value in an STC deque. Each
+entry keeps the buffer pointer and its original charge because a splice
+buffer's capacity can shrink as bytes leave the pipe. A write callback
+can append enough entries to move the deque's storage. Copy the entry
+before calling out and never keep a pointer to a queue slot across a
+callback. See `testWrappedGrowth()` in the TCP write queue fixture below.
 
-Terminal flushing uses `awqPopForFinish()` only after node-side callback
-detachment. Each popped entry releases its FIFO cost before transfer to WIO;
-this path creates no active reservation and never requests Resume. `awqDestroy()`
-recycles remaining FIFO ownership and settles active accounting, without touching
-the active buffer. WIO may finish flushing after line-state destruction and
-retains no pointer to the component or its budget. The adapter follows the
-[TCP close policy](#tcp-socket-close-lingering) even when reads are paused.
+On `kWioWriteOverflow` WIO discards the refused buffer and all writes
+that have yet to start. The adapter calls `tcpAdapterDetach()`, then
+`wioCloseAfterDrain()` and initiates managed close. Only a started write can
+still drain on an established socket. A terminal error stops all output. See
+`tests/unittests/tunnels/tcp/tcp_write_queue_test.c` and
+`runActiveWriteChargeCase()` in `tcp_adapter_pause_close_test.c`.
 
 ## Adapter flushing {#adapters-flush-on-their-own}
 
-When `TcpConnector` or `TcpListener` receives Finish, it may flush queued
-bytes before closing its socket. A middle tunnel receiving Finish sends
-its final bytes in the incoming direction, clears its state and forwards
-Finish. The adapter owns the socket drain.
+Finish ends the exchange on that line. A middle tunnel submits ready
+final bytes toward the live side before forwarding Finish. The TCP
+adapter clears its callbacks and userdata with `tcpAdapterDetach()` and
+retires its slot immediately. The WIO stays attached to the worker for
+draining and linger. Reserve [`wioDetach()`](./sockets.mdx#descriptor-transfer)
+for transferring a socket between workers.
+
+- If still connecting, cancel the dial and discard all accepted bytes.
+  Even a successful connect waiting for owner notification must never
+  send those bytes. See `runCloseLingerPendingConnectCase()`.
+- On a healthy established socket, [`wioCloseAfterDrain()`](./sockets.mdx#wio-descriptor-ownership)
+  drains accepted writes in order under a fixed deadline. [Linger](#tcp-socket-close-lingering)
+  can also discard late input. Neither path pulls more tunnel data,
+  emits Resume or depends on the retired line.
 
 ## TCP socket close lingering {#tcp-socket-close-lingering}
 
@@ -217,9 +208,10 @@ shutdown. `TcpListener` supplies no byte cap.
 VPN connector, `1048576` selects a 1 MiB per-socket budget; transport-carrier
 connectors can retain time-only cleanup with `0`.
 
-Ordinary TCP close uses WIO, which can flush accepted writes. Bounded linger is
-available on Linux. Other platforms accept the setting and use ordinary close.
-A pending connect, socket EOF or error stays on its existing close path. After
+Ordinary TCP Finish uses `wioCloseAfterDrain()` to flush accepted writes.
+Bounded linger is available on Linux. Other platforms accept the setting
+and use the ordinary drain path.
+An unfinished connect, socket EOF or error cannot start linger. After
 backend EOF, a still-live client-facing socket applies the table independently.
 
 ### Fallback diagnostics and socket detachment {#linger-detachment}
@@ -235,9 +227,8 @@ Call `lineClearPeerWriteShutdown(line)` when retiring the fallback branch
 before reusing the line for another branch. The marker records the observed
 shutdown independently of fallback mode and the adapter's ordinary close policy.
 
-The adapter detaches callbacks from line state and hands accepted writes to WIO
-before offering the socket to `Internals/TcpAdapterCommon`. On `Finish`
-both retire local state. The [dispatcher](../part2-lines-and-callbacks.mdx#managed-close) releases
+The adapter detaches callbacks and userdata before offering the socket to
+`Internals/TcpAdapterCommon`. Both adapters retire local state on `Finish`. The [dispatcher](../part2-lines-and-callbacks.mdx#managed-close) releases
 the creator reference. The detached drain holds no line reference and discards late
 input locally without tunnel callbacks. It gives accepted writes up to
 `WIO_DEFAULT_CLOSE_TIMEOUT` (60 seconds) to flush. If the queue drains in time
@@ -270,10 +261,11 @@ on Finish according to the node setting and fallback policy. The context holds
 the socket, the adapter's owner-worker idle table and its deadline state. Do not
 start it after adapter stop or loop quiescence. The idle-table item
 keeps an accepted socket in the adapter's shutdown inventory. Expiry and
-worker Stop detach the item and clear the table link before requesting
-`wioFree()`. A discard read can also request free. In either case keep
-the context alive until the socket close callback removes any remaining
-item and frees the context once.
+worker Stop detach the item and clear the table link before calling
+`wioClose()`. A discard read can also close the socket. In either case
+`onLingerClose()` removes any remaining item and frees the context inline.
+Return without reading the socket or context again. See
+`runCloseLingerDeadlineCase()` in `tcp_adapter_pause_close_test.c`.
 
 ## TCP adapter idle deadlines {#tcp-adapter-idle-deadlines}
 
@@ -344,15 +336,17 @@ one whole message. Preserve it across the queue, the write and the reply.
 
 Shared UDP sockets continue to serve other peers while one line waits for
 feedback. If listener Init, connector Est or earlier delivery can still
-produce a Pause or Finish, retain whole datagrams in arrival order with
+produce a Pause or Finish, or an earlier datagram is parked in this
+direction, retain whole datagrams in arrival order with
 independent route snapshots. The per-line receive queue exists only while
 needed. It uses the [default backlog limits](../reference/protocol-buffers.mdx#default-backlog)
 of 2 MiB of payload and 8 MiB of queue charge, including the packet
 records and copied names. Drop the new datagram if either limit would
 be exceeded. On each feedback decision deliver one datagram with its own
 route, then wait for its consequences before the next. The receiver's
-limits apply at delivery. Pause discards held input even if a Resume is
-already queued. Socket loss, Finish and owner drain cancel the wait and
+limits apply at delivery. Pause discards locally held input even if a
+Resume is already queued. Earlier datagrams admitted by the dispatcher
+stay in flight. Socket loss, Finish and owner drain cancel the wait and
 recycle every remaining buffer. See `testReceiveEstFeedback()` and
 `testPacketDnsPressureFeedback()` in the UdpConnector fixture.
 

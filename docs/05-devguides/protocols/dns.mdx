@@ -351,103 +351,66 @@ points request both families.
 
 ### Application backlog and transparent forwarding {#application-backlog}
 
-The resolver keeps one authoritative upstream backlog through next Init. It
-enters Open before forwarding Init so it can accept downstream Est and replies
-when the dispatcher delivers them. Apply the 2 MiB logical and 2 MiB
-charge limits when the resolver retains input in its own queue. Even an
-empty buffer consumes charge. Only per-datagram capture adds a local route
-cost. A fixed peer uses its prepared endpoint.
+Record the application transport after the prepare hook, before next Init
+can change the line's destination. Preserve a flexible offer for its
+downstream selector. Remember receiver Pause from the source during DNS
+and forward the outstanding signal after Init. A lookup failure closes
+only the initialized path. DNS service retries and deadlines continue
+independently of application pressure.
 
-When next Init runs inside the resolver's flow callback, later input to
-the resolver waits in the [worker FIFO](../part2-lines-and-callbacks.mdx#busy-input-admission).
-After Init, `tunnelPayloadWaiting()` tells the resolver whether such input
-is waiting. Keep the source hold until these deliveries reach the resolver
-queue and transport feedback settles.
+**Normal line with an exact TCP offer.** A lookup starts a source hold
+and [blocks upstream Payload](../part2-lines-and-callbacks.mdx#blocking-payload)
+at the resolver. The [dispatcher budget](../part2-lines-and-callbacks.mdx#busy-input-admission)
+covers the entire line in each direction. A literal or cached IP normally
+needs no hold. A payload submitted to the busy resolver during immediate
+next Init still waits for delivery and feedback.
 
-An independent DNS completion or replay wake can call Init at a fresh
-dispatch boundary. Keep `init_dispatching` through the call so incoming
-bytes join the resolver queue directly and cannot overtake the backlog.
-Drain that queue subject to next-side Pause. When DNS completes inside a
-loop callback, a reverse Est submitted during Init waits until the callback
-returns. Keep the FIFO and the source hold through that feedback. The
-`resolveFromLoop` case in `domainresolver_flow_test.c` also forces a yield
-while delivering pressure from the first replayed write.
+A DNS answer, including a synchronous cache hit, requests
+`openResolvedStream()` with [`tunnelAfterFeedback()`](../part2-lines-and-callbacks.mdx#waiting-for-feedback).
+That decision waits for runnable work while parked uploads stay in place.
+Next Init can then consume the prepared settings before the resolver
+releases them. A source Finish that wins this race cancels the decision
+and the uploads. A previous tunnel may still have its own startup hold.
 
-The local DNS/backlog hold combines with next-side pressure before
-notifying prev. Upstream receive pressure is remembered during DNS and forwarded
-to next once Init starts. Failures before next Init finish only prev; internal
-failures after it starts finish both initialized sides. After the prepare hook, record
-the application transport before any next Init can change the routing metadata.
-A normal line with an exact TCP offer drains accepted FIFO deliveries to the
-live receiver on source Finish **after next Init has returned**, even under
-advisory Pause. A Finish delivered during independent Init cancels the backlog. An
-unresolved choice, UDP, invalid markers and worker packet lines cancel the
-backlog. Preserve the live offer for the actual selector and clear local state
-before propagating Finish.
+`tunnelStartupOpen()` in `ww/net/tunnel_startup.h` releases uploads in order
+once next Init returns and the consumer permits delivery. Each new Pause
+during replay blocks the next upload. The decision waits for this slot's
+input and the feedback from the last write. Source Finish follows ready
+uploads and cancels work still blocked on DNS or transport pressure.
+No Resume goes back to a finished source.
 
-On the [TCP path](./adapters.mdx#tcp-dispatch), a downstream Resume can
-make the FIFO ready while an upstream write would still be deferred.
-Enqueuing the whole FIFO then would hide fresh Pause feedback from the first
-write. Keep the source hold and schedule one slot-owned `wloopDefer()` wakeup.
-Recheck admission and pressure on that turn. Use
-`tunnelDispatchCanStartBatch(line)` before popping each write and **again
-before clearing the local hold when the FIFO is empty**.
+**Datagrams, flexible offers and packet lines.** A paused UDP listener drops
+new arrivals. Pausing in Init could lose the very datagram that created the
+line. Keep a separate application FIFO with first-input pressure, preserving
+[mutable routes](#datagram-snapshots) until each handoff. Allocate backing
+storage on demand. Retain at most 2 MiB of logical bytes and 2 MiB of
+[queue charge](../part3-buffers-and-padding.mdx#choosing-the-right-buffer-quantity),
+including empty buffers and required snapshot storage. A normal line still
+has its separate dispatcher limits. The worker packet line stays chain-owned.
 
-For example, another line can leave a dispatcher wakeup pending. The
-resolver can hand its only buffer to a connecting TcpConnector immediately,
-while the connector's Pause waits for that wakeup. An early Resume can
-restart TcpListener reads for a whole worker turn. Keep the resolver
-protocol active and retain `pending_source_hold` while feedback waits. Reuse
-the same wakeup if another turn is needed. In-flight input joins the
-bounded FIFO during this wait. Once feedback settles, release the local
-hold. A received Pause keeps the source paused through the transition
-until the connector sends Resume. See `checkDelayedFeedback()` in
-`tests/unittests/tunnels/domainresolver/domainresolver_flow_test.c` and
-`checkDirectionalReplay()` in
+`domainresolverDrainPending()` keeps this FIFO through independent Init and
+consumer feedback. It honors Pause, checks `tunnelDispatchCanStartBatch()`
+before each write and the final release, and yields at 64 entries or 1 MiB
+without splitting a datagram. If a normal next receiver blocks, leave the
+payload and any per-datagram route together until that receiver reopens.
+The connector borrows that route only for an immediate handoff.
+The [owner wake](../runtime/line-tasks.mdx#owner-local-deferral)
+also protects preparation when Init must wait for earlier work. A direct
+handoff can retire the resolver during the call. Recheck slot permission
+before continuing. Finish cancels the remaining private FIFO.
+
+**After startup.** Once next Init has consumed its settings and local pressure
+has cleared, request [transparent forwarding](../part2-lines-and-callbacks.mdx#completing-protocol-work)
+on the normal application line. A consumer Pause can remain in effect.
+`domainresolverLinestateDestroy()` cancels decisions and wakes, calls the
+preparation destructor and clears the whole aligned reservation. An owned
+DNS transport keeps its separate association. The worker packet line keeps
+the resolver active and forwards Finish only on its initialized path.
+
+See the delayed Init, late Pause, exact-limit and Finish cases in
+`tests/unittests/tunnels/domainresolver/domainresolver_flow_test.c`, the UDP
+route fixture in the same directory and `checkDirectionalReplay()` in
 `tests/unittests/tunnels/tcp/tcp_adapter_pause_close_test.c`.
-
-A flow frame protects its own slot. DNS delivery holds a physical
-reference and checks `lineCanStartWork(line, t)` before invoking the resolver.
-The replay wakeup takes a reference for its drain because it can start a
-fresh traversal. Same-direction input can still reenter an idle resolver
-and exceed its admission budget. A new Pause can win before the wakeup.
-Refusal closes the path.
-Slot destruction cancels the wakeup. Source Finish hands eligible bytes to
-the live connector during the terminal traversal without waiting for a wakeup.
-
-The same wakeup protects prepared settings when a DNS answer arrives
-before older dispatch work has drained. `openResolvedPath()` keeps the
-resolver in Resolving until a fresh turn can run the next Init inline.
-Clearing the settings after a helper merely queued Init would prevent
-the consumer from reading them. A source Finish that wins this race
-cancels the wakeup and releases the settings once.
-See the backlogged and canceled Init cases in
-`tests/unittests/tunnels/domainresolver/domainresolver_flow_test.c`.
-
-On a normal application line `domainresolverDrainPending()` requests
-[transparent forwarding](../part2-lines-and-callbacks.mdx#completing-protocol-work)
-after next Init has run, the FIFO is empty, the local hold is clear and
-the pressure notifications match on each side. Either side can still
-be paused. The resolver submits `domainresolverLinestateDestroy` as the
-cleanup callback. It cancels the replay wakeup, releases retained buffers,
-runs any preparation destructor and clears the entire reservation.
-Preparation consumers must copy anything they need later during next Init.
-
-The resolver remains attached. The dispatcher forwards all subsequent
-deliveries through that hop, including the final Finish, without calling
-resolver code again. Treat opening and draining as the caller's final
-operation on resolver state. A DNS completion or replay wake can lose that
-state during an outward call. For example, releasing the source hold with
-Resume can cause another drain to complete the handoff before the first
-drain resumes. Check `lineCanStartWork(line, t)` before continuing in
-these independent callers. Worker packet lines keep the protocol active.
-Normal lines in a packet-containing chain remain eligible for the transition.
-
-Ordinary and splice application buffers share these two limits. Empty entries
-consume queue charge. There is no separate 1,024-entry application cap.
-The [queue charge](../part3-buffers-and-padding.mdx#choosing-the-right-buffer-quantity)
-uses logical capacity for splice buffers. It differs from the wrapper's
-userspace allocation charge.
 
 ## DomainResolver DNS transport retention {#domainresolver-dns-transport-retention}
 
@@ -476,8 +439,11 @@ Queued buffers are owned, remain FIFO-ordered across partial TCP reads, and
 settle on receive or socket/channel closure. Readiness is deferred until the
 enclosing c-ares operation returns. Repeated notifications preserve the earliest
 pending processing deadline. Continuing traffic must not postpone already-ready
-responses. Before admitting the first write, `dnsTransportAdmitAfterInit()`
-waits for queued Init, its pressure feedback and any resulting Finish.
+responses. Before admitting the first write, `dnsTransportSettleWrite()` waits for
+queued Init and resulting feedback. After each submitted chunk or datagram,
+suspend further writes while delivery or feedback is outstanding. One
+[delivery decision](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+rechecks admission and wakes c-ares. Detachment cancels it.
 A virtual socket keeps its prepared endpoint until delivery or cancellation. Handles are never reused, so old readiness cannot address a later
 connection. A write blocked by downstream pressure is retried after Resume even
 when c-ares has cleared its UDP write interest; that retry does not wait for a DNS
@@ -485,7 +451,7 @@ timeout or a new query. The retry stops while pressure remains and clears its
 pending state when the send progresses or fails.
 
 Hard-limit refusal diagnostics use the DNS logger. DomainResolver reports
-application-retention and incoming DNS transport closures at `ERROR`. Socket-open
+private application FIFO and incoming DNS transport closures at `ERROR`. Socket-open
 and outgoing DNS send refusals use `WARN`. Messages identify the node, worker,
 destination or known DNS peer, reason, current and incoming usage, limit and action. Limiters are
 independent per node, worker and refusal reason: the first failure reports

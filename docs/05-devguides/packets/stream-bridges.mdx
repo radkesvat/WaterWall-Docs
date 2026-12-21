@@ -46,18 +46,33 @@ See `testLastPacketFeedback` in
 
 ## StreamToPackets return carriers {#return-carriers}
 
-`StreamToPackets` detaches the old source's stream entries and takes one
-reference per evicted line under the registry lock. A stream owner may finish
-its detached line before the eviction post. An accepted post transfers the
-reference to the task or its cancellation callback. On refusal the caller keeps
-it through recovery. Delivery skips an already-finished line. Return writes
-retain the selected stream identity and generation, so old writes cannot follow
-a later stream from the same IP.
+In `tunnels/StreamToPackets/common/ownership.c`, Finish needs the
+`lines_lock` write lock to unregister a carrier. The creator can already
+be clearing its own bit in the same word as the bridge. A foreign worker
+must use [`lineRetainAllocation()`](../part2-lines-and-callbacks.mdx#line-lifetime-refcount-and-alive)
+under the registry lock without querying logical life.
+
+- `streamtopacketsSelectReturnLine()` holds the read lock while retaining
+  the winner and copying its worker ID, line ID and source generation.
+  On the carrier's worker, `streamtopacketsDeliverSelectedWrite()` checks
+  slot admission, identity, generation and pressure for both direct and
+  posted writes. An old write cannot reach a new stream from the same IP.
+  The caller releases the reference after direct delivery or transfers it
+  with the buffer to the worker message for delivery or cancellation.
+- During takeover, `streamtopacketsDetachForeignSourceLocked()` unlinks
+  and retains each evicted line under the write lock. Publish the new
+  generation and unlock before posting closes. The stream can finish
+  before the post. On the owner, `tunnelCloseFrom()` ignores an already
+  retired slot. An accepted message releases its reference on delivery
+  or cancellation. On refusal the caller keeps it through recovery.
 
 The selected carrier's slot fixes the UDP return route at Init. No foreign
 worker reads the live line context. A Pong uses the route of its triggering
 read. Same-worker and posted returns both wait behind earlier writes on
-that carrier. Its FIFO has the [default backlog limits](../reference/protocol-buffers.mdx#default-backlog).
+that carrier. While its receiver blocks, the FIFO keeps the selected
+returns and the parser keeps the Ping that needs a Pong. Both wait for
+the receiver to open and for earlier handoffs and feedback to settle
+before rechecking the generation. The FIFO has the [default backlog limits](../reference/protocol-buffers.mdx#default-backlog).
 Refused packets are dropped. Sending a Pong across Pause does not reopen
 normal return admission.
 
@@ -85,8 +100,14 @@ normal stream line and preserves the worker packet line for its replacement.
 After creating a live, unpaused stream line, `PacketsToStream` sends packet-side
 Resume so a Pause from an earlier carrier cannot strand the packet producer.
 Submit the triggering packet or heartbeat after Init without waiting for Est.
+The carrier belongs to another line. A burst of packets can fill its
+queue before it gets a turn. At the dispatcher's early yield point
+(`tunnelPayloadShouldYield()`), send Pause on the packet line and keep
+the ordinary packet drop policy until the carrier drains. A Pause from
+the carrier cancels the local release until the matching Resume.
 Use one [linked feedback decision](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
-for the carrier and its worker packet line. Est on the packet line can lead
+for the carrier and its worker packet line. A packet parked on the carrier
+still holds packet-side Resume. Est on the packet line can lead
 to another write after the carrier's own queue has emptied. The decision also
 handles an ordinary Resume. Keep an existing hold published until it runs.
 Pause, carrier detach and shutdown cancel the pending release.
@@ -94,9 +115,11 @@ Pause, carrier detach and shutdown cancel the pending release.
 A downstream Finish must target the attached normal stream. It clears the
 association and queues replacement in the same worker FIFO as packet deliveries.
 Local expiry supplies the same detach and replacement work to
-`tunnelCloseFrom()`. The dispatcher releases the creator after all participants
-retire. A pending Init keeps the new carrier attached, so first bytes can follow
-it in order. A Pause or rejection beyond the first dispatch turn still prevents
+`tunnelCloseFrom()`. The dispatcher releases the initial reference after
+the last participant and lifetime hold are gone. On the new carrier the
+creator is attached before it submits Init. The next slot attaches only
+at delivery, so keep its preparation valid while first bytes queue behind
+Init. A Pause or rejection beyond the first dispatch turn still prevents
 a premature Resume.
 
 This ordering explains the separate retry path. Using `wloopDefer` for

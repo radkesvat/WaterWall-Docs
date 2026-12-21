@@ -34,32 +34,34 @@ Relay every downstream Est on the continuing line, including repeats during
 negotiation. Only the validated TLS record boundary triggers TlsClient's
 one-shot takeover callback. Completing the handshake never generates an Est.
 
-TlsClient, TlsServer and RealityClient accept plaintext after Init, even
-before transport Est. Each application backlog uses the [default limits](../reference/protocol-buffers.mdx#default-backlog),
-including the active retained head. TlsServer applies these limits even
-when its handshake deadline is disabled. On overflow, initiate
-[managed close](../part2-lines-and-callbacks.mdx#managed-close) from the
-affected node. Keep one direct input separate from the backlog.
-On delivery of plaintext submitted to a busy writer in the same direction,
-`tunnelPayloadIsReplay()` identifies it for the receiver's backlog budget.
-An oversized replay closes the line when its handler runs, after the
-preceding writer has returned. See `testClientCompletionDrainsThroughAdvisoryPause()`
-in `tests/unittests/tunnels/reality/reality_close_lifecycle_client.c`.
+Keep application input in [dispatcher storage](../part2-lines-and-callbacks.mdx#busy-input-admission)
+through negotiation. The [directional block](../part2-lines-and-callbacks.mdx#blocking-payload)
+lets handshake input, Est and terminal events continue. Each delivered
+input runs in one protected frame, including all its record-sized writes.
+A later input waits for that frame to return.
 
-On a queued write, [reserve the active head](../reference/buffer-budgets.mdx#active-reservations),
-publish consumed bytes before calling out and retain its capacity charge
-until release. Once the protocol is ready, drain in order without waiting
-for consumer Resume. TlsClient and RealityClient track their local backlog
-pressure independently of the latest wire Pause. Only release the producer
-when both reasons have cleared. RealityServer transfers pressure across the
-[visitor and protected branches](#reality-handoff).
+- **TlsClient** blocks upstream plaintext and pauses its source in Init.
+  Submit the complete initial flight without waiting for Est. Submit the
+  last handshake flight before opening the gate. A wire Pause or local
+  shaping hold can stop replay before the next input. Release the source
+  after this receiver's input and the last write's feedback settle.
+- **RealityClient** holds plaintext at its own slot. Leave private TLS
+  open to [handoff controls](#reality-handoff). TLS 1.2 opens the owner's
+  gate at takeover. TLS 1.3 waits for authenticated ACK and submission of
+  CONFIRM. Both use the same pressure and replay rules as TlsClient.
+  RealityServer transfers pressure across its visitor and protected branches.
+- **TlsServer** blocks downstream plaintext before protected Init. Leave
+  the backend reader running during negotiation. An outbound TLS client
+  may itself pause the frontend reader while waiting for a handshake
+  reply. Pausing both readers at startup can stall both handshakes.
+  After negotiation, wire and shaping pressure stop backend delivery.
+  Resume the backend after its waiting input and feedback settle.
+  Keep [raw fallback](#tlsserver-sni-fallback-admission) separate.
 
 TlsServer preserves byte order independently in each direction.
 
 - **Backend to wire.** Encrypt in bounded chunks and drain the write BIO
-  between them. A single Payload can exceed the BIO's capacity. If an
-  independent wake still owns a remainder, queue later plaintext behind it
-  and older entries in `pending_down`.
+  between them. A single Payload can exceed the BIO's capacity.
 - **Wire to backend.** Only upstream Payload enters the reader. A flush
   cannot start another read in that slot. For a positive `SSL_read()`,
   flush pending output before handing off that plaintext. Recycle the
@@ -91,26 +93,28 @@ both totals are at or below their low watermarks. After the configured
 scope ends, hold until the queue drains completely. Local release must
 respect a received Pause.
 
-A final write can leave a reverse Pause or a socket close pending.
-Use `tunnelDispatchHasFeedback()` for both. When either is pending,
-yield a retained drain or a local pressure release to the embedded
-worker wake. On entry, check `lineCanStartWork()` for this slot. Wait for a
-fresh batch with `tunnelDispatchCanStartBatch()` and keep any remainder
-charged. A timer or wake that continues after a handoff retains the line and
-rechecks the slot and TLS resources. Cancel both before clearing the slot.
-See `common/record_shaping.c` in each TLS endpoint and the delay lifecycle
-fixtures in `tests/unittests/tunnels/tls/`.
+Use [monotonic deadlines](../runtime/timers.mdx#deadline-timers) in wire order.
+If the loop refuses a timer, remove the delays from records already queued.
+A wire Pause stops ordinary output until Resume. An armed deadline can
+expire meanwhile. Never schedule a repeating wake just to check pressure.
 
-Use the owner loop's [monotonic clock and deadline timers](../runtime/timers.mdx#deadline-timers).
-Each record's release time is at least the preceding record's release time.
-Keep the timer active during Pause and drain due records without waiting for
-Resume. If timer admission fails, drain immediately in order. See
-[terminal handoff](#tls-close-and-fallback-completion) for Finish.
+Before releasing a ready record, check feedback, the next receiver's
+block and `tunnelNextPayloadFits()` while the queue still owns its buffer.
+An empty block can still prevent delivery. Wait for
+that hop with `tunnelAfterNextPayload()` when necessary. Waiting for all
+payloads in the direction could include this node's own blocked plaintext.
+Yield after 64 records and arrange another turn for any ready suffix.
+A last write can leave a Pause pending. Settle it before releasing the source.
 
-TlsClient's plaintext drain can wait for its own shaping backlog to clear.
-Drain ready plaintext on the receive path after flushing TLS output too.
-Inbound traffic can retire the final shaped records and cancel the timer
-that would otherwise wake that plaintext drain.
+Timer and independent wake callbacks check `lineCanStartWork()` and start
+only in a fresh batch. Keep the line alive across each handoff and
+recheck the slot and TLS resources. Cancel waits and timer before
+clearing the slot. Inbound traffic can retire shaping too. Reopen
+waiting plaintext there even when retirement canceled the timer.
+
+See `common/record_shaping.c` in each TLS endpoint and
+`tests/unittests/tunnels/tls/{tls13,tlsserver}_record_delay_lifecycle_test.c`
+for pressure, timer and [terminal handoff](#tls-close-and-fallback-completion) coverage.
 
 ## Ciphertext BIO ownership {#ciphertext-bios}
 
@@ -229,13 +233,12 @@ for every write, including a final alert. A reverse notification can wait
 until the active frame returns. Once submitted, a record belongs to dispatch
 even if the sender's TLS state has since been cleared.
 
-In ordinary TLS, the library can complete negotiation while the final
-handshake flight is still being sent. On cleartext Finish after negotiation,
-submit remaining handshake bytes before application records. Cancel timing
-and drain accepted ciphertext, active plaintext and queued plaintext in
-order. An incomplete handshake discards pending plaintext. Terminal output
-bypasses intentional delay and advisory Pause. Receiver admission limits
-still apply.
+Submit the last handshake flight before opening plaintext delivery.
+On cleartext Finish, dispatch delivers ready plaintext in order, then
+cancels any suffix still waiting on negotiation, shaping or wire pressure.
+Both TLS endpoints cancel the timer and hand off already encrypted
+records in order without waiting for their delay or a Resume.
+Receiver admission limits still apply.
 
 - TlsClient closes the transport without `SSL_shutdown()`. Peer
   `close_notify` requests local close without a reply.
@@ -263,7 +266,8 @@ authorization, decrypt the owned record in place.
 
 The client uses a private TlsClient on the borrowed normal line. Its
 one-shot handshake callback runs inside the TLS frame. The owner can capture
-the binding, release TLS 1.2 state, begin TLS 1.3 drain or report failure
+the binding, release TLS 1.2 state and open its own application gate,
+begin TLS 1.3 drain or report failure
 with `tlsclientTunnelRejectTakeover()`. TLS handles its own refusal after
 the callback. Submit unread wire bytes through the owner's downstream
 Payload helper, in order ahead of any later reply. The handshake callback
@@ -332,9 +336,9 @@ only away from the sender.
 An authenticated peer `close_notify` is consumed without a reply or a
 wait for TCP EOF. A locally detected authenticated record error may produce
 one fatal alert. A received fatal alert never gets an answer. Cancel the
-embedded pressure wake, release any active plaintext reservation, and
-recycle the retained records during cleanup. See
-`reality_close_lifecycle_client.c` for repeated pressure, oversized plaintext replay and competing close in the final alert callback.
+startup feedback wait and recycle retained records during cleanup. See
+`reality_close_lifecycle_client.c` for repeated pressure, oversized
+plaintext admission and competing close in the final alert callback.
 
 ## TlsServer SNI fallback admission {#tlsserver-sni-fallback-admission}
 
@@ -363,7 +367,8 @@ Hold later input behind the startup FIFO. After branch Init, mark the
 branch initialized, replay any remaining client Pause and release the
 startup barrier. A Resume before Init cancels that pending Pause. Relay
 subsequent Pause and Resume notifications, including duplicates, while
-preserving local shaping pressure. Ready output can drain during Pause.
+preserving local shaping pressure. The protected branch holds application
+input through Pause.
 See `TlsServer/common/fallback.c` and
 `tlsserver_fallback_finish_lifetime_test.c`.
 
