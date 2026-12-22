@@ -426,16 +426,18 @@ is empty. Then `tunnelPayloadPending(line, true)` is true and
 in `tests/unittests/net/tunnel_dispatch_buffering.h`.
 
 For an in-tree decision without such a wake, use `tunnelAfterFeedback()` in
-`ww/net/tunnel.h`. Use `tunnelAfterLinkedFeedback()` for an operation
-that needs both the primary and a companion line on this worker.
+`ww/net/tunnel_feedback.h`. Use `tunnelAfterLinkedFeedback()` for an operation
+that needs runnable feedback on both the primary and a companion line on this worker.
 
 1. Publish the exact association and local hold before sending. Keep a
    zero-initialized `tunnel_feedback_wait_t` in stable owner storage.
    `tunnelFeedbackPending(&item)` tells whether that specific callback is
    registered. Retain any data, route, generation and external context
    independently.
-2. Register once and handle refusal, including during quiescence. Identical
-   requests coalesce. A different request cannot replace a pending record.
+2. Register once and handle refusal, including during quiescence. Each
+   helper selects a wait kind. Identical requests coalesce. The kind,
+   lines, callback, context and any applicable receiver and direction
+   must match. A conflicting request fails and leaves the original in place.
    A direct registration outside a callback can run before returning.
 3. The worker holds each participating allocation. The record waits
    outside the FIFO until the root has returned and the specified
@@ -453,29 +455,40 @@ that needs both the primary and a companion line on this worker.
    release references without running user code. The owner still owes
    buffer, timer and resource cleanup.
 
-An independent producer that needs to know when its handoffs have drained
-can use `tunnelPayloadPending(line, upstream)` and `tunnelAfterPayload()`.
-They include parked deliveries, even empty ones. The decision waits for
-that direction to empty and for runnable feedback in both directions.
-`tunnelDeliveryPending(line, upstream)` checks both conditions together.
-For a handoff to a different normal line, use
-`tunnelAfterLinkedPayload(source, destination, upstream, ...)`. The source
-owns the decision. It waits for the destination direction and runnable
-feedback on both lines. Recheck the association before continuing.
-While a datagram reader has no selected backend, a null destination waits
-only for runnable source feedback. Waiting for the source's parked input
-could prevent the reader from selecting a replacement.
-For a receiver releasing its own hold use `tunnelAfterReceiverPayload()`.
-It waits only for that slot's parked input and the line's runnable feedback.
-For example, DNS can still have uploads held behind an HTTP CONNECT wait.
-CONNECT must be able to release DNS before those uploads reach the proxy.
-A middle writer can wait for the selected neighbor to open and drain
-with `tunnelAfterNeighborGateClears()` while it holds its own input.
-`tunnelNeighborPayloadBlocked()` detects even an empty block. During a
+The ordered feedback helpers above wait for runnable work. When continuing
+depends on actual delivery, choose a wait for a direction's payloads,
+one receiver's parked input or the selected neighbor's gate. These waits
+include [parked input](#blocking-payload), even empty buffers, and run
+independently of the ordered decision list. They have the same registration,
+cancellation and ownership rules.
+
+| What must settle | Check the current backlog | Arrange a callback |
+| --- | --- | --- |
+| One direction's payloads and runnable feedback on that line | `tunnelDeliveryPending(line, upstream)` | `tunnelAfterPayload()` |
+| One direction's payloads at the destination and runnable feedback on both lines | `tunnelLinkedDeliveryPending(source, destination, upstream)` | `tunnelAfterLinkedPayload()` |
+| This receiver's parked input and runnable feedback on its line | `tunnelReceiverPayloadPending()` plus `tunnelDispatchHasRunnableEntries()` | `tunnelAfterReceiverPayload()` |
+| The selected neighbor's gate must open and drain, and runnable feedback must clear | `tunnelNeighborPayloadBlocked()` plus `tunnelDispatchHasRunnableEntries()` | `tunnelAfterNeighborGateClears()` |
+
+Runnable feedback includes both directions. `tunnelPayloadPending()` alone
+checks only the requested direction's payloads. A backlog check is a snapshot.
+An active callback can still submit a reply before returning.
+
+For a linked handoff the source owns the decision. A null destination is
+a special case for readers that have yet to select a backend. The probe
+checks only runnable source feedback. Registration uses `tunnelAfterFeedback()`
+and joins the source's ordered decisions. Both ignore the source's parked
+input, which could depend on the reader selecting a replacement. See
+`caseSerialGates()` and `caseBlockedGrant()` in
+`tests/unittests/net/tunnel_dispatch_buffering.h`.
+
+Use the receiver-specific wait when releasing a local hold. For example,
+DNS can still have uploads held behind an HTTP CONNECT wait. CONNECT must
+be able to release DNS before those uploads reach the proxy.
+A middle writer can wait for its neighbor's gate while holding its own
+input. `tunnelNeighborPayloadBlocked()` detects even an empty block. During a
 received Finish, an open receiver still draining older input can accept
 fitting final output behind it. A receiver that remains blocked or
-blocks again cannot. These delivery waits run independently of the ordered
-decision list. They have the same registration, cancellation and ownership rules.
+blocks again cannot.
 
 For example, TcpConnector drains buffered A and reports Est. The peer
 submits BC during Est. Keep the existing Pause while BC waits. If only B
@@ -487,6 +500,8 @@ and `tests/unittests/net/tunnel_dispatch_boundary.h`.
 
 **Normal Init runs once.** `lineCreateForTunnel()` registers the creator.
 Each other receiver joins just before its upstream Init callback runs.
+A normal line can have only one [queued Init](./runtime/workers.mdx#worker-thread-identity--wid).
+Only that receiver can accept [Payload before attachment](#checked-payload).
 A queued Init can attach only a [fresh slot](#normal-line-slots) whose
 immediate predecessor is still attached. A transparent predecessor qualifies.
 The dispatcher discards duplicate Init and never reattaches a retired slot.
@@ -615,8 +630,10 @@ Dispatch checks before inline entry and again when a queued item reaches
 the front. The receiver takes ownership only at callback entry. Apply
 protocol validation, empty-input policy and activity updates there.
 Blocked bytes cannot refresh an idle timer. The worker parks the original
-records without polling. Unblock schedules one continuation. New arrivals
-follow older input, including during replay. Between handoffs, the worker
+records without polling. Unblock schedules one continuation. The internal
+replay wake waits only for runnable work on this line to clear. It runs
+independently of ordered decisions because one can depend on the replay.
+New arrivals follow older input, including during replay. Between handoffs, the worker
 services queued feedback and checks for another block or retirement.
 Use [separate producer pressure](#flow-control-roles-and-admission) to
 slow the source. The receiver can use a Pause from the next hop to
@@ -670,12 +687,22 @@ one hop. A later hop can still need queue space.
 Keep the suffix and [wait for delivery and feedback](#waiting-for-feedback)
 before the next handoff. A buffer too large for an empty queue needs
 smaller stream pieces or a right-sized allocation. Preserve datagrams.
-Bound the turn by bytes and entries even when all handoffs run inline,
-and schedule a continuation for a runnable suffix. A coalesced reader
-can check `tunnelPayloadShouldYield()` in `tunnel_admission.h`. It signals
-1 MiB of waiting data or half the storage allowance. This is an early
-yield point. Only the hard limits determine admission. See
-`tests/unittests/net/tunnel_dispatch_test.c` and the SpeedTest sender fixtures.
+Bound each turn by bytes and entries even when all handoffs run inline.
+Schedule a continuation for a runnable suffix. A reader sending many
+outputs to another normal line can use two probes in `ww/net/tunnel_admission.h`.
+
+- `tunnelPayloadShouldYield(target, upstream)` signals at 1 MiB of
+  waiting data or 4 MiB of queue charge in that direction, including parked input.
+- `tunnelPayloadBatchShouldYield(target, upstream, max_events)` also signals
+  when the target line has at least `max_events` runnable events across both
+  directions, including control events. Supply the reader's limit. The worker's
+  [dispatch quantum](#receiver-state-and-yielding) governs a separate operation.
+
+Both probes advise the caller when to yield. Neither reserves queue space
+or checks the size of the next buffer. For example, [HTTP WebSocket](./protocols/http.mdx#http-receive-order)
+counts bodies delivered inline and checks each decoded buffer before handoff.
+See `caseCallbackQuanta()` in `tests/unittests/net/tunnel_dispatch_boundary.h`
+and `caseDirectionalLimits()` in `tests/unittests/net/tunnel_dispatch_buffering.h`.
 
 When B forwards `x` to C and C submits `y` to the busy B, the dispatcher
 queues the whole buffer. B can finish `x` without inspecting or accounting
@@ -1246,6 +1273,13 @@ only received pressure. A local release clears only its own hold. Emit Resume
 only when both are clear. A transient Resume followed by another Pause can
 synchronously restart the producer. Notifications are idempotent. Originators
 may coalesce repeats while the combined state is unchanged.
+
+When the notification is already a Boolean, `tunnelPrevDownstreamPressure()`
+and `tunnelNextUpstreamPressure()` in `ww/net/tunnel_pressure.h` dispatch
+Pause for true and Resume for false. The name gives the notification
+direction. To slow an upstream upload, send pressure downstream toward
+its producer. Each call forwards one notification, including repeats.
+The caller owns the hold state and chooses the producer's line.
 
 A node can transform input in the middle of one line and own the head or
 tail of another. Map pressure to the intended producer on the correct line.
