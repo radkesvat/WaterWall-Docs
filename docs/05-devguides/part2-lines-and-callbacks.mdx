@@ -38,12 +38,14 @@ borrowing the line that carries its traffic.
 - In a tunnel, use `lineCreateForTunnel(t, wid)` to create a normal line on
   the current worker. It selects the finalized chain's line pools and registers
   the creator. Initialize the local role and inventory before sending Init.
-- Use `lineCreate(pools, wid)` when working directly with the pool array on
-  the owning worker. Before dispatch on a raw normal allocation call
-  `lineRegisterCreator(line, owner)` on its worker.
-- `lineCreateForWorker(current, pools, wid)` allocates from `pools[current]`
-  and assigns the line to worker `wid`. A normal companion needs creator
-  registration on that destination before dispatch. [Chain startup](./part4-packet-tunnels.mdx#what-a-packet-line-is)
+- Use `lineCreate(chain, wid)` for a raw allocation on the owning worker.
+  Supply a finalized chain and call `lineRegisterCreator(line, owner)`
+  before dispatching on a normal line.
+- `lineCreateForWorker(current, chain, wid)` allocates from
+  `chain->line_pools[current]` and assigns the line to worker `wid`.
+  The chain supplies the slot count for the [protocol storage offset](./part5-tunnel-anatomy.mdx#line-allocation-layout).
+  Register a normal companion's creator on that destination before dispatch.
+  [Chain startup](./part4-packet-tunnels.mdx#what-a-packet-line-is)
   uses it to create persistent packet lines.
 
 | Role of the current tunnel | Close responsibility | Example |
@@ -88,12 +90,14 @@ Trace the creator separately for each companion.
 ## Line lifetime and references {#line-lifetime-refcount-and-alive}
 
 `lineIsAlive(line)` is true when `lifetime_holds` is nonzero or
-`lineHasParticipants(line)` finds an attached tunnel in any mask word.
+`lineHasParticipants(line)` reports a nonzero participant count.
 Each pool checkout starts with one logical hold, no attached tunnels and
 one physical reference. See `ww/net/line.h` and `ww/net/tunnel_dispatch.c`.
 
-- On the destination worker, `lineRegisterCreator()` attaches the normal
-  creator **before** consuming the initial hold. At rest an attached
+- On the destination worker, `lineRegisterCreator()` verifies that the
+  [finalized chain](./runtime/topology.mdx#selected-edges) owns the allocation
+  and lists the creator at its supplied index. It attaches the creator
+  **before** consuming the initial hold. At rest an attached
   participant is enough to keep the line alive. The creator remains the
   route boundary even after its slot retires. Registration cannot repeat.
 - Delivery, local cleanup and forced cleanup each take a temporary hold.
@@ -103,10 +107,11 @@ one physical reference. See `ww/net/line.h` and `ww/net/tunnel_dispatch.c`.
 - A [worker packet line](./part4-packet-tunnels.mdx#what-a-packet-line-is)
   keeps its initial hold for the chain. It has no attached participants.
 
-The worker owns the holds, masks, creator and mutable flags. Access is also
-valid during exclusive unpublished setup, synchronized teardown and final
-reclamation after acquisition. A reference alone gives no access to these
-fields on another thread, even in a Debug assertion.
+The worker owns the holds, participant count, dispatch slots, creator and
+mutable flags. Access is also valid during exclusive unpublished setup,
+synchronized teardown and final reclamation after acquisition.
+A reference alone gives no access to these fields on another thread,
+even in a Debug assertion.
 
 | Operation | Effect |
 | --- | --- |
@@ -120,8 +125,8 @@ fields on another thread, even in a Debug assertion.
 
 For a [worker handoff](./runtime/workers.mdx#worker-handoff), take the
 physical reference while the registry lock or other lifetime guarantee
-still applies. Even under that lock the owner can change a different
-participant in the same word. Check admission and association on the
+still applies. Even under that lock the owner can retire a different
+participant and change the line's count. Check admission and association on the
 destination worker. [Line task submission](./runtime/line-tasks.mdx#submission-precondition)
 also requires a live handle through acquisition.
 
@@ -138,9 +143,11 @@ lineUnref(line);
 ```
 
 A logically dead line must never receive another flow callback. Clear each
-tunnel's state before propagating the final owner-facing Finish. Final release
-checks zeroed state in Debug, frees owned routing domains and clears user
-credentials. The provider retains domains marked `domain_constant`.
+tunnel's state before propagating the final owner-facing Finish. In Debug,
+final release checks that the protocol storage is zero and all private
+dispatch pointers are clear. A slot can still carry its retired phase.
+Final release frees owned routing domains and clears user credentials.
+The provider retains domains marked `domain_constant`.
 
 ### Reclamation across workers {#reclamation-across-workers}
 
@@ -153,7 +160,7 @@ line-pool items as an ordering violation.
 Each acquire-release decrement in `lineUnref()` publishes the releasing
 thread's teardown writes. A non-final release returns immediately. The
 thread that observes `1 → 0` acquires the settled state for reclamation.
-It checks logical death before inspecting cleared slots, routing domains
+It checks logical death before inspecting protocol storage, routing domains
 or credentials. This works even when the owner closed the line on another
 worker and no message lock publishes its cleanup. See the raw and managed
 publication cases in `tests/unittests/net/worker/worker_teardown_cases.c`.
@@ -262,9 +269,9 @@ still transforming payload. A node that maps lines or combines local and
 received pressure must keep its own handlers active.
 
 `tests/tunnel_callback_dispatch_policy_test.py` checks tunnel C sources and
-headers for handler reads, direct access to host callbacks and access to
-participation masks. A new line needs its own creator and Init path.
-Copying a companion's masks can attach a slot that has no prepared state.
+headers for handler reads and direct access to host callbacks or dispatch
+slots. A new line needs its own creator and Init path. Copying a companion's
+dispatch state can attach a slot that has no prepared protocol state.
 The check permits handler assignments, packet bypass through its helper
 and rollback of unpublished storage. It ignores comments and literals.
 Run it through the production `source-policy` selection. It needs no compiled binary.
@@ -542,8 +549,10 @@ deployment for concurrent lines, protocol queues and socket output.
 Heap exhaustion follows the [fatal allocation policy](./part5-tunnel-anatomy.mdx#heap-allocation-failure).
 
 Runnable and parked events on one line share **one physical line reference**.
-The first event queued for that line takes it. The worker keeps it through
-the last event's callback or cancellation, settlement and route cleanup.
+`backlog_count` counts both. Moving an entry between the FIFO and a gate
+preserves the count. The first queued event takes the reference. The worker
+keeps it through the last event's callback or cancellation, settlement and
+route cleanup.
 If that callback starts a new backlog on the same line, the first new
 entry takes a fresh reference. This keeps queue length independent of the
 line's reference counter and lets cleanup outlive logical death.
@@ -633,8 +642,13 @@ Blocked bytes cannot refresh an idle timer. The worker parks the original
 records without polling. Unblock schedules one continuation. The internal
 replay wake waits only for runnable work on this line to clear. It runs
 independently of ordered decisions because one can depend on the replay.
-New arrivals follow older input, including during replay. Between handoffs, the worker
-services queued feedback and checks for another block or retirement.
+New arrivals follow older input, including during replay. Between handoffs,
+the worker services queued feedback and checks for another block or retirement.
+A yield can separate scheduling from delivery. If A becomes runnable ahead
+of parked B, then the receiver blocks again before A enters, A returns to
+the front. A later C still follows B. See `caseReblockAcrossYield()` in
+`tests/unittests/net/tunnel_dispatch_buffering.h`.
+
 Use [separate producer pressure](#flow-control-roles-and-admission) to
 slow the source. The receiver can use a Pause from the next hop to
 block again. Wait for the last handoff's feedback before releasing the source.
@@ -845,8 +859,8 @@ destination address context. This helper requires both lines to belong to the
 current worker. Both helpers take an owned source snapshot, including
 an observed name attached to an IP, and use `lineCopyUsers()` for identity.
 A copied destination domain is independently owned too. The helpers dispatch no
-callbacks and preserve line lifetime, pool and worker ownership, tunnel state
-and both slot masks. Report [transport Est](#est-is-transport-readiness)
+callbacks and preserve line lifetime, pool and worker ownership, protocol
+state and [dispatch slots](#normal-line-slots). Report [transport Est](#est-is-transport-readiness)
 separately on the companion.
 Read preferences, fallback, the detected peer write-shutdown marker and the final endpoint/protocol
 selection remain explicit in the node. A line mark belongs to the logical connection.
@@ -1068,32 +1082,36 @@ instance all leave that route intact.
 
 ### Normal-line slot states {#normal-line-slots}
 
-`chain_index` selects an attachment bit in `attached_tunnels_mask` and
-a protocol bit in `enabled_tunnels_mask`. All 256 positions are available
-for tunnel slots. The masks survive destruction of a tunnel's protocol
-storage. See `ww/net/line_types.h`.
+`chain_index` selects the tunnel's dispatch slot on this line. The dispatcher
+owns this slot even when the tunnel needs no [protocol storage](./doc1.mdx#tunnel-state-vs-line-state).
+Two stateless tunnels can have the same `lstate_offset` and still have
+independent lifetimes and queues.
 
 | State | Attached | Protocol enabled | What dispatch does |
 | --- | --- | --- | --- |
-| Fresh | 0 | 1 | Allow creator registration or the first valid upstream Init. |
-| Active | 1 | 1 | Invoke the registered handlers. |
-| Transparent | 1 | 0 | Forward through this hop with the default handlers. |
-| Retired | 0 | 0 | Stop Finish here. Discard stale work, including Init. |
+| Fresh | No | Yes | Allow creator registration or the first valid upstream Init. |
+| Active | Yes | Yes | Invoke the registered handlers. |
+| Retiring | Yes | Yes | Reject new independent work. Honor earlier deliveries and settle cleanup or received Finish. |
+| Transparent | Yes | No | Forward through this hop with the default handlers. |
+| Retired | No | No | Stop Finish here. Discard stale work, including Init. |
 
 A new allocation lifetime starts with every slot fresh, including on pool
 reuse. Only creator registration and delivery of a valid upstream Init can
 attach a fresh slot. Enqueue leaves it fresh. Delivery rechecks that the
-immediate predecessor is attached. At the receiver, the attachment bit
-must be clear and the protocol bit set. An unset attachment bit alone
-could mean the slot has retired.
+immediate predecessor is attached and the receiver is still fresh.
+An unattached receiver could already have retired.
 
-Transparency clears only the protocol bit. Retirement clears both bits.
-Neither bit can be restored in the same lifetime, including by a context
-copy, a route change or another Init. Use
-`lineTunnelIsAttached(line, t)` to check participation and
-`lineCanStartWork(line, t)` for independent work. The latter also
-checks admission during cleanup. `tunnelIsEnabledForLine(t, line)` reads
-only the protocol bit, which can still be set before Init. A transparent
+Attachment increments the line's participant count. Closing admission and
+becoming transparent keep that count unchanged. Retirement decrements it
+once. A context copy, a route change or another Init cannot reactivate a
+transparent or retired slot.
+
+Use `lineTunnelIsAttached(line, t)` to check participation and
+`lineCanStartWork(line, t)` for independent work. For example, a queued
+[cleanup request](#managed-close) closes independent admission immediately.
+Earlier submissions can still reach the active protocol before cleanup.
+`tunnelIsEnabledForLine(t, line)` reports protocol enablement, which is true
+even before Init and can stay true during cleanup. A transparent
 slot stays attached and rejects protocol work, including
 [scheduled tasks](./runtime/line-tasks.mdx#scheduled-line-tasks) and DNS
 completions. A retired slot cannot rejoin.
@@ -1155,8 +1173,8 @@ Only a [worker packet line](./part4-packet-tunnels.mdx#what-a-packet-line-is)
 allows `tunnelBypassLine(t, line)`. Using it on a normal line is fatal.
 On the packet line's owner worker, release and zero
 the complete aligned slot before bypass. Debug builds verify the cleared
-bytes. Bypass permanently clears the enabled bit for every packet using
-that line. `tunnelIsEnabledForLine(t, line)` queries this bit.
+bytes. Bypass permanently disables the tunnel for every packet using
+that line. `tunnelIsEnabledForLine(t, line)` then returns false.
 
 At delivery, target helpers include their supplied target in the search
 and neighbor helpers start at the neighbor. Both follow actual `next` or
@@ -1487,12 +1505,16 @@ the new request joins it at its original position. Close takes priority
 over transparency. A close during cleanup cannot run a second destructor.
 Use a routine that settles all local obligations in either case.
 
-The worker tracks each queued cleanup separately from its FIFO entry.
-During worker drain, forced cleanup runs outstanding routines. Canceling
-the wakeup cannot cancel the obligation. An ordinary Finish and a queued destructor must never both
-clean up the same slot.
-See `caseNestedTransition()`, `caseOrderedClose()` and `casePacketAndStop()` in
-`tests/unittests/net/tunnel_dispatch_test.c`.
+The dispatcher stores a queued cleanup request in the receiver's slot.
+A separate FIFO entry orders the request behind earlier submissions.
+After overflow, forced cleanup can already be pending when a companion
+requests close. Even without a FIFO entry, the worker must run that
+destructor once. During worker drain, canceling a wakeup also leaves the
+obligation intact. An ordinary Finish and a queued destructor must never
+both clean up the same slot.
+See `caseCleanupAfterOverflow()` in `tests/unittests/net/tunnel_dispatch_buffering.h`
+and `caseNestedTransition()`, `caseOrderedClose()` and `casePacketAndStop()`
+in `tests/unittests/net/tunnel_dispatch_test.c`.
 
 After cleanup the dispatcher retires the initiator and submits Finish
 to the attached neighbors on the selected path, upstream first.
@@ -1528,7 +1550,7 @@ can hand off ready stream data before Finish. It cannot wait for new
 credit or send back toward a finished side.
 
 When `leaveLine()` drops the last temporary hold on a normal line, it
-checks all attachment words. If none remain, the line has ended. The
+checks the participant count. If the count is zero, the line has ended. The
 owner frees selected-route metadata and drops the initial physical
 reference exactly once, as its last access through that hold.
 
