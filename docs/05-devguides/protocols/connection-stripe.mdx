@@ -1,12 +1,12 @@
 ---
 sidebar_position: 13
 title: "ConnectionStripe"
-description: "The application and every member transport have distinct lifetimes. Preserve ordering, receive credit and membership across reentrant callbacks."
+description: "The application and every member transport have distinct lifetimes. Preserve ordering, receive credit and membership when feedback arrives on another line."
 ---
 
 # ConnectionStripe
 
-The application and every member transport have distinct lifetimes. Preserve ordering, receive credit and membership across reentrant callbacks.
+The application and every member transport have distinct lifetimes. Preserve ordering, receive credit and membership when feedback arrives on another line.
 
 **Source** [`tunnels/Internals/ConnectionStripeCommon/src/stripe.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/Internals/ConnectionStripeCommon/src/stripe.c)
 
@@ -47,17 +47,18 @@ continue a closed session.
 
 Prepare every member on the client and set its source and destination
 protocols to TCP before submitting the first Init. Each member sends one
-JOIN on the owner loop after Init and its pressure feedback. No application
-data or transport Est is required. A paused member waits for Resume under
+JOIN on the owner loop once its transport Init runs and queued pressure
+on that path clears. No application data or transport Est is required.
+A paused member waits for Resume under
 the original setup deadline. Other writable members send their JOINs.
 The server submits one service Init when all distinct members are present.
 It admits the final JOIN suffix into the member's reader first. This preserves
 the order of a partial DATA frame completed by later input during service Init
-or READY. READY follows the service's Init on the owner loop. Readiness for framed application DATA is a
-protocol state separate from adapter Est; the mapped transport Est must remain
-prompt and safe under reentrant payload or Finish. Startup therefore also works
-when the destination speaks first. No permanently bypassed line can replace
-these distinct-line mappings.
+or READY. READY follows the service's Init on the owner loop. Map transport
+Est promptly. Framed application DATA still needs protocol readiness.
+A payload or Finish submitted in reply to Est waits for the current callback
+to return. This lets the destination speak first. Keep each mapping active
+on its own line.
 The client may receive server DATA on one member before READY arrives on member
 zero. Retain that DATA within the normal receive bounds and defer application
 delivery until READY; independent streams provide no cross-member order.
@@ -76,18 +77,31 @@ canonical queue-charge admission checks.
 A rising source hold is immediate. `stripePump()` coalesces an owner-loop wake
 for pending work. An open session clears each member pointer before retiring
 its slot. Group failure marks the session closed before notifying any member.
-`stripeWake()` checks every attached member for pending feedback before
-taking another record or releasing the last hold. Each handoff can queue
-a reply on any member. The pump parks one
-[`tunnelAfterLinkedFeedback()` decision](../part2-lines-and-callbacks.mdx#directional-dispatch)
-on the control lane and the affected line, then checks the whole group
-again. Before lane zero joins, the waiting member owns the decision.
-Exhausting the work budget schedules another owner turn. Pause alone waits
-for permission. A producer replying to Resume with Payload and Finish
-can detach before the decision. The surviving control lane continues
-that session's drain without another incoming wire event.
+`stripeWake()` first checks the attached application's
+[closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission).
+Finish can wait behind blocked application input while a lane is writable.
+After application detachment the session keeps its [own drain deadline](#group-close).
+See `caseApplicationDeadline()` in `connectionstripe_session_test.c`.
 
-An empty worker FIFO can still leave a handoff blocked. Each affected
+The wake checks each output it is about to use. Each member keeps
+one wait in its line slot for Init, a submitted handoff or queued pressure
+on its own path. Cancel that wait before detaching the member.
+While one lane waits, another can send DATA. Before
+releasing the producer, check credit, charge and whether any lane can
+accept a record. Exhausting the work budget schedules another owner turn.
+A producer replying to Resume with Payload and Finish can detach before
+the next wake. The surviving control lane continues the session's drain
+without another incoming wire event. See `caseIndependentTransportPressure`
+and `caseDelayedTransportPressure` in `connectionstripe_session_test.c`.
+
+At three quarters of the local transmit allocation limit, block application
+input even if the producer is already paused. Reopen it after usage falls to
+one half or less and the group has a writable lane and credit. Let earlier
+input replay before Resume. Use `kTunnelDecisionInputDrained` on the
+application slot so even an empty replay wakes the producer check. Keep
+all lane readers eligible for WINDOW, JOIN and missing DATA.
+
+An empty worker ready list can still leave a handoff blocked. Each affected
 member registers one [directional delivery wait](../part2-lines-and-callbacks.mdx#waiting-for-feedback).
 Skip that lane for later DATA while other members remain available. If no
 writable lane remains, hold the application producer. READY, WINDOW and
@@ -98,24 +112,39 @@ Each receiver owns the ordered delivery backlog. An application Pause or a
 blocked delivery stops that direction's DATA and WINDOW updates. Check the
 last delivery before acknowledging CLOSE too. Opposite-direction writes
 and all transport readers remain eligible. The missing earlier DATA and
-protocol controls can still arrive. After the application finishes,
-discard received DATA and return credit for that consumed prefix.
-The advertised window and record count already reserve their bounded receive
-capacity. Admission, offset arithmetic and terminal counts must reject malformed
-peer input without silently discarding application bytes.
+protocol controls can still arrive.
+
+An application can close its reader while its last write still waits behind
+the FIFO's high watermark. After admitting the wake, `stripeWake()` checks
+`tunnelOutputSealed()` on the application edge, downstream on the client and
+upstream on the server. Once [Finish seals that edge](../part2-lines-and-callbacks.mdx#managed-close),
+let READY proceed. Consume contiguous reverse DATA in order, recycle it and
+return WINDOW credit without submitting it to the departed reader. Otherwise
+two closing applications can each wait for the other to grant credit.
+The advertised window and record count already reserve bounded receive
+capacity. Continue to validate offsets, receive bounds and terminal counts
+even when discarding the data.
 
 ### Closing a group {#group-close}
 
-Finish ends the exact application line as a whole. Withdraw it from the
-session before outward calls. On a received Finish, clean its own slot.
-For local retirement pass `stripeLineClear` to `tunnelCloseFrom()`. An
-independent session may drain previously admitted data and exchange CLOSE and
-CLOSE_ACK while its transports remain alive. It must never send another callback
-to the detached application; received reverse DATA is consumed and discarded.
-CLOSE carries the final byte and record counts; acknowledge it only after the
+Finish closes the entire application line. Keep a sealed application attached
+as a source until its older writes and Finish reach Stripe. If peer CLOSE
+arrives first, wait for that Finish before sending CLOSE_ACK. Retiring the
+source early can cancel the last queued write. See
+`caseDepartedReader()` in `connectionstripe_session_test.c` for simultaneous
+close, asymmetric sends, close before READY and temporary backpressure.
+
+On application Finish, withdraw the line from the session before outward
+calls. The registered `stripeLineClear` cleanup releases each member's exact
+slot on normal close or Abort. The independent session may drain previously
+admitted data and exchange CLOSE and CLOSE_ACK while its transports remain
+alive. Never send another callback to the detached application.
+CLOSE carries the final byte and record counts. Acknowledge it only after the
 preceding records have been consumed in order. Setup and close drain have finite,
 non-extending deadlines, serviced by the local idle table's one-second sweep.
-The first local Finish or received CLOSE starts the drain deadline once. When
+The earlier of local Finish submission and peer CLOSE fixes the drain
+deadline. If local Finish was parked while CLOSE arrived on lane zero,
+use its earlier time when the handler runs. When
 the client has accepted bytes before READY and its application finishes, it
 detaches the application and continues setup under both deadlines. READY clears
 only the setup deadline. The session then sends the accepted bytes and CLOSE.
@@ -124,7 +153,8 @@ protocol violation or refused hard storage bound aborts the group; there is no
 cross-member retransmission or replacement connection.
 
 Group abort marks every surviving member as retiring before the first
-notification. Keep the line's reader attached until that exact slot's
+notification. Abort an attached application before any orderly close could
+report an incomplete stream as successful. Keep the line's reader attached until that exact slot's
 cleanup. A received Finish can win over a queued close. On borrowed server
 transport Finish, notify siblings on the owner loop so a shared owner can
 finish the first transport. Independent sibling Finish can consume its own
@@ -135,8 +165,8 @@ submitted and every attached slot has settled. This prevents a late JOIN
 from reusing the key during cleanup. `max-sessions` limits retained groups
 per worker. The server's `max-pending-connections` separately bounds lines
 waiting for a complete JOIN. Quiesce closes admission and cancels the pump,
-its pending feedback decision, member delivery waits, deferred notifications
-and local idle timer.
+the application input wait, member output waits, deferred notifications
+and the local idle timer.
 Stop settles remaining members, including a refused wake, while wrappers, chains and pools still
 exist. See `connectionstripe_session_test.c` for pressure across a worker
 yield, timer refusal, close order and a sibling Finish during retirement.
@@ -213,10 +243,10 @@ These limits reserve space for earlier missing data even when later records
 arrive first. Withholding new WINDOW credit after application Pause bounds
 reordering without stopping every transport's control or gap-filling traffic.
 Consume and release received storage in order, then advertise cumulative credit.
-CLOSE may overtake DATA on another member; verify and consume its complete
-announced prefix before acknowledging it. Data is delivered while the application
-remains attached and discarded after local Finish. Closure and owned-line teardown follow
-[ownership and close](#connectionstripe-ownership-flow-and-close).
+CLOSE may overtake DATA on another member. Verify and consume its complete
+announced prefix before acknowledging it. Follow the [reader and credit rules](#pressure)
+when the application closes and the [group close order](#group-close) when
+retiring its line.
 
 ### Unsent application data {#unsent-data}
 

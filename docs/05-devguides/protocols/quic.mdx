@@ -53,41 +53,62 @@ client-initiated bidirectional application stream per association. The client se
 byte `0x00`; the server validates and consumes it before releasing application
 data, including queued server-first output. It is never application data.
 
-Both nodes initialize and publish local state and companion-line linkage before
-forwarding next Init once on that owned line. Copy routing context before that
-handoff. On the client carrier, clear the destination pin and resolver-DNS
-marker so the connector can select its configured QUIC peer. The copied address
-and port remain available to dynamic routing. The first client datagrams
-can follow a queued carrier Init. Server-first application bytes can
-arrive at the service before authenticated readiness and wait under
-the same storage limits as later writes. Relay each transport Est
-downstream, including repeats. Client carrier Est reaches the application
-and server service Est reaches the carrier. Authenticated readiness
-produces no extra Est and handshake startup needs none.
+Publish the context and carrier before starting QUICHE. The client
+copies the application's routing context to its new carrier, clears its
+destination pin and resolver-DNS marker, and submits carrier Init. The
+copied address and port remain available to dynamic routing. The first
+client datagrams can follow a queued Init. Client application data
+accepted before readiness stays under the normal storage limits.
+
+On the server, start the engine on the borrowed carrier immediately.
+The server requires the authenticated handshake and a valid encrypted
+opening byte before it creates a service. Consume the READY event outside QUICHE.
+`quicPromoteService()` publishes the service, submits its Init and then
+replays a live carrier hold. Application greetings can begin in service
+Init. Plaintext and peer FIN from that engine batch stay behind Init.
+Invalid, incomplete or expired openings never start a service. See
+`testServerOpeningBatch` in `quic_node_test.c` and `TestInvalidOpening`,
+`TestMissingOpening` and `TestFinWithoutOpening` in `quic_engine_test.cc`.
+In `tests/quic_integration.py`, `server_first_close()` lets the opening
+complete without an application request, then holds the return path while
+the service writes its greeting and closes.
+
+Relay each transport Est downstream, including repeats. Client carrier
+Est reaches the application and server service Est reaches the carrier.
+Authenticated readiness produces no extra Est and handshake startup
+needs none.
 
 Submit outward events after the QUICHE call returns. An owner-loop pump
 can reach a receiver inline. [Reversals and other-line calls](../part2-lines-and-callbacks.mdx#directional-dispatch)
 from a running handler wait for the outer return. Est and Pause relays
-submit once and return. Before Resume, wait for the outstanding Payload
+submit once and return. Before Resume on a live path, wait for the outstanding Payload
 in the affected direction and feedback on both lines. Resulting input
-and Finish run their own handlers.
-For independent output, check the association, destination link and
-`lineCanStartWork()`. An application can detach while its carrier and engine
-remain active.
+and Finish run their own handlers. A [departed reader](#peer-fin)
+can release carrier reads earlier.
+
+At entry to `quicPump()`, `sessionAdmitDrive()` checks the carrier and
+any attached application. An alarm can wake the pump at the
+[application deadline](../part2-lines-and-callbacks.mdx#deadline-admission)
+while the final write waits for credit. After application detachment,
+the carrier and engine retain their own deadlines. Check the current
+destination link before each handoff. See `testLinkedAlarmExpiry` in
+`quic_node_test.c`.
 
 Combine carrier pressure with the local application hold. Relay repeated
 carrier signals while there is no local hold. Due loss/ACK alarms and ready
-FIFO output continue through Pause. Pause the application source when any
-retained byte count, entry count or allocation charge exceeds three quarters
+FIFO output continue through Pause. Block application input and pause its
+producer when any byte count, entry count or charge exceeds three quarters
 of its limit. The allocation limit is twice the configured byte budget.
 Accepted unacknowledged chunks remain charged.
 
-ACKs alone can reduce the backlog. Keep the local hold until
+ACKs alone can reduce the backlog. Leave the datagram reader open.
+Unblock application input when usage falls below the low watermarks.
+This replays in-flight writes. Hold the producer until
 [feedback on both exact lines](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
 settles. In `releaseApplicationPressure()`, recheck that all three dimensions
 are below one half of their limits. Equality keeps the hold. Clear only the
-local reason and send Resume only if the carrier is also clear. A carrier
-Pause later in the same callback can otherwise admit an extra application
+local reason and send Resume only if the carrier is also clear. A queued
+carrier Pause can otherwise arrive too late to prevent an extra application
 read. Detaching either side cancels this decision. See
 `testCarrierPauseWithAck` and `testParkedCarrier` in `quic_node_test.c`.
 
@@ -96,36 +117,64 @@ recover when deadlines permit, while prolonged pauses can close the association.
 
 ### Peer FIN and application Finish {#peer-fin}
 
-A received Finish closes the sender's direction and clears the local
-slot. Stop admitting application work as soon as the application link
-detaches. The independent carrier and engine keep delivering accepted
-output and stream FIN, even if application Finish preceded authenticated
-readiness. Carrier Finish aborts the session.
+Receiving application Finish detaches the application and stops new
+application work. The independent carrier and engine keep delivering
+accepted output and stream FIN, even if application Finish preceded
+authenticated readiness. [Carrier Finish](#carrier-finish) ends network
+traffic and can leave incoming bytes for the application.
 
 For a local terminal event, detach the logical link and request
 [managed close](../part2-lines-and-callbacks.mdx#managed-close).
 Earlier submissions can still reach a pending slot. Its context remains
-valid, but detached input is recycled and detached signals are ignored.
-A received Finish can take the pending cleanup. Each slot releases its
-context reference exactly once. See `quicDetachSide()` and
-`quicSlotDestroy()` in `Internals/QuicCommon/context.c`, plus
+valid. After transport loss, cancel obsolete application writes parked at
+the send gate before closing. Recycle detached input and ignore detached signals.
+WW invokes `quicSlotDestroy()` once to release each slot reference,
+including on Abort. See `quicRetire()` and `quicSlotDestroy()` in `Internals/QuicCommon/context.c`, plus
 `testBackloggedStartup` and `testNestedFinalReply` in `quic_node_test.c`.
 
-On local application Finish or ordered peer FIN, publish the closing state and
-detach the application before releasing its carrier-read hold. Resume a live
-carrier while normal dispatch remains open so ACKs can reach the engine during
-the drain. The carrier slot still owns its association. A reply or carrier
-Finish triggered by Resume runs after the submitting flow or loop callback.
+A peer stream FIN can precede the ACKs needed to admit a final write.
+On an open application path, let service Init and earlier plaintext
+handoffs settle before consuming FIN. Either callback can produce a
+reply. Temporary pressure preserves that order. Peer FIN then releases
+any remaining carrier read hold. Suppress further producer Resume
+signals and keep the application attached until its accepted writes
+reach QUIC.
+
+**A reader can leave while an earlier reply is still queued.** For
+example, a TCP adapter can accept `R`, then report [read EOF](./adapters.mdx#tcp-dispatch)
+while its writer is blocked. WW still owes that adapter `R`. If QUIC
+waits for it before consuming peer FIN, the pump also stops feeding
+the ACKs that would release the last upload. A pending carrier Resume
+can block the same ACKs even without FIN.
+
+While waiting for application delivery or holding carrier reads for the
+application, `quicUpdateReaderWait()` registers a single
+[reader departure decision](../part2-lines-and-callbacks.mdx#departed-reader).
+Check downstream for QuicClient and upstream for QuicServer. This sees
+through transparent relays such as TcpConnector's resolved DNS slot and
+stops at a protocol that can still use the bytes.
+
+On departure, release the read hold once and cancel the wait for the
+application handoff. Preserve any carrier handoff and all bytes already
+submitted to WW. Consume obsolete plaintext and peer FIN in engine order,
+including when EOF preceded FIN. Keep feeding carrier ACKs and let the
+ordered local Finish detach the application. Neither reader departure
+nor progress extends the deadline. See `parkedReply()` and
+`testFinishBehindSendGate()` in `quic_node_test.c` for both roles.
+
+The carrier slot still owns its association. A reply or carrier Finish
+triggered by Resume runs after the submitting flow or loop callback.
 
 `close-drain-timeout-ms` defaults to 30,000 and accepts integer values
-1–86,400,000. The first local application Finish or peer FIN starts one fixed
-local delivery deadline, including before readiness. Progress, retries and
-duplicate FIN never extend it. Handshake/idle deadlines, carrier loss and process
+1–86,400,000. While the carrier is active, the first local application
+Finish submission or peer FIN fixes the local delivery deadline. Subtract any time already spent in WW when
+translating the remaining allowance to the engine's steady clock. If the
+peer FIN arrived first at the engine, an earlier application Finish
+submission can shorten the deadline when its callback runs. Progress, retries
+and duplicate FIN never extend it. Handshake/idle deadlines, carrier loss and process
 shutdown can close earlier. The setting is local, not negotiated.
 
-An ordered PEER_FIN event follows every decoded byte preceding the FIN. Deliver
-those bytes, detach/finish the application, and drain its already accepted
-outgoing bytes before CONNECTION_CLOSE. Application half-close is not exposed.
+Drain accepted responses before CONNECTION_CLOSE. Application half-close is not exposed.
 After local FIN acknowledgement and peer FIN, retain protocol closing/draining
 state for a separate fixed interval of at most three probe timeouts, capped by
 the configured close-drain timeout. Do not equate acknowledged payload bytes
@@ -133,6 +182,44 @@ with acknowledged FIN. This phase handles late protocol traffic without
 reopening the application; repeated input cannot extend its deadline. Expired
 unconfirmed delivery is logged and retired. Reset or other protocol failure
 aborts the association.
+
+### Receiving carrier Finish {#carrier-finish}
+
+An ordinary carrier Finish reaches QuicClient downstream or QuicServer
+upstream. It means the transport has ended. Only the peer's stream FIN
+can establish that QUIC has read through the final stream offset.
+
+For example, the dispatcher can hold `A` at a blocked TCP writer while
+QUIC has decoded `BC` and still has the packets for `DE` and FIN in its
+input queue. Destroying the engine would lose `BCDE`. Checking for FIN
+before processing those packets would also reject a complete reply.
+
+1. In `quicFinishCarrier()`, defer carrier Finish while an attached
+   application can still receive private input. Cancel network wakeups,
+   block new uploads and discard obsolete input at QUIC's send gate.
+   The carrier slot retains the engine and its existing queues.
+2. In `drainReceived()`, process only datagrams already admitted. Respect
+   the pump work limit. Skip wire events and never start a service or
+   send a reciprocal FIN during this drain. Before releasing decoded
+   bytes, require a healthy engine and `ww_quic_engine_peer_finished()`.
+   A FIN packet that arrived across a gap cannot satisfy that check.
+3. Use a [linked delivery decision](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+   with drain permission when a previous handoff is pending. One checked
+   handoff at a time lets the application block again even when the
+   complete reply exceeds its line budget. Once WW accepts the last
+   buffer, retire the carrier. WW orders application Finish behind the
+   accepted writes.
+
+If the reader closes, drop only the private remainder and preserve earlier
+WW handoffs. With no remaining inbound work, close directly. Missing
+stream data, a missing FIN for a private reply, an engine error or a
+refused required handoff aborts the live application. Forced Abort and
+worker shutdown skip the receive pass.
+
+Count `close-drain-timeout-ms` from carrier Finish submission, including
+queue time. Keep any earlier delivery deadline and both line deadlines.
+The timer now covers delivery alone. See `testCarrierFinishWithParkedReply`
+and `testReceiveDrainLifecycle` in `quic_node_test.c`.
 
 ## Raw QUIC carrier and retention {#raw-quic-carrier-and-retention}
 
@@ -150,8 +237,9 @@ delivered after the driver returns. WaterWall buffers use the line's pool and
 full chain padding. Both QUIC nodes advertise zero additional left padding
 and `kNodeFlagBlocksSplice`.
 
-Leave the next event in the engine FIFO while its destination has an
-outstanding handoff or queued feedback. The owner wakes on delivery.
+During normal operation, leave the next event in the engine FIFO while
+its destination has an outstanding handoff or queued feedback. The owner wakes on delivery
+or [application reader departure](#peer-fin).
 The 256-step pump quota schedules another turn for runnable work. Continue
 servicing QUIC alarms during a wait. Once the engine closes, retire a
 blocked association even if the FIFO head precedes its CLOSED event.
@@ -256,7 +344,7 @@ The owner worker inventories live sessions, including detached application
 drains. It also counts contexts awaiting their final slot cleanup or driver
 return. Worker quiescence closes local admission and disables timer and
 continuation rearm even if the global request has yet to arrive. Cancel
-the timer, pump continuation and pressure decision before acknowledging
+the timer, pump continuation and pending decisions before acknowledging
 quiescence and again on retirement if necessary. Worker Stop aborts
 outstanding delivery and retires the remaining slots while chains and
 pools remain available. Either the

@@ -210,7 +210,6 @@ applies to data held at one time, so transfers may exceed it in total.
 
 | Field | Default | Description |
 |---|---|---|
-| `close-drain-timeout-ms` | `30000` | Maximum time in milliseconds to finish an HTTP/2 upload or reply to a WebSocket Close over HTTP/2. Includes pending h2c and WebSocket handshakes. Integer from `1` through `86400000`. |
 | `stay-alive` | `false` | Boolean. Keeps an established HTTP/2 session open after application `Finish` and successful handoff of the final `END_STREAM`. |
 | `verbose` | `false` | Enables more protocol, handshake, and framing logs. |
 
@@ -273,10 +272,11 @@ In `http1-mode: "single"`, one HTTP/1.1 connection carries both directions:
 - request payload is sent with `Transfer-Encoding: chunked`
 - each outgoing chunk contains at most 16,372 body bytes; its size prefix, body and trailing CRLF are sent together
 - empty payload buffers emit nothing; larger inputs are split without waiting for additional data
-- once the full request header goes out, upstream `Finish` sends the rest of the accepted body in order, then one final `0` chunk before forwarding `Finish`
+- after the full request header, send the remaining accepted body in order and one final `0` chunk before WaterWall continues `Finish`
 
-If the application closes while the request header is still incomplete,
-`HttpClient` closes the transport without appending body bytes or a final chunk.
+An application close during header output waits behind the complete
+request header and previously submitted body bytes. A failed transport
+can cancel this work.
 
 The response parser supports chunked responses, `Content-Length`, until-close response bodies, and response codes that must not have a body. Informational `1xx` responses are skipped internally.
 
@@ -303,6 +303,11 @@ Pause and Resume control the download. Waiting upload data can pause
 the application until the queue drains, the transport accepts the last
 chunk and pressure clears. A blocked upload keeps its unsent suffix in
 order without repeatedly retrying the transport.
+
+If the application closes while a body is waiting for the opening
+headers, `HttpClient` finishes both headers first. The upload transport
+then sends the accepted bytes and final chunk before the download closes.
+An idle application can cancel an incomplete opening.
 
 For each main line, `HttpClient` generates a fresh 128-bit CSPRNG pairing identifier from two `fastRand64()` values (16 bytes from the thread's ChaCha20 stream) and encodes it as exactly 32 lowercase hexadecimal characters. The value is ordinary routing metadata used to match the upload and download halves. Add `TlsClient`, `EncryptionClient`, or another security node if the deployment needs protected transport.
 
@@ -478,22 +483,24 @@ before draining its owned lines. This component gate prevents a later cleanup
 callback from recreating an owned transport after that drain. Worker Stop also
 settles split closes still queued after the originating Finish returns.
 
-`HttpClient` has to send protocol-final bytes before forwarding some Waterwall `Finish` events:
+Before WaterWall continues `Finish`, `HttpClient` submits the required final output.
 
 - HTTP/1.1 sends the final chunk
 - HTTP/2 sends `END_STREAM`
 - WebSocket sends a close frame
 
-For HTTP/2-capable configurations, HttpClient creates its own carrier line during `Init` and borrows the application line. The application may close and release its line while the carrier finishes sending bytes already accepted by HttpClient. This also covers an h2c handshake and WebSocket-over-HTTP/2 handshake that is still pending. Ordinary HTTP/1.1, HTTP/1.1 split mode and custom raw upgrades keep their existing line behavior.
+By default HTTP/2, h2c and HTTP/2 WebSocket use one normal line for the
+application and the wire. An application `Finish` waits behind earlier
+input. `HttpClient` sends accepted bytes in order before any WebSocket
+Close and HTTP/2 `END_STREAM`. It keeps reading `WINDOW_UPDATE` and other
+control frames and discards response bodies once the application closes.
 
-The first application `Finish` or incoming WebSocket Close over HTTP/2 starts
-one fixed `close-drain-timeout-ms` deadline. On application `Finish`, the
-carrier sends accepted upload bytes in order before any WebSocket Close and
-HTTP/2 `END_STREAM`. It keeps reading `WINDOW_UPDATE` and other control frames
-and discards response bodies once the application closes. Traffic, extra
-credit and upload progress never extend the deadline. Expiry drops the unsent
-remainder and closes the carrier. Stream cancellation, carrier loss and
-shutdown also end the wait.
+The first line close starts the WaterWall closing deadline, including
+time spent waiting for input delivery or negotiation. The instance
+setting `misc.line-close-timeout-ms` overrides the profile default for
+all normal lines. Extra credit, traffic and upload progress never extend
+it. Expiry, stream cancellation, transport loss or shutdown can abort
+the upload before a successful ending.
 
 HTTP/2 pauses the application above **1 MiB** of pending upload data and resumes
 below **256 KiB** when the next transport is ready. `http2-data-limit` caps
@@ -505,23 +512,26 @@ payload and **8 MiB** of buffer charge.
 By default, handing the final HTTP/2 frames to the next node finishes the carrier. A TCP adapter then follows its
 [TCP close policy](../05-devguides/reference/line-protocols.mdx#tcp-socket-close-lingering), which defaults to bounded
 linger for eligible ordinary sockets on Linux.
-The upload deadline covers local handoff. With `"stay-alive": true`, a successful
-application-initiated close stops the timer and keeps the HTTP/2 session open.
+With `"stay-alive": true`, an independent HTTP/2 session can outlive
+the application. An unfinished upload has **30 seconds** from application
+detachment to finish handing off its final bytes, independent of the
+instance closing timeout. Success stops that timer and keeps the session
+open. A peer WebSocket Close ends even a retained session.
 This models the HTTP/2 session that Chrome can keep after a tab closes. `HttpClient` still answers peer `PING` frames and
 discards any remaining response body. Each later application connection gets a new session.
 Placing `MuxClient` before `HttpClient` lets its children share one HTTP/2 stream while the mux parent is open.
 
 The peer can close the retained session. A transport error, transport idle timeout, or WaterWall shutdown also releases it.
 `TcpConnector` expires after about 600 seconds of inactivity. Traffic such as `PING` refreshes that timeout.
-In plain HTTP/2 mode, WaterWall’s `HttpServer` records the request’s `END_STREAM` and forwards `Finish` to the backend when the carrier closes.
+In plain HTTP/2 mode, `HttpServer` records the request’s `END_STREAM`. WaterWall propagates `Finish` to the backend when the carrier closes.
 A backend that reads until EOF can therefore wait until timeout. A backend that finishes first still triggers a carrier close after the response.
 
-During an HTTP/1.1 WebSocket or custom upgrade, application bytes wait
-for the opening reply. They share the line's upstream allowance of 2 MiB
-of payload and 8 MiB of allocation charge. After acceptance, the client
-releases them in order as the transport permits. Closing before
-acceptance cancels the waiting upload. Split and HTTP/2 transports have
-independent lifetimes and their own startup queues.
+During an HTTP/1.1 WebSocket or custom upgrade, uploads wait for the
+opening reply. They share the default 8 MiB line budget for buffer and
+event charges across both directions. After acceptance, uploads and a
+waiting `Finish` proceed in order as transport pressure permits.
+A failed opening cancels waiting data. Split connections retain separate
+upload and download transports.
 
 ### Buffer Padding
 

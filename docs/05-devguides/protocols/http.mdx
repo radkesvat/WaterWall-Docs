@@ -20,11 +20,10 @@ mode in each node's `upstream/init.c` before applying the
 
 | Mode | Borrowed by this node | Owned by this node | Source under `tunnels/` |
 | --- | --- | --- | --- |
-| Direct HTTP/1.1 only, including HTTP/1 WebSocket | One line through the node | None | [`HttpClient/upstream/init.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/HttpClient/upstream/init.c), [`HttpServer/upstream/init.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/HttpServer/upstream/init.c) |
+| Direct HTTP/1.1, HTTP/2, h2c, raw Upgrade and WebSocket on either version | One line through the node | None | [`HttpClient/upstream/init.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/HttpClient/upstream/init.c), [`HttpServer/upstream/init.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/HttpServer/upstream/init.c) |
 | [Split client](#http1-split-finish) | Application | Upload and download | [`HttpClient/common/split.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/HttpClient/common/split.c) |
 | [Split server](#http1-split-finish) | Upload and download | Service created at pairing | [`HttpServer/common/split.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/HttpServer/common/split.c) |
-| [HTTP/2-capable client](#httpclient-http2-upload-completion) | Application | Carrier | [`HttpClient/common/carrier.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/HttpClient/common/carrier.c) |
-| [HTTP/2-capable server](#httpserver-http2-response-completion) | Wire | Service | [`HttpServer/common/service.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/HttpServer/common/service.c) |
+| [HTTP/2-capable client with `stay-alive`](#httpclient-http2-upload-completion) | Application | Carrier | [`HttpClient/common/carrier.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/HttpClient/common/carrier.c) |
 
 Both nodes select TCP and block splice. Publish the exact application,
 carrier or service roles and inventory all owned lines before submitting
@@ -34,24 +33,20 @@ a companion's Init and any following deliveries in order. Never enter
 another line's flow handler directly. HTTP may encode locally using the
 associated carrier's state. Submit wire bytes through its normal neighbor.
 
-The running frame protects its own slot. Check a companion before starting
+The frame protects its own slot. Validate a companion before starting
 independent work on it. During a flow callback, cross-line dispatch waits
-until the caller returns. An independent writer that can lose its slot
-inline retains its line for the batch and stops after retirement. For a local close, detach the
-association and request `tunnelCloseFrom()` with the exact slot destructor.
-On received Finish, clean up once and forward only on the same line away
-from the sender, if another participant remains. The dispatcher releases
-the creator reference after the last participant and lifetime hold.
+until the caller returns. Install `onLineCleanup` at construction. Detach
+associations before requesting local close with `tunnelCloseFrom()`. WW
+runs cleanup once and forwards Finish along the remaining route. A
+Finish handler can defer completion for required work. Its final action
+on success is `tunnelCompleteFinish()`. Losing a required piece calls
+`tunnelFailLine()` so the wire cannot see a successful ending.
 
-The server's `http-version` of `"2"` or `"both"` selects separate wire and service
-lines **before** protocol detection. Even an HTTP/1.1 request accepted by
-`"both"` uses that association. Never move an initialized backend to a new line.
-The client's `httpclientUsesOwnedCarrier()` keeps forced HTTP/1 WebSocket and
-custom raw upgrade on one line. An h2c client needs the independent carrier
-from Init because its application may finish during negotiation. Resolve the
-client start mode once in `instance/settings.c`. With `"both"` and Upgrade
-disabled the client starts directly in HTTP/2, including for WebSocket.
-Only the carrier allocates the HTTP queues for these independent roles.
+Resolve the client start mode in `instance/settings.c`. With `"both"` and
+Upgrade disabled, the client starts directly in HTTP/2, including for
+WebSocket. Only `httpclientUsesOwnedCarrier()` selects an independent
+HTTP/2 session. All unsplit servers use the incoming line throughout
+detection and service. See [server acceptance](#httpserver-http2-response-completion).
 
 Use `httpParseVersion()` on both nodes. Apply the default only when
 `http-version` is absent. Compare numeric values before narrowing so that
@@ -89,15 +84,18 @@ comma-separated values must all give the same number. Allow spaces and tabs
 around values. The only supported `Transfer-Encoding` is a single `chunked`
 coding, with no `Content-Length`. Absence of both fields means no body.
 
-Reject framing errors before accepting an upgrade, publishing a split half
-or delivering body bytes. Leave the waiting peer available. Detach a
-separate service, submit an empty `400 Bad Request` response and request
-managed close of the wire under [RFC 9112 §6.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3).
-On a direct line this also retires the initialized backend. A rejected
-input must release its temporary header even when its peer closes.
-The
-`httpserver_receive_streaming_unit` and `httpserver_split_callback_boundary_unit`
-fixtures run the same framing cases.
+Reject header framing errors before accepting an upgrade, publishing a
+split half or starting a service. Leave a waiting peer available. Submit
+an empty `400 Bad Request` response and request managed close of the wire
+under [RFC 9112 §6.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3).
+Release the temporary header even when the peer closes. After acceptance,
+malformed chunk framing can truncate a message already in progress.
+Abort the line and any attached split pair to prevent a successful ending.
+A malformed first chunk can arrive with the opening header in either
+pairing order. Keep both links until Abort cancels the queued service
+Init and retires the transports. See `caseMalformedFirstChunk()` in
+`httpserver_split_callback_boundary_test.c`. That fixture and
+`httpserver_receive_streaming_unit` run the same header framing cases.
 
 Match the complete request target within the header limits. In single mode
 compare the entire HTTP/1 target or HTTP/2 `:path`, including the query string.
@@ -111,15 +109,16 @@ prefix can lose a distinguishing suffix or a pairing field.
 1. In `receive.c`, own the current delivery and publish its unconsumed suffix.
    Recycle empty input immediately. Stream available chunk and WebSocket body
    bytes in outputs of at most 16 KiB, even for very large declared lengths.
-2. When forwarding to a separate line, bound a pass by 64 slices and the
-   destination's [early yield point](../part2-lines-and-callbacks.mdx#busy-input-admission).
-   The current pass can contain control frames needed by the reverse path.
-   Keep one cursor in `http_receive_t`, [block later wire deliveries](../part2-lines-and-callbacks.mdx#blocking-payload)
-   and pause the wire producer. The unread wire suffix and any deferred
-   WebSocket body share the cursor's 8 MiB charge limit. A previously
-   unmatched split prefix keeps its own budget. Resume after destination delivery and both lines'
-   feedback settle, with permission or when the service has detached.
-   Release the wire hold only after the last handoff settles.
+2. Bound a pass by 64 wire slices and 64 WebSocket bodies. When the
+   immediate receiver blocks or the turn runs out, keep the cursor in
+   `http_receive_t`, [block later wire deliveries](../part2-lines-and-callbacks.mdx#blocking-payload)
+   and pause the wire producer. The unread wire suffix and one deferred
+   WebSocket body share 8 MiB of allocation charge. A previously unmatched
+   split prefix keeps its own budget. Continue on a writable receiver or
+   a fresh turn. For a separate destination, `tunnelAfterLinkedPayloadFor()`
+   resumes the reader on the exact wire slot after delivery. Keep reading
+   in order for negotiation and HTTP/2
+   control frames when output needs credit.
 3. Each parser reports whether processing may continue. On failure release
    the unread suffix before cleanup. A split migration ends the original
    receive pass even if the source stays attached to its pipe wrapper.
@@ -128,12 +127,29 @@ prefix can lose a distinguishing suffix or a pairing field.
    bytes with chain padding. Release every entry when the stream empties.
    Unpaired uploads have a [separate waiting limit](#split-waiting-budgets).
 
-For WebSocket delivery to another line, `httpReceiveWebSocketStep()` also
-limits a pass to 64 decoded bodies. A single wire slice can contain
-thousands of messages, each retaining a pooled buffer. The initial pass
-can queue several bodies. Once held, wait for the previous handoff and
-its feedback before the next body. Check the actual buffer against the
-queue before each handoff, even when the previous body ran inline.
+Unblock the wire when its cursor drains. Keep its Pause through any
+in-flight input and resulting pressure. A replay can renew the hold
+and reuse the pending release wake. If wire EOF arrives while the cursor
+owns an unread suffix, defer Finish until delivery or consumer retirement.
+See `caseReplayReblocks()` in the receive fixture.
+
+At HTTP/1 wire EOF, finish decoding the accepted input before checking
+the body. The last slice may contain the missing bytes. Both immediate
+and deferred Finish use `httpclientFinishInput()` for a response and
+`httpserverFinishInput()` for a request. A fixed body must have zero
+bytes remaining. A chunked message must include the zero chunk and the
+empty line ending the trailers. If either check fails, call
+`tunnelFailLine()`. A reader that already received `abc` cannot tell
+that the HTTP header promised six bytes. A close-delimited response
+ends normally at EOF. Bodyless messages need no further input.
+See `caseHttp1BodyEof()` and `caseHttp1EofAtYield()` in
+`http_receive_streaming_test.c`.
+
+A single wire slice can contain thousands of messages. In
+`httpReceiveWebSocketStep()`, a separate destination can accept several
+bodies in the initial pass. Once held, let delivery and feedback settle
+before resuming. Submit through checked WW admission. Queue refusal
+fails the line and transfers the buffer to WW.
 
 Let control frames proceed in order. If a body must wait, keep that one
 unsubmitted buffer and resume with it before decoding more input.
@@ -156,24 +172,19 @@ Ordinary headers use the best-fit pool.
 
 ### Queue application input only while needed {#http-startup-order}
 
-**Direct HTTP/1** uses the [dispatcher](../part2-lines-and-callbacks.mdx#blocking-payload).
-HttpClient holds application uploads during a WebSocket or custom upgrade.
-HttpServer holds responses until the request selects the framing. It keeps
-both handshake readers running so a stacked client can complete negotiation.
-After the opening, a transport Pause can block replay again.
+For HTTP/1 WebSocket and custom raw Upgrade, HttpClient uses a
+[dispatcher gate](../part2-lines-and-callbacks.mdx#blocking-payload)
+through the opening. The handshake reader stays live. When negotiating
+HTTP/2, retain early uploads in `HttpClient.pending_up` until the stream
+opens. This lets a source Finish enter while h2c or extended CONNECT is
+pending. A non-split server starts the backend only after accepting the
+opening, so no early service FIFO is needed.
 
-**Independent transports** can outlive their application or service.
-Keep their startup bytes on the transport. `HttpClient.pending_up` and
-`HttpServer.pending_down` each allow 2 MiB of payload and 8 MiB of
-queue charge per association. Tighter split upload and upgrade limits
-still apply. Parser and HTTP/2 DATA storage have their own limits.
-
-Keep waiting buffers charged until the transport is ready, including while
-the server sends response headers. Release each queued cost at handoff to the
-encoder or raw transport. Additional input follows the older data.
-Forward ready data directly where possible. On admission refusal, recycle
-unaccepted input and close the affected line or split association through its
-owner.
+`HttpClient.pending_up` and the split download's `HttpServer.pending_down`
+allow 2 MiB of payload and 8 MiB of allocation charge per association.
+Keep waiting buffers charged until handoff to the encoder. Later input
+follows the older data. Tighter split upload and upgrade limits still
+apply. Parser and HTTP/2 DATA storage have their own limits.
 
 ## HTTP/1.1 output and upgrades {#http1-output}
 
@@ -191,47 +202,49 @@ chunks before later input can enter the slot. Both nodes recycle empty
 application payloads without emitting a chunk.
 
 Both HTTP/1 writers use `http1TakeChunk()` in `HttpCommon/src/http1.c`.
-HttpServer can use up to 1 MiB of body in a padded handoff. A separate
-wire can pace an active encoder cursor across turns, including a ready
-response larger than its startup FIFO. A cursor retained across turns
-can hold up to 8 MiB of allocation charge. For a raw upgrade, the active
-cursor shares the tighter raw response budget. Keep the current suffix ahead of
-later input. Check transport pressure, outstanding delivery and feedback
-before taking another chunk. The same rule covers split downloads.
-Short replies wait for header feedback before deciding whether to pause
-their service. When a service finishes before detection and the request
-later selects HTTP/1, submit the greeting from the independent wire close
-callback. The opening request runs in the opposite direction. A full
-2 MiB greeting with framing would overflow its reverse queue. The original
-[completion deadline](#httpserver-http2-response-completion) still applies.
+HttpServer can use up to 1 MiB of body in a padded handoff. A split
+download owns its active encoder cursor across turns, including a ready
+response larger than its startup FIFO. The retained cursor allows up to
+8 MiB of allocation charge. Keep its current suffix ahead of later input.
+Check transport pressure, outstanding delivery and feedback before the next
+chunk. Short replies wait for header feedback before deciding whether to
+pause their service.
 
-Finish submitted to the active slot waits. Submit ready, bounded output
-in order before the terminal chunk and owed Finish. Cancel an incomplete
-opening or a reblocked suffix on that line. A detached HTTP/2 wire can
-still [own its response](#httpserver-http2-response-completion).
-After a successful WebSocket handshake, send accepted frames before
-a locally initiated Close. If the wire owner closes first, release
-untransferred bytes and suppress the reply.
+Finish waits behind earlier accepted input, including a blocked suffix.
+Submit the final chunk or WebSocket Close behind those bytes. If the
+wire closes first, suppress replies and [check the decoded input](#http-receive-order)
+before forwarding Finish to the service.
 
 Build outgoing HTTP/1 headers in the bounded writer in `HttpCommon/src/http1.c`.
 Retry a field after growth with the original offset. Never publish a partial
 header. In both nodes, hand off a complete WebSocket frame even when incoming
 headroom is too small. A control callback between the header and body could
-otherwise put a Pong inside a data frame. For a large frame on a separate
-HTTP/1 wire, wait for immediate delivery before handing off that frame.
+otherwise put a Pong inside a data frame.
 
 On either WebSocket handshake, HttpClient skips interim responses such as
 `103`. Keep HTTP/1 `101` as the protocol switch. Validate the final response
 independently, reject negotiated extensions and compare the entire selected
-subprotocol with the configured token, case-sensitively. Check for a Close
-received with `101` or successful extended CONNECT before replaying application
-bytes. On peer Close, publish that state before replying, discard queued
-startup input and suppress later application writes.
+subprotocol with the configured token, case-sensitively. Decode the whole
+opening delivery before releasing uploads. This also applies to
+[HTTP/2 extended CONNECT](#httpclient-http2-upload-completion).
 
-On a same-line Finish, hand off any required final bytes under the
-[final-output guard](../part2-lines-and-callbacks.mdx#final-protocol-bytes-before-closing),
-release every untransferred piece, destroy local state and propagate the owed
-Finish. Do not retain that line for later output.
+For example, one HTTP/1.1 delivery can contain `101`, 65 one-byte WebSocket
+messages and a Close. The first [receive pass](#http-receive-order) yields
+after 64 bodies. Deliver the held body before processing Close. Keep the
+startup gate closed if either peer Close or wire EOF ends the opening.
+
+- If the wire is open, record peer Close before submitting one masked
+  Close reply. Retire the line so queued uploads cannot follow Close.
+- If wire EOF arrived during the yield, deliver the remaining bodies
+  and complete the deferred Finish toward the application. Release any
+  Ping or Close payload without sending a Pong or Close to the departed wire.
+
+See `caseHttp1WebSocketOpeningEnd()` in `httpclient_wire_profile_test.c`
+for both 64 and 65 messages, including Close followed by wire EOF.
+
+Use the [managed close rules](../part2-lines-and-callbacks.mdx#managed-close)
+for final bytes and slot retirement. A queued handoff remains ordered
+ahead of the onward Finish.
 
 ### Custom raw upgrade {#http-raw-upgrade}
 
@@ -255,13 +268,10 @@ retained uploads are complete, request
 [transparent forwarding](../part2-lines-and-callbacks.mdx#completing-protocol-work)
 and return. Queued and future bytes, Pause and Resume now use the defaults.
 
-HttpServer in `"both"` mode keeps the wire and service roles active on
-distinct lines. Forward each subsequent raw receive slice to the service,
-limiting its charge to 2 MiB. A new raw service response together with
-waiting responses can use at most 2 MiB of queue charge. Release each
-waiting cost on pop. Overflow closes the association. Preserve the pressure
-mapping between lines. Body framing, HTTP/2, WebSocket and split modes also
-keep their callbacks.
+HttpServer continues on the same line, including in `"both"` mode.
+Each subsequent raw receive slice and each raw service response can
+retain at most 2 MiB of allocation charge. An overlarge delivery fails
+the line. Preserve transport pressure in both directions.
 
 ## Pair an HTTP/1.1 upload and download {#http1-split-startup}
 
@@ -284,14 +294,18 @@ Resume targets the download. Relay subsequent holds in order, even during
 setup.
 
 `splitStart()` runs on a coalesced owner-loop wake after both Init replies
-have had a turn. Require `tunnelDispatchCanStartBatch()` on all three
-lines before opening, including across worker yields. This permits an early
-loss to cancel startup without sending either header. Send the upload
-header, download header and then waiting upload bytes, so a large upload
-cannot outrun the server's waiting limit. The first queued startup body
-holds the application. Release it only after the backlog and earlier
-feedback settle and upload pressure allows. An independent close cancels
-the wake. Refusal or Stop settles the transport inventory.
+have had a turn. At each restart admit both wires and the application.
+If the application has deferred Finish, its protected decision admits it.
+While Finish waits behind input, the application slot can still be active
+at its [closing deadline](#http-drain-shutdown). See `caseSplitUploadWakeDeadline()`
+in `httpclient_reentrant_finish_test.c`.
+
+Require `tunnelDispatchCanStartBatch()` on the main line
+and check both transports with `tunnelDeliveryPending()`. A linked delivery
+decision waits for earlier handoffs and their feedback across worker yields.
+This permits an early loss to cancel startup without sending either header.
+Send the upload header, download header and then waiting upload bytes, so
+a large upload cannot outrun the server's waiting limit.
 
 Build each complete header once. If it spans multiple wire buffers, keep its
 cursor on the main line and check all three lines before the next fragment.
@@ -300,14 +314,27 @@ the writer dormant until Resume. Submit one complete upload chunk at
 a time and yield after 64 steps even when the path stays writable.
 An active upload after opening can exceed the startup byte budget.
 Its transport owns the current encoder cursor, with at most 8 MiB of
-allocation charge held across turns. Later uploads join the FIFO behind it.
-A rejection in the last fragment still cancels the group. A body that arrives
-during opening joins the existing startup queue. A submission during the
-upload drain cannot reenter the application until that drain returns.
-`caseStartupOrdering` in `httpclient_reentrant_finish_test.c` exercises
-two-byte writes, blocked handoffs, pressure on the last body and a yielded first-header failure.
+allocation charge held across turns. When HTTP retains a body or a suffix,
+block the application input before Pause. Further in-flight uploads wait
+in WW. Unblock once the cursor drains and wire pressure clears. Resume
+the application only after replay and any resulting feedback.
 
-In `HttpServer/common/split.c`, the **upload** supplies the main line's
+If a transport peer ends the pair during opening, cancel the pending
+header cursor and any application input parked for that upload. The
+detached transport can no longer wake the gate. Canceling the input
+also releases its delivery grant before closing the application.
+
+An idle source can cancel a partial opening. If the pair already accepted a
+body, defer application Finish until both headers reach their transports.
+The application's deadline bounds this work. Then start the upload leg's
+own close before waiting for the body or terminator. A refusal of required
+upload or response bytes aborts the attached pair. See
+`caseStartupOrdering` in `httpclient_reentrant_finish_test.c` for two-byte
+writes, a silent gate, expiry, loss during opening and pressure on the last body.
+
+In `HttpServer/common/split.c`, check the waiting half's admission on its
+owner worker before opening a service for the pair. See `caseExpiredSplitHalf()`
+in `httpserver_split_callback_boundary_test.c`. The **upload** supplies the main line's
 [ingress context](../runtime/routing-context.mdx#copy-context) in either
 arrival order. Before next Init, copy its source address, peer and listener
 ports and users with `lineCopyIngressContext()`. This includes the upload's
@@ -363,6 +390,13 @@ See [HalfDuplex pair publication](./paired-streams.mdx#halfduplex-rendezvous) fo
 
 ### HTTP/1.1 split Finish {#http1-split-finish}
 
+Apply the [HTTP/1 EOF check](#http-receive-order) to a live client download
+or a paired server upload **before** detaching it. If the body is short,
+Abort cleanup needs the links to fail the reader and the remaining transport.
+An unpaired upload has no service to notify. See `caseSplitDownloadEof()`
+in `httpclient_reentrant_finish_test.c` and `caseSplitUploadEof()` in
+`httpserver_split_callback_boundary_test.c`.
+
 Detach the retiring association before notifying siblings. A queued
 cleanup or an independent Finish can settle the same slot. A live
 allocation alone cannot establish that the association is current.
@@ -370,10 +404,36 @@ allocation alone cannot establish that the association is current.
 | Event | Required action |
 | --- | --- |
 | Client receives upload Finish | Clear the upload role. Before both openings complete, cancel the group. Afterward the download can carry the remaining response. |
-| Client receives download Finish | Clear its role, request application closure and queue the remaining upload's retirement. |
-| Application finishes | Detach both transports. A deferred graceful close sends the accepted upload and terminal chunk if its opening completed. |
+| Client receives download Finish | Drain a retained response to the application, clear the download role, request application closure and queue the remaining upload's retirement. |
+| Application finishes | Finish a partial opening if a body is waiting. Detach both transports. The upload owns its accepted bytes and terminal chunk through delivery. |
 | Server service finishes | Clear its role and inventory entry. The download sends any required headers, final chunk and Finish before the upload's pending Finish. |
-| Server receives in-band upload completion | Request managed close of the owned service after all submitted request bytes. A later physical upload Finish settles only that transport, preserving remaining download output. |
+| Server receives in-band upload completion | Seal the service edge with `tunnelCloseAfterInput()`. Keep the download attached for earlier service responses, including input parked behind its wire gate. A later physical upload Finish settles only that transport. |
+
+When the application leaves, retire the client's download reader. When
+the service leaves, retire the server's upload reader. After detaching
+the consumer, call `httpReceiveRetireSplit()` before waiting for the
+other transport's final write. Cancel the reader's wake, recycle its
+unread suffix and unblock its wire input. Withdraw a published Pause
+once if that wire edge is still open. Leaving both Pauses in place can
+make each writer wait for the other reader before sending its terminal chunk.
+Keep the writer's own pressure and Finish ordering intact. See
+`caseParkedUpload()` and `caseParkedDownload()` in the split fixtures.
+
+In `caseInBandEndWithParkedResponse()` in
+`httpserver_split_callback_boundary_test.c`, the download holds `x`
+and the service input still owes `y` when the final request chunk
+arrives. Unblock on download progress. Both bytes must precede the
+response terminator. A download wake rechecks the linked service deadline
+before sending `x`. If it has expired, Abort cancels both bytes and the
+terminator. Sealing the service edge withdraws its earlier
+Pause locally. Releasing the gate must never send a second Resume.
+If the download departs first, cancel the now obsolete response input.
+
+In a direct split chain, the server ends each transport line and
+initializes its configured successor on a separate service line.
+[Terminal handoff](../part2-lines-and-callbacks.mdx#managed-close)
+on the transport therefore succeeds at the server itself. See
+`waterwall.http1_split_roundtrip` and `waterwall.http1_split_path_cookie_roundtrip`.
 
 Only the client's application uses `prev`. Each transport uses `next`. The
 server pairs on one worker, borrowing both lines even when one arrives through
@@ -385,12 +445,15 @@ notifications on the close list for owner-worker Stop, which also drains the
 remaining owned lines.
 
 On orderly pair closure, keep the second transport's Finish behind the
-first one's terminal output. A reverse signal during a header or terminal
-chunk can leave more fragments queued. The second slot holds an allocation
-reference to the first, checks that line's feedback on the worker close
-wake and releases the reference on cleanup. Other pairs can progress during
-this wait. See `caseFinalHeadersYield` in
-`httpserver_split_callback_boundary_test.c`.
+first one's terminal output **and** terminal Finish delivery. The client
+finishes its upload first. The server finishes its download first.
+`HttpCommon/split_finish.h` registers `tunnelFinishDelivery()` on that
+transport. A retained companion reference keeps the independent context
+valid across a blocked last chunk, a deferred terminal handler or
+cancellation. On success schedule the companion's close in its own
+slot. On failure cancel the surviving association. An already closed
+companion gets no new work. Other pairs progress without polling this
+one. See `http_split_finish_cases.h` in the HTTP tests.
 
 ## HTTP/2 startup and DATA {#http2-startup}
 
@@ -473,45 +536,81 @@ bytes. `h2DataCanReleaseSource()` requires fewer than 256 KiB and no waiting
 wire output. Each node combines this hold with transport Pause. Never notify
 a finished producer. Apply the hard limits even to a late delivery.
 
-Check `httpOutputShouldYield()` between complete nghttp2 output spans.
-Yield after 64 spans or 1 MiB, or while wire delivery is pending. Count a
-span once even if it needs multiple buffers. Transport pressure also stops
-the writer. Keep the provider and let the wire restart the sender. A transport
-Pause needs Resume. A pure scheduling yield needs no further input.
-A WINDOW_UPDATE can lower the provider backlog before the wire receives
-the resulting DATA. Keep the local hold until `tunnelAfterLinkedFeedback()`
-settles both wire and producer. Recheck the provider byte count, association
-and transport pressure before releasing it. Wire cleanup cancels the
-embedded decision. See `caseSourcePressure` in
-`tests/unittests/tunnels/http/http_h2_data_test.c`, `caseHttp2PressureCombinesTransportPause` and
-`caseHttp2ResponsePressure` in the HTTP fixtures. The two
-`http_receive_streaming_test.c` builds cover blocked consumers,
-provider retirement after application Finish and 4 MiB transfers.
+### Spending credit with blocked producer input {#http2-output-progress}
+
+At 1,152 KiB of private DATA, HTTP blocks its producer **before** sending
+Pause. A further 16 KiB may already be in WW at this input, followed by
+Finish. A direction-wide delivery wait would count those bytes and prevent
+sending the earlier DATA that can release this hold. Keep the opposite
+reader available for WINDOW_UPDATE, including while Finish waits and
+after deferral. Once DATA drains, restore a live consumer's saved read
+Pause. A departed consumer has no remaining hold. The partial-credit
+cases in `http2_dispatch_cases.h` check both outcomes in each direction.
+In `HttpCommon/src/h2_output.c` distinguish these cases.
+
+| Stop condition | Restart |
+| --- | --- |
+| DATA needs peer credit | Feed nghttp2 in order. Other control frames can proceed. |
+| A piece of one encoded span still awaits entry at the next receiver | Keep its delivery context through settlement and cancellation. Schedule the writer after the final piece and any resulting pressure. |
+| Transport Pause, a silent gate or a pending return signal | Wait for Resume, a writable neighbor or the pressure decision, respectively. Recheck all holds before another span. |
+| 64 spans or 1 MiB of encoded bytes | Schedule one fresh turn, even without additional input. |
+
+Copy the whole borrowed span before calling `nghttp2_session_mem_send2()`
+again. Count each piece before checked submission, since it can settle
+inline. A temporary zero during submission leaves the span active.
+Settlement schedules a continuation and never enters nghttp2. When TLS
+follows HTTP, TLS owns its own output. A Pause can still be returning
+from TCP through TLS after the HTTP handoff settles.
+
+For terminal output, require both `h2_end_stream_emitted` and
+`h2OutputDelivered()`. A Pause or silent gate at the receiver after the
+last piece can stop a future write. Once every piece of END_STREAM has
+settled, HTTP can complete Finish even if that gate remains closed.
+The receiver owns any remaining flush.
+
+On a direct HTTP/2 WebSocket line, the application or service can
+defer Finish to flush a byte it already accepted. The wire peer can
+retire before receiving the queued Close reply or while accepting it.
+Once [both edges of the HTTP slot have closed](../part2-lines-and-callbacks.mdx#departed-reader),
+leave that flush alone. Record a canceled piece as failed and skip
+further writer wakes. Losing a required reply while the wire is still
+open aborts the line. Both roles exercise these three cases in
+`caseWebSocketReplyDuringDrain()` in `http_receive_streaming_test.c`.
+
+Clear the DATA hold only below 256 KiB with no outstanding writer wait.
+Keep transport pressure independent. When both clear, unblock even a
+sealed source so WW can deliver its waiting input before Finish. Send
+one Resume to a live producer only after input replay and relevant
+pressure settle. See both builds of `http_receive_streaming_test.c` and
+`http2_dispatch_cases.h` for credit, partial grants, wire gates, TLS,
+split spans and terminal cancellation. The Linux TLS cases use the TCP
+adapter and WIO with a scripted short `send()`. A pollable event counter
+holds write readiness until Pause has crossed separate worker turns at
+TLS and HTTP. Both direct and shaped records reach a TLS peer that checks
+the decoded HTTP/2 frames. A separate case closes only the wire gate.
 
 ## HttpClient HTTP/2 upload completion {#httpclient-http2-upload-completion}
 
-During application Init, copy ingress and users to the owned carrier and
-snapshot its destination, including any observed name, before next Init.
-The carrier holds protocol state and buffers. The borrowed application holds
-the association. Submit carrier Init and opening bytes from application
-Init and return. The new carrier cannot receive a callback until that
-application callback returns, so there is no startup backlog to drain here.
+On the shared line `httpclientApplicationFinish()` withdraws the
+application's read hold and starts finishing the upload. Defer Finish
+when negotiation, DATA, the stream ending or a final handoff is still
+pending. The receive path and output wake retry `httpclientProgressClose()`
+under the [original line deadline](#http-drain-shutdown).
 
-1. On application Finish, detach both links and clear the application
-   slot. Keep no further work on that line.
-2. Retain the carrier and check that it can start work before starting
-   the [fixed drain deadline](#http-drain-shutdown). Release the application's
-   carrier-read hold so WINDOW_UPDATE can arrive. That Resume queues behind
-   the running application Finish. Later drain attempts run from the
-   carrier's receive callback or its wire-output continuation.
-3. Drain accepted upload bytes in FIFO order, including bytes waiting for h2c
-   or WebSocket readiness. Send WebSocket Close where applicable and HTTP/2
-   END_STREAM. Continue control input and discard response bodies after
-   detachment.
-4. After handing off the final frames, cancel the timer and close the carrier.
-   With `stay-alive` on an established HTTP/2 session, keep the carrier in its
-   worker inventory and process connection-level frames such as PING instead.
-   A new application still needs its own carrier.
+For `stay-alive`, create a carrier in application Init. Copy ingress
+and users and snapshot the destination. Only the carrier holds HTTP
+protocol state. Publish both links before submitting carrier Init and
+opening bytes. A writer decision runs on the carrier and also checks the
+linked application on entry. Credit or Resume can arrive before the application
+deadline while the writer itself runs too late. See `caseHttp2LinkedUploadDeadline()`
+in `httpclient_wire_profile_test.c`. On application Finish detach both links, release the
+read hold and start the independent upload deadline. On success cancel
+that timer. The retained session can still receive and process PING.
+Each new application gets its own carrier. If the carrier ends first,
+detach both links and cancel any application input still parked behind
+its upload gate before requesting application close. The peer can no
+longer provide credit or consume that input. See
+`caseHttp2CarrierEndsWithParkedUpload()` in `httpclient_wire_profile_test.c`.
 
 After nghttp2 serializes the request HEADERS, check the startup queue
 with `httpclientTransportFlushPendingUp()` before initiating local close.
@@ -523,8 +622,7 @@ with `httpclientTransportFlushPendingUp()` before initiating local close.
 | `kHttpClientUploadFailed` | Close the carrier immediately. Skip later uploads and the normal Close frame. |
 
 If application Finish arrives while the [opening receive](#http-receive-order)
-has yielded, detach the application and start the same deadline immediately.
-Wait for the carrier to finish processing that delivery before initiating
+has yielded, wait for that delivery to finish before initiating
 WebSocket Close. A peer Close in the remaining input cancels the startup
 upload and takes precedence over a local Close. Otherwise replay the upload
 first. See `caseWebSocketFinishDuringOpening()` and `caseWebSocketUploadReplayRefused()` in
@@ -536,95 +634,93 @@ DATA when both send windows have credit. With either window exhausted, use
 empty trailing HEADERS with END_STREAM so nghttp2 can finish without a
 further WINDOW_UPDATE.
 
-Response END_STREAM alone permits the upload to finish. A following
-`RST_STREAM(NO_ERROR)` cancels the remaining upload. Deliver the completed
-response to the still-attached application before notifying it of Finish,
+Response END_STREAM alone permits the upload to finish. A graceful
+`GOAWAY` still allows credit for the accepted upload. When nghttp2
+has no further work, settle the final handoff and close even a retained
+carrier. See `caseHttp2ResponseEndDoesNotCancelUpload()` in the wire
+profile fixture.
+
+If `RST_STREAM(NO_ERROR)` follows the completed response, cancel the
+remaining upload. Deliver that response to the still-attached
+application before notifying it of Finish,
 including when the same nghttp2 receive call produced both events.
 
-On a peer WebSocket Close, detach and finish the application without waiting
-for credit. The carrier sends a single masked Close reply with END_STREAM on
-its final DATA frame. Keep processing WINDOW_UPDATE under the original
-deadline. An empty masked Close needs six bytes of credit. Peer Close ends
-the carrier even with `stay-alive` enabled.
+**When peer WebSocket Close arrives first**, record it and begin a
+one-sided close toward the application before waiting for reply credit.
+Discard obsolete startup input. Send one masked Close reply with END_STREAM
+on the final DATA frame, then retire even a `stay-alive` carrier. An
+empty masked Close needs six bytes of credit. See
+`caseWebSocketCloseCredit()` in `httpclient_wire_profile_test.c`.
 
-On carrier loss, unlink the application before closing it. A received
-carrier Finish clears that slot on return. A local close passes
-`httpclientCleanupLine` to managed close for each attached side. If an
-earlier independent application Finish wins, it clears the detached
-application slot without reflecting a callback.
+**When the client queues Close first**, release later WebSocket Ping
+payloads without queuing a Pong behind END_STREAM, even after a yield.
+HTTP/2 connection PING still works. On a `stay-alive` carrier, keep
+decoding the peer's DATA after local END_STREAM. Recycle bodies without
+calling the detached application. Peer Close ends the carrier with or
+without a matching END_STREAM. Never send a second Close.
+See `caseWebSocketPingAfterClose()` and `caseRetainedWebSocketClose()`
+in the same fixture.
+
+On carrier loss, unlink any application before closing it. Never reflect
+a callback to a finished side.
 
 ## HttpServer HTTP/2 response completion {#httpserver-http2-response-completion}
 
-The borrowed wire holds the parser, nghttp2 session, stream ID, decoded events,
-response FIFO, DATA provider, pressure state and close deadline. The owned
-service holds the association and inventory links. Map decoded requests,
-service Est and service pressure through the service line. Send encoded responses,
-control frames and frontend notifications through the wire. This adds no socket
-or logical request.
+In `HttpServer/common/service.c`, publish service acceptance exactly
+once on the borrowed wire line. Keep its ingress, mark, users and
+destination in place. Submit Init, relay a still-live transport Pause,
+then deliver any body or raw tail from the opening input. A later
+Resume cancels a saved Pause before Init. Transport
+[Est](../part2-lines-and-callbacks.mdx#est-is-transport-readiness)
+travels downstream. The service may greet first or immediately finish.
 
-Before service Init, `lineCopyIngressContext()` copies the source, its
-observed name, ports and users. Use `addresscontextSnapshot()` for the
-destination to preserve an observed name and its resolution marker.
-Preserve the mark, fallback flag and read preferences separately. Keep the
-service's [dispatch slots](../part2-lines-and-callbacks.mdx#normal-line-slots)
-independent from the wire. Copying the wire's state could make a fresh
-service slot appear retired.
-Initialize the service's own protocol state. Its transport reports
-[Est](../part2-lines-and-callbacks.mdx#est-is-transport-readiness) on the service line.
+| Opening | When the service can start |
+| --- | --- |
+| HTTP/1 body | After accepting headers and request framing. |
+| HTTP/1 WebSocket or raw Upgrade | After submitting the complete `101`. |
+| HTTP/2 and h2c | After valid tunnel HEADERS, outside nghttp2 callbacks. SETTINGS, a connection preface and the h2c upgrade stream 1 do not qualify. |
+| HTTP/2 WebSocket | Submit the valid opening response before service output. |
+| HTTP/1 split | After [pairing](#http1-split-startup), on the owned service line. |
 
-| First event | What is settled now | Work that can continue |
-| --- | --- | --- |
-| Service Finish | Detach both links and clear the owned service slot. Start the deadline on the wire when waiting for a request or HTTP/2 completion. | Queue only the wire continuation on the owner-worker close list. Its wakeup retains no service. |
-| Wire Finish | Cancel any queued wire continuation and release protocol state, timers and buffers. | Detach the service and queue its distinct notification. An independent service Finish removes the entry. |
+Reject malformed or incomplete openings without starting the backend.
+Service Finish releases its read hold. Drop further decoded request
+body events for the departed service while keeping the reader available
+for credit. Finish a response with headers alone or mark the last
+DATA provider terminal. If a body already drained, use empty DATA
+or trailing HEADERS as the windows allow. Defer until the last
+encoded handoff settles. A wire Finish with a retained receive cursor
+can likewise defer for ordered service delivery.
 
-While the wire continuation is queued, keep the current receive cursor
-and block further upstream delivery if the wire still needs input.
-After detachment discard queued and newly decoded request-body events. Release
-the service's wire-read hold while preserving independent pressure. Never call
-the retired service.
-
-If a backend sends a greeting and finishes before request HEADERS, retain the
-accepted bytes on the wire. Process queued and later input under the original
-[deadline](#http-drain-shutdown). In `"both"` mode this includes detection and
-incomplete HTTP/1 headers that could still request an upgrade. For HTTP/2,
-wait for a valid tunnel stream before sending the greeting. With no accepted
-response bytes and no stream, close without waiting for a request.
-
-On peer WebSocket Close over HTTP/2, detach the service and queue its
-notification before replying. The reply uses DATA credit. Even a two-byte
-Close can stall after its first byte. Keep processing WINDOW_UPDATE and
-put END_STREAM on the last DATA frame of the Close. This lets the reply
-finish when credit covers exactly its bytes. Never queue a second Close.
-
-Hand HTTP/2 response DATA and END_STREAM to the previous tunnel in FIFO
-order, then request managed wire close with `httpserverCleanupLine`.
-See [HttpServer's HTTP/2 limits](../../02-noderefs/HttpServer.mdx#http2-mode).
+On peer WebSocket Close over HTTP/2, close toward the service before
+replying. Even a two-byte Close can stall after its first byte. Put
+END_STREAM on the last DATA frame and never queue a second Close.
+See [HTTP/2 limits](../../02-noderefs/HttpServer.mdx#http2-mode).
 
 ## Drain deadlines and shutdown {#http-drain-shutdown}
 
-Both nodes use `close-drain-timeout-ms` (default 30,000, integer range
-1–86,400,000). Each node sets an absolute deadline in `common/close.c`.
-The client starts its deadline at application Finish and the server at
-service Finish. An incoming HTTP/2 WebSocket Close starts the deadline on
-either node if it arrives first. The same deadline covers waiting
-for request headers and DATA credit. Use fresh monotonic time, including between
-outgoing frames during long callbacks. Traffic, credit and progress never extend
-it. An early timer wake can rearm only for the remaining interval.
+The first normal-line close starts one WW deadline, even when Finish
+is parked behind input. HTTP gets only the remaining time. No HTTP
+timer runs for this drain. `misc.line-close-timeout-ms` in the instance
+configuration overrides the profile default for all normal lines.
+Both HTTP constructors reject `close-drain-timeout-ms` on presence.
+Remove that key from the node.
 
-Expiry, timer refusal, stream cancellation, malformed session or transport
-failure abort the affected drain. Discard undeliverable output, cancel the timer
-and settle attached roles once. Never wait for END_STREAM on a canceled stream.
-Ordinary HTTP/2, h2c and HTTP/2 WebSocket share these rules. Carrier idle limits
-and [TCP linger after handoff](./adapters.mdx#tcp-socket-close-lingering)
+The sole HTTP-specific timer is a detached `stay-alive` upload.
+`HttpClient/common/close.c` uses `close_drain.h` for 30 seconds from
+application detachment. Recheck fresh monotonic time between frames.
+This timer ends after successful terminal handoff. Peer Close can
+start a WW deadline on the retained wire without extending that bound.
+
+Expiry, timer refusal, stream failure or loss of required output
+abort the affected drain. Credit, PING and progress never extend either
+deadline. Carrier idle limits and
+[TCP linger after handoff](./adapters.mdx#tcp-socket-close-lingering)
 apply independently.
 
-Effective quiescence closes timer admission and detaches timer roots. Owner-worker
-Stop settles pending siblings when a wakeup was refused or canceled. It closes the
-client carrier gate and every retained carrier without waiting for the graceful
-deadline. Cancel retained timer handles before freeing HTTP state. The server
-settles its remaining borrowed wire slots, waiting halves and owned services.
-Release queued work on retirement. Physical holds can outlast the slot.
-See [shutdown ordering](../part7-shutdown-and-signals.mdx).
+WW quiescence cancels continuations. Owner-worker Stop aborts remaining
+client carriers, split transports, unmatched halves and server wires.
+Release timers, provider state and associations before their worker
+pools disappear. See [shutdown ordering](../part7-shutdown-and-signals.mdx).
 
 ## Focused checks {#http-validation}
 
@@ -641,4 +737,4 @@ CTest names below omit the `waterwall.` prefix.
 | Split pairing, ingress context and callback order | `httpclient_split_id_unit`, `httpclient_reentrant_finish_unit`, `httpserver_split_callback_boundary_unit`, `http1_split_roundtrip`, `http1_split_tcp_loopback` |
 | Coalesced multi-turn DATA, queued receive order and local receive charge | `httpclient_receive_streaming_unit`, `httpserver_receive_streaming_unit`, `http_receive_unit` |
 | Real cross-worker split transfer | `worker_context_helpers_unit` with HttpServer, [worker fixture](https://github.com/radkesvat/WaterWall/blob/main/tests/unittests/net/worker/http_split_workers_cases.c) |
-| Independent close, early responses and HTTP/2 credit | `httpclient_reentrant_finish_unit`, `httpserver_reentrant_finish_unit`, `http2_upload_close_probe`, `http2_service_close_probe` |
+| Independent close, early responses and HTTP/2 credit | `httpclient_reentrant_finish_unit`, `httpserver_reentrant_finish_unit`, `http2_upload_close_probe`, `http2_upload_close_tls_probe`, `http2_service_close_probe` |

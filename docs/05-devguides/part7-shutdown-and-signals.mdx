@@ -70,7 +70,9 @@ operations. Never introduce a second component-visible stopping flag.
 
 On POSIX, the asynchronous signal handler writes the first signal into a
 `volatile sig_atomic_t` mailbox and attempts to write one byte to a nonblocking
-self-pipe. A full pipe already represents a pending wake. The handler takes
+self-pipe. Worker 0 adopts this known pipe as a file with `wioGetFile()`.
+This keeps its reader on `read()` when the OS restricts socket discovery.
+A full pipe already represents a pending wake. The handler takes
 no application lock and performs no cleanup.
 
 Worker 0 consumes the mailbox and publishes a typed request. Block the exact
@@ -131,7 +133,7 @@ A worker publishes **`Quiesced`** only after all of the following hold.
   has closed ordinary admission, canceled its wakeup and unlinked ready
   and parked [feedback records](./part2-lines-and-callbacks.mdx#waiting-for-feedback).
   Undelivered events, including [blocked input](./part2-lines-and-callbacks.mdx#blocking-payload),
-  and required slot cleanup remain in the worker inventory until drain.
+  and required slot cleanup remain with the dispatcher for [drain](#8-lines-during-drain).
 - Accepted control posts have run, including asynchronous close requests.
   Their [close callbacks](./runtime/event-dispatch.mdx#wio-lifetime) run
   inline for matching live sockets. Preserve live transport owners and
@@ -172,7 +174,7 @@ alone cannot authorize inline execution on a loop. The
 [owner callback exit](./runtime/event-dispatch.mdx#owner-callback-exit)
 covers the entire captured batch. A pending stop request adds no
 checkpoint between messages, during a socket close or before the
-[eligible FIFO quantum](./part2-lines-and-callbacks.mdx#callback-boundary).
+[eligible dispatch pass](./part2-lines-and-callbacks.mdx#callback-boundary).
 
 At a closing checkpoint the worker closes message admission before raw-event
 admission. After that, core creation and scheduling refuse new normal work.
@@ -287,7 +289,7 @@ sequenceDiagram
     E-->>M: No active external callbacks
     Note over M,W: Loops, chains, tunnel state and pools remain live
     M->>W: Request drain
-    W->>W: Drain UDP sources, then onWorkerStop
+    W->>W: Drain tunnel dispatch, then UDP sources, then onWorkerStop
     W-->>M: Drained
     M->>M: onStop releases shared component resources
     M->>W: Request teardown
@@ -327,23 +329,25 @@ process containment and recovery](./runtime/windows-shutdown.mdx).
 
 Trace the creator of each exact line using [Part 2](./part2-lines-and-callbacks.mdx#who-may-destroy-a-line).
 `workerPerformDrain()` first calls `tunnelDispatchDrain()` while socket
-tables, line state and pools are available. It discards queued packet work,
-settles outstanding cleanup, closes affected normal lines through the
-remaining participants and releases queue references. Walk the worker's
-gate inventory even when the FIFO is empty. A blocked receiver can have
-parked input or just a waiting writer. Quiescence cancels the writer's
-wait and drain settles the line in both cases. See `caseEmptyGateDrain()`
-in `tests/unittests/net/tunnel_dispatch_buffering.h`.
+tables, line state and pools are available. It drains the closing table,
+cancels queued packet work and moves all normal lines on the
+[runnable and parked queues](./runtime/workers.mdx#worker-thread-identity--wid)
+to the Abort queue. The worker marks these lines before running any
+Abort cleanup. Otherwise one line's cleanup could open a sibling's last
+empty gate and remove it from drain. The worker settles pending Aborts
+and rechecks both queues for work added during cleanup.
 
-Cancel each delivery obligation without committing it. A companion's
-first Init may still be waiting for delivery. Its registered
-creator still owes cleanup. The worker checks each slot for a
-[queued cleanup request](./runtime/workers.mdx#worker-thread-identity--wid)
-and runs each still-owed routine once in place of delivering Finish
-to that slot. Forced cleanup retires a
-[transparent relay](./part2-lines-and-callbacks.mdx#completing-protocol-work)
-without forwarding or invoking its destructor again. A canceled wakeup
-alone does none of this.
+This covers empty gates, blocked grants, pending cleanup and deferred
+Finish even after quiescence cancels the fairness wake and ordinary
+decisions. An idle normal line may have no queue entry or closing deadline.
+Its owner must still track it and drain it at Stop.
+See `caseEmptyGateDrain()` in `tests/unittests/net/tunnel_dispatch_buffering.h`.
+
+Cancel remaining delivery obligations without commit. A creator whose
+first Init never ran still owes cleanup. Invoke `onLineCleanup` once with
+`kLineCleanupAbort` for outstanding protocol state. Never generate an
+ordinary Finish during forced cleanup. A [transparent relay](./part2-lines-and-callbacks.mdx#completing-protocol-work)
+retires without forwarding or invoking its destructor again.
 See `tests/unittests/net/line_task_scheduling_test.c` for a Finish awaiting
 delivery at quiescence.
 
@@ -352,7 +356,7 @@ and follows the selected path from the registered creator, crossing retired
 gaps to find the remaining participants. It settles the creator last if
 still attached. Even when the creator retired earlier, its identity keeps
 cleanup on that line's route. The [last hold](./part2-lines-and-callbacks.mdx#managed-close)
-can release the initial reference before stale queue entries settle.
+releases the initial reference after all participants retire.
 An abort entry for an already ended line releases its own reference
 without entering another frame. Packet drain leaves the
 [chain hold](./part4-packet-tunnels.mdx#what-a-packet-line-is) intact.
@@ -360,7 +364,7 @@ without entering another frame. Packet drain leaves the
 Socket close and line drain have separate owners. Enclose each lifecycle
 hook that can initiate work in an owner operation. Terminal socket loss can
 [notify an attached owner](./runtime/event-dispatch.mdx#wio-lifetime)
-inside the hook and submit ordered Finish. Explicitly detach before taking
+inside the hook and abort the affected line. Explicitly detach before taking
 over cleanup. The close callback can retire the owner before the hook
 continues. Once coordinated drain has begun, the owner settles resulting
 line cleanup at safe exits without reopening normal admission. Detach the
@@ -383,12 +387,10 @@ request still permits new associations, timers and lines in the admitted
 turn. Once effective quiescence begins, timers, watchers, new WIOs and
 connects refuse future normal work.
 
-During exclusive owner cleanup after loop admission closes, an existing
-forward can still carry final bytes to an attached companion. Preserve
-cross-line ordering and the exact selected edge. Leave older ordinary
-FIFO work for coordinated cancellation. A fresh reversal or queued Init
-cannot rely on another service turn. Once the dispatcher quiesces,
-cleanup and same-direction final output follow the drain rules above.
+Once the loop quiesces, reject ordinary flow delivery, including an Init
+or a final handoff. Settle the submitted buffer and any grant. Drain
+existing queues and close actions through forced cleanup. Use only a
+resource's independent teardown path after normal admission closes.
 See `caseShutdownRefusesReplacement` in the
 [stream bridge fixtures](./packets/stream-bridges.mdx).
 
@@ -404,21 +406,21 @@ setup refuse future timer-backed obligations during effective quiescence.
 
 Follow [normal close](./part2-lines-and-callbacks.mdx#managed-close).
 Detach associations before callbacks can reenter. A local initiator
-passes its cleanup routine to `tunnelCloseFrom(t, line, cleanup)`.
+calls `tunnelCloseFrom(t, line)` with cleanup registered on its tunnel.
 The current frame owns a local request. Calls to its slot wait until
 the frame returns. A cleanup guard can upgrade a transition to close
 without a second destructor. A [cross-line request](./part2-lines-and-callbacks.mdx#other-line-reentry)
 closes independent admission immediately and must survive cancellation
-of normal work. A handler receiving Finish owns cleanup and forwards
-only away from the sender. Worker drain settles remaining participants
+of normal work. In normal operation WW propagates Finish after the
+handler completes and runs the same cleanup hook once. Worker drain settles remaining participants
 before releasing reachable resources.
 
 The dispatcher retains each queued flow event and its line. Canceling
-the wake leaves the FIFO and cleanup obligations with the worker.
+the wake leaves all line queues and cleanup obligations with the worker.
 [Checked submissions](./part2-lines-and-callbacks.mdx#checked-payload)
 can already have counted for completion. Settle any reversible credit
 without debit when no receiver enters. Release each undelivered buffer
-and route snapshot, then the line's shared FIFO reference after the last
+and route snapshot, then the line's shared backlog reference after the last
 entry settles, while the pools still live.
 
 If a protocol schedules a separate [sibling notification](./part2-lines-and-callbacks.mdx#sibling-notifications-during-finish),

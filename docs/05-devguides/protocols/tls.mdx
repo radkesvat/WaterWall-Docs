@@ -34,7 +34,7 @@ Relay every downstream Est on the continuing line, including repeats during
 negotiation. Only the validated TLS record boundary triggers TlsClient's
 one-shot takeover callback. Completing the handshake never generates an Est.
 
-Keep application input in [dispatcher storage](../part2-lines-and-callbacks.mdx#busy-input-admission)
+Keep early client plaintext in [dispatcher storage](../part2-lines-and-callbacks.mdx#busy-input-admission)
 through negotiation. The [directional block](../part2-lines-and-callbacks.mdx#blocking-payload)
 lets handshake input, Est and terminal events continue. Each delivered
 input runs in one protected frame, including all its record-sized writes.
@@ -50,13 +50,25 @@ A later input waits for that frame to return.
   gate at takeover. TLS 1.3 waits for authenticated ACK and submission of
   CONFIRM. Both use the same pressure and replay rules as TlsClient.
   RealityServer transfers pressure across its visitor and protected branches.
-- **TlsServer** blocks downstream plaintext before protected Init. Leave
-  the backend reader running during negotiation. An outbound TLS client
-  may itself pause the frontend reader while waiting for a handshake
-  reply. Pausing both readers at startup can stall both handshakes.
-  After negotiation, wire and shaping pressure stop backend delivery.
-  Resume the backend after its waiting input and feedback settle.
-  Keep [raw fallback](#tlsserver-sni-fallback-admission) separate.
+- **TlsServer** completes TLS and submits the final handshake flight
+  before starting the protected service. ServerHello or HelloRetryRequest
+  commits the route but cannot start a backend. Replay a still-live
+  transport Pause after Init, then deliver plaintext coalesced with the
+  last flight. A backend can send a greeting without a first request.
+  Delaying Init keeps an outbound TlsClient's startup Pause from stopping
+  reads needed to finish the incoming handshake. Keep
+  [raw fallback](#tlsserver-sni-fallback-admission) separate.
+
+For direct and shaped output, block the plaintext receiver before pausing
+its producer. A wire hold and local hold clear independently. When both
+clear, unblock even if a source Finish waits behind the plaintext.
+Wait for this receiver's input and return pressure before resuming a live
+producer. See `tls_stacked_acceptance_test.c` in `tests/unittests/tunnels/tls/`
+for a queued final client flight across worker yields. In the same
+directory, `tlsserver_line_failure_test.c` checks deadline expiry,
+worker stop and cancellation before acceptance. The HTTP/2
+[TLS writer cases](./http.mdx#http2-output-progress) cover a short TCP
+write and the resulting pressure.
 
 TlsServer preserves byte order independently in each direction.
 
@@ -108,19 +120,22 @@ If the loop refuses a timer, remove the delays from records already queued.
 A wire Pause stops ordinary output until Resume. An armed deadline can
 expire meanwhile. Never schedule a repeating wake just to check pressure.
 
-Before releasing a ready record, check feedback, the next receiver's
-block and `tunnelNeighborPayloadFits()` while the queue still owns its buffer.
-An empty block can still prevent delivery. Wait for
-that hop with `tunnelAfterNeighborGateClears()` when necessary. Waiting for all
-payloads in the direction could include this node's own blocked plaintext.
-Yield after 64 records and arrange another turn for any ready suffix.
-A last write can leave a Pause pending. Settle it before releasing the source.
+Before releasing a ready record, check the next receiver's gate and
+relevant return pressure while the queue still owns its buffer. Use
+`kTunnelDecisionWritable` for a closed gate, including an empty one.
+Waiting for the whole direction would include this node's own blocked
+plaintext. Yield after 64 records and arrange a new turn for a ready
+suffix. A final write can leave a Pause pending.
 
-Timer and independent wake callbacks check `lineCanStartWork()` and start
-only in a fresh batch. Keep the line alive across each handoff and
-recheck the slot and TLS resources. Cancel waits and timer before
-clearing the slot. Inbound traffic can retire shaping too. Reopen
-waiting plaintext there even when retirement canceled the timer.
+Use `tunnelDispatchAdmitCallback()` on handshake and record timers and
+on each independent output wake, even when the wire is paused. The
+dispatcher already checks the [line deadline](../part2-lines-and-callbacks.mdx#deadline-admission)
+for a writable decision. Retain the line across handoffs and recheck
+`lineCanStartWork()` and the TLS resources, even
+after Unblock. A waiting Finish can enter synchronously. Cancel wakes
+and the timer before clearing the slot. Inbound traffic can retire
+shaping too. Reopen waiting plaintext there even when retirement canceled
+the timer.
 
 See `tunnels/Internals/TlsRecordShapingCommon/src/output_queue.c` and
 `testOutputQueueReuse()` in `tests/unittests/tunnels/tls/tls13_record_shaping_test.c`
@@ -238,20 +253,19 @@ verify record ordering, retry behavior or ownership against the newer library.
 
 ## TLS close and fallback completion {#tls-close-and-fallback-completion}
 
-TlsClient and TlsServer borrow a normal line. A local error requests
-`tunnelCloseFrom()` with the TLS cleanup routine. A received Finish owns its
-own cleanup and continues away from its sender. Follow
-[directional dispatch](../part2-lines-and-callbacks.mdx#directional-dispatch)
-for every write, including a final alert. A reverse notification can wait
-until the active frame returns. Once submitted, a record belongs to dispatch
-even if the sender's TLS state has since been cleared.
+TlsClient and TlsServer borrow a normal line. Register
+`onLineCleanup` to release TLS resources on both normal close and Abort.
+Use [directional dispatch](../part2-lines-and-callbacks.mdx#directional-dispatch)
+for every write, including a final alert. A submitted record belongs to
+WW even after TLS cleanup.
 
-Submit the last handshake flight before opening plaintext delivery.
-On cleartext Finish, dispatch delivers ready plaintext in order, then
-cancels any suffix still waiting on negotiation, shaping or wire pressure.
-Both TLS endpoints cancel the timer and hand off already encrypted
-records in order without waiting for their delay or a Resume.
-Receiver admission limits still apply.
+A cleartext Finish waits behind accepted plaintext during negotiation,
+record shaping or wire pressure. The first close starts the WW deadline.
+Permit handshake replies and ordinary output progress during that wait.
+When Finish enters, cancel the shaping timer and submit previously
+encrypted records in order without waiting for their delay or a Resume.
+WW orders the remaining Finish behind these submissions. Loss of
+required output aborts the line.
 
 - TlsClient closes the transport without `SSL_shutdown()`. Peer
   `close_notify` requests local close without a reply.
@@ -277,6 +291,15 @@ storage so a failed trial leaves the original bytes available. During TLS 1.2
 visitor selection, keep the original while trying a mutable copy. After
 authorization, decrypt the owned record in place.
 
+One application Payload can span several records. If RealityClient cannot
+build an upstream application record or RealityServer cannot build a
+downstream one, recycle the remaining plaintext buffer once, call
+[`tunnelFailLine()`](../part2-lines-and-callbacks.mdx#managed-close) on
+the borrowed line and return. Earlier records already belong to WW.
+An orderly Finish would make a partial write look complete. See
+`testClientRecordRefusal()` and `testServerRecordRefusal()` in the
+Reality lifecycle fixture.
+
 The client uses a private TlsClient on the borrowed normal line. Its
 one-shot handshake callback runs inside the TLS frame. The owner can capture
 the binding, release TLS 1.2 state and open its own application gate,
@@ -292,6 +315,13 @@ Send those bytes and the owner's controls through the same private TLS
 slot so a queued KeyUpdate cannot be overtaken by CONFIRM. A Close or
 Fatal result tells the caller to retire its own slot. Keep the retained
 TLS state until the authenticated boundary or cleanup.
+
+RealityClient saves application read pressure until Reality is active.
+For TLS 1.3, the wire must remain readable after TLS completion so the
+ACK can release pending uploads. Send CONFIRM, apply any still-current
+read hold for a live source, then open the upload gate. TLS 1.2 applies
+the same read hold on takeover. Earlier plaintext in WW stays ahead of
+source Finish during the wait. No Resume goes to a closed source.
 
 RealityServer borrows the frontend. Its ordinary `next` edge remains
 unused until authorization. In `RealityServer/upstream/init.c` it creates
@@ -309,43 +339,57 @@ and carries no parser state.
   before releasing the first decoded bytes. A Resume delivered before
   startup clears the latch. A Resume or new input submitted to the
   frontend during Init follows the older unread tail.
-  If the service refuses Init, discard the first decoded payload. A failed
-  candidate at the configured limit commits visitor mode before later
+  If the service refuses Init, discard the first decoded payload.
+  Frontend Finish during Init or Pause instead withdraws the read hold
+  and keeps earlier authenticated records ahead of the service's Finish.
+  See `testServerTls12ProtectedStartup` in the Reality lifecycle fixture.
+  A failed candidate at the configured limit commits visitor mode before later
   input from the destination can run.
 - **Toward the frontend.** A visitor response carries its own line identity.
-  Its frontend link must still be live and below the downstream cutoff.
-  Previously submitted wire bytes stay ahead of the TLS 1.3 ACK. At a
-  partial record, submit just the prefix through that record's end. Once
+  `realityserverFrontend()` checks admission on the linked frontend
+  before using its state. Each line has its own closing deadline.
+  The frontend must still be below the downstream cutoff.
+  The two lines rotate independently. A reply can reach the frontend
+  before the frontend processes REQUEST. Keep all previously submitted
+  wire bytes ahead of the TLS 1.3 ACK. At a partial record, submit just
+  the prefix through that record's end. Once
   the cutoff is published, suppress later visitor replies even if they were
   queued ahead of visitor cleanup. Release visitor read pressure after ACK
-  for TLS 1.3 or after protected Init for TLS 1.2. Wait for queued feedback
-  so a new protected Pause stays effective.
+  for TLS 1.3 or after protected Init for TLS 1.2. A
+  [pressure wake](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+  checks the protected output path before releasing that hold. A protected
+  Pause queued behind earlier Est notifications must keep reads stopped
+  across a worker yield. See `testServerTls12ReleasesCoverPressure()` in the
+  Reality lifecycle fixture.
 
 Visitor Finish before the cutoff normally closes the frontend. It propagates
 any observed peer write shutdown. Once the ACK is submitted, the frontend
 can still receive CONFIRM. On frontend Finish while pending, submit its
-remaining prefix before retiring a live visitor. Quiescence prevents new
-visitors. Worker Stop detaches and retires surviving pairs while the worker's
-chains and pools still exist.
+remaining prefix before retiring a live visitor. `realityserverCleanup()`
+detaches both links before requesting retirement. An Abort on a required
+member aborts its peer. Quiescence prevents new visitors. Worker Stop
+aborts surviving visitors while chains and pools still exist.
 
 RealityServer completes the current protected write before processing
-the next one. Input submitted during protected Init or output waits in
-the [worker FIFO](../part2-lines-and-callbacks.mdx#directional-dispatch).
+the next one. Input submitted during protected Init or output waits on
+[that line](../part2-lines-and-callbacks.mdx#directional-dispatch).
 On delivery, check that the incoming wire bytes and unread tail fit the
-read stream's 32-bit length before appending. The visitor forwards on
-a different line and needs a frontend lifetime hold through that call.
+read stream's 32-bit length before appending. A visitor callback submits
+to the frontend on a different line. That line can run after the callback
+returns. Its detached visitor can never deliver protected plaintext.
 
-See `tests/unittests/tunnels/reality/reality_close_lifecycle_server.c` and
-`reality_close_lifecycle_client.c` for ordering, branch changes and competing close.
+See `testServerDelayedBoundary()` in
+`tests/unittests/tunnels/reality/reality_close_lifecycle_server.c` for
+varied visitor backlog around a partial record. The client fixture covers
+the ACK wait, source Finish and cancellation of a saved read hold.
 
 ## RealityClient terminal Finish {#realityclient-nested-terminal-finish}
 
 RealityClient publishes terminal state before submitting a single permitted
-fatal alert. A competing Finish waits for the current callback. A retiring
-sender rejects new work and sends Finish only to initialized neighbors.
-The dispatcher orders an accepted alert before Finish at the wire and
-discards later deliveries to a retired slot. Received Finish propagates
-only away from the sender.
+fatal alert. A competing Finish waits for the current callback.
+WW orders the accepted alert before Finish at the wire, discards late
+deliveries to a retired slot and forwards received Finish only away from
+the sender. Abort invokes cleanup without generating a terminal record.
 
 An authenticated peer `close_notify` is consumed without a reply or a
 wait for TCP EOF. A locally detected authenticated record error may produce
@@ -369,7 +413,10 @@ trailing bytes, and the handshake deadline covers incomplete input.
 Retained snapshots use compact byte copies and coalescing; never retain a full
 receive allocation for each tiny fragment merely because the logical byte count
 is below the limit. Copies carry the line pool's left padding for later replay.
-ServerHello, including HelloRetryRequest, commits the protected TLS branch.
+ServerHello, including HelloRetryRequest, commits the TLS route. Start
+the protected backend only after successful negotiation. Later failure
+never selects fallback. See `tlsserver_sni_fallback_test.c` for both
+outcomes after a retry.
 Starting fallback releases TLS state and disarms the deadline before Init.
 Queue the entire transcript, including the triggering plaintext input, then
 publish the selected entry and submit Init. Retire on failure to initialize
@@ -380,9 +427,9 @@ can follow a successful Init and already submitted bytes.
 Hold later input behind the startup FIFO. After branch Init, mark the
 branch initialized, replay any remaining client Pause and release the
 startup barrier. A Resume before Init cancels that pending Pause. Relay
-subsequent Pause and Resume notifications, including duplicates, while
-preserving local shaping pressure. The protected branch holds application
-input through Pause.
+subsequent fallback Pause and Resume notifications, including duplicates.
+The protected branch combines pressure as described under
+[handshake and plaintext pressure](#handshake-pressure).
 See `TlsServer/common/fallback.c` and
 `tlsserver_fallback_finish_lifetime_test.c`.
 

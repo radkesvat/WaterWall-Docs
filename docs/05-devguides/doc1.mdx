@@ -79,11 +79,11 @@ See [logical holds, admission and references](./part2-lines-and-callbacks.mdx#li
 | Role in this tunnel | What happens at close |
 | --- | --- |
 | Owned normal line | Its creator detaches producers and cleans up. The [dispatcher](./part2-lines-and-callbacks.mdx#managed-close) releases the initial reference. |
-| Borrowed normal line | Request local close with the tunnel's cleanup routine. On received Finish clean up and never reflect a callback toward the sender. |
+| Borrowed normal line | Register `onLineCleanup` on the tunnel. On received Finish complete or defer, never reflect toward the sender. |
 | Chain-owned packet line | A worker reuses it across many packets. Classify the handler and direction using [Part 4](./part4-packet-tunnels.mdx). Only chain teardown releases the line. |
 
 One connection can use multiple lines. For example, an HTTP/2-capable client
-borrows the application line and owns a carrier line. It can finish the
+with `stay-alive` borrows the application and owns a carrier line. It can finish the
 application while the carrier drains accepted bytes. Choose these independent
 lifetimes before `Init`. Keep each new owned line on its designated worker
 and register it for cleanup before the first callback. See the
@@ -179,7 +179,8 @@ the corresponding fields.
 | Downstream toward `prev` | `tunnelPrevDownstream*` | `tunnelDownstream*` |
 
 Resolve a route, fallback or helper branch with `tunnelGetBranchEntry()`.
-Keep one entry for each ordered stream. On a normal line, even a
+On a normal line, dispatch remembers the [selected path](./runtime/topology.mdx#selected-edges)
+so neighbor helpers can follow it. Even a
 [transparent relay](./part2-lines-and-callbacks.mdx#permanent-per-line-tunnel-bypass)
 remains in the route. Only worker packet lines can skip bypassed hops.
 Never invoke or capture another tunnel's callback fields directly, including for a
@@ -193,13 +194,18 @@ tunnelNextUpstreamPayload(t, line, buf);
 return;
 ```
 
-The helper takes ownership of `buf` at handoff.
+The helper takes ownership of `buf` at handoff. On a normal line
+[ordinary forwarding](./part2-lines-and-callbacks.mdx#dispatch-through-helpers)
+needs no separate check for a closed edge. WW recycles a refused buffer.
 [Directional dispatch](./part2-lines-and-callbacks.mdx#directional-dispatch)
 runs one line at a time on each worker. On a normal line, an idle
 receiver can run inline in the same direction. Calls to the current
-receiver or an active ancestor wait in the worker FIFO. Reversals, calls
+receiver or an active ancestor wait in the line's queue. Reversals, calls
 to backlogged receivers and sends to a different line also wait, even a
-fresh companion's Init. The active-slot rule is specific to normal lines.
+fresh companion's Init. Workers rotate among ready lines. Within one line
+the earliest eligible event runs first. An owner that depends on a
+particular handoff between lines must observe its outcome explicitly.
+The active-slot rule is specific to normal lines.
 Worker packet lines keep their own [bypass rules](./part2-lines-and-callbacks.mdx#packet-line-bypass).
 
 With [PipeTunnel](./protocols/pipe-tunnel.mdx#pipetunnel-worker-handoff),
@@ -207,15 +213,18 @@ the destination worker can run Init before the source callback returns.
 
 On a normal line, the dispatcher protects the current handler's slot
 while it forwards. A receiver can [block Payload](./part2-lines-and-callbacks.mdx#blocking-payload)
-until it is ready. Runnable and blocked bytes share the
-[directional limits](./part2-lines-and-callbacks.mdx#busy-input-admission).
+until it is ready. By default runnable and held events in both directions
+share [one 8 MiB storage budget](./part2-lines-and-callbacks.mdx#busy-input-admission).
 A tunnel accounts separately for storage it retains after entry.
 Queued work waits for the [whole event callback](./part2-lines-and-callbacks.mdx#callback-boundary).
 A direct caller outside a protected operation can see the line close
 before the helper returns. [Wait for feedback](./part2-lines-and-callbacks.mdx#waiting-for-feedback)
 before acting on the result of a queued reply.
 Each normal tunnel [retires only its own slot](./part2-lines-and-callbacks.mdx#managed-close).
-Other participants can continue until Finish reaches them.
+The dispatcher propagates normal Finish after accepted input and any
+deferred work. Other participants can continue on open edges. Losing
+required stream bytes calls for Abort. Both paths use the registered
+cleanup hook.
 [Part 2](./part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks)
 shows when to hold a reference and when to check a local resource.
 
@@ -279,9 +288,26 @@ ordering, cancellation and rollback.
 
 ## A minimal tunnel skeleton {#a-minimal-tunnel-skeleton}
 
+`Template` is a Layer 4 relay on a borrowed normal line. Its entire
+[constructor](https://github.com/radkesvat/WaterWall/blob/main/tunnels/template/instance/create.c)
+is shown below.
+
+```c
+tunnel_t *templateTunnelCreate(node_t *node)
+{
+    return tunnelCreate(node, 0, 0);
+}
+```
+
+The two zeroes reserve no private instance or line state. The relay still
+occupies a dispatch slot. It inherits forwarding, managed Finish and the
+default instance lifecycle. It can return the result directly, including
+`NULL` on refusal. See [when to add state or callbacks](./part5-tunnel-anatomy.mdx#avoiding-redundant-checks-and-state).
+
+**Add a handler when the protocol has work to do.** For example,
 `KeepAliveServer` uses per-line state and the default instance lifecycle. Its
 [constructor](https://github.com/radkesvat/WaterWall/blob/main/tunnels/KeepAliveServer/instance/create.c)
-shows the five overrides needed here.
+registers four flow handlers and one cleanup hook.
 
 ```c
 tunnel_t *keepaliveserverTunnelCreate(node_t *node)
@@ -292,18 +318,24 @@ tunnel_t *keepaliveserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &keepaliveserverTunnelUpstreamInit;
-    t->fnFinishU  = &keepaliveserverTunnelUpstreamFinish;
-    t->fnPayloadU = &keepaliveserverTunnelUpstreamPayload;
-    t->fnFinishD  = &keepaliveserverTunnelDownstreamFinish;
-    t->fnPayloadD = &keepaliveserverTunnelDownstreamPayload;
+    t->fnInitU       = &keepaliveserverTunnelUpstreamInit;
+    t->onLineCleanup = keepaliveserverCleanup;
+    t->fnFinishU     = &keepaliveserverTunnelUpstreamFinish;
+    t->fnPayloadU    = &keepaliveserverTunnelUpstreamPayload;
+    t->fnPayloadD    = &keepaliveserverTunnelDownstreamPayload;
 
     return t;
 }
 ```
 
+The upstream `Finish` handler aborts the line if the
+[frame reader](./protocols/keepalive.mdx#framing) still expects header or
+body bytes. Downstream `Finish` uses the default handler. The
+[dispatcher](./part2-lines-and-callbacks.mdx#managed-close) propagates a
+clean `Finish` in the incoming direction. On normal close or Abort, it calls
+`onLineCleanup` once to release the frame reader and clear the slot.
+
 The constructor leaves `Pause` and `Resume` at their forwarding defaults.
-`tunnelCreate()` forwards the supported normal events in the same direction.
 `packettunnelCreate()` also forwards packet lifecycle events both ways
 and requires payload overrides. Adapter constructors reject disabled edge
 callbacks. See [Part 5](./part5-tunnel-anatomy.mdx#callback-overrides) for
@@ -334,7 +366,7 @@ Check its callers and ownership assumptions before adopting the pattern.
 | `MuxClient` | Owned parent lines and borrowed children during reentrant callbacks |
 | `PacketsToStream`, `StreamToPackets`, `PacketsToConnection` | Packet and stream lifetimes at a bridge |
 | `PingClient`, `PingServer` | ICMPv4 transforms in opposite directions |
-| `template` | Normal Layer 4 relay callbacks, including slot cleanup in each Finish direction |
+| `template` | [Default forwarding](#a-minimal-tunnel-skeleton) on a borrowed normal line with no private state |
 
 ## Reuse existing containers and helpers {#reuse-existing-containers-and-helpers}
 
@@ -393,7 +425,7 @@ The `ww/bufio/` source map groups each implementation with its header.
 | Transparent relay | A normal-line hop whose protocol work has ended. The dispatcher forwards through it until Finish. |
 | Packet bypass | Permanent exclusion of a tunnel from flow dispatch on one worker packet line. |
 | Reentrancy | A callback enters the tunnel again before an earlier call returns. |
-| Reflection | Sending a callback back toward a side that has already finished. |
+| Reflection | Delivering a new callback back to a side that has already finished. WW prevents this at a sealed normal-line edge. |
 | WID / `kInvalidWID` | Registered worker slot index / the unregistered sentinel `UINT8_MAX`. |
 | WIO | A `wio_t` event-loop I/O handle owned by one worker during normal operation. |
 | Admission | The decision to accept new work and take responsibility for its completion or cancellation. |

@@ -36,7 +36,8 @@ Those answers determine the state, callbacks and shutdown hooks your tunnel need
    and `ww/net/chain.c`. Follow the [task index](./start-here.mdx) for additional
    contracts. For framing, inspect `ww/bufio/shiftbuffer.h`,
    `ww/bufio/buffer_pool.h` and the padding declared by nearby nodes.
-3. Compare a [reference tunnel](./doc1.mdx#good-reference-tunnels) against the
+3. Check [what the dispatcher already guarantees](#avoiding-redundant-checks-and-state).
+   Compare a [reference tunnel](./doc1.mdx#good-reference-tunnels) against the
    contract and callers. Check [shared helpers](./doc1.mdx#reuse-existing-containers-and-helpers)
    before creating a private queue, parser or timeout scheduler.
 4. Trace reentrant callbacks, refusals and cleanup for every initialized
@@ -60,8 +61,8 @@ normal line independently.
 
 | Work remaining at close | Representation |
 | --- | --- |
-| Ordered output followed by close on a normal line | Hand off accepted bytes while the destination is attached. Request [local close](./part2-lines-and-callbacks.mdx#managed-close) with `tunnelCloseFrom(t, line, cleanup)` before destroying the slot. |
-| Protocol output still needs credit, an ACK or a later pump | Establish separate application/carrier or wire/service lines at startup. Keep queues and protocol state on the surviving leg or session. |
+| Ordered output followed by close on a normal line | Hand off accepted bytes while the destination is attached. Request [local close](./part2-lines-and-callbacks.mdx#managed-close) with `tunnelCloseFrom(t, line)` and let WW run registered cleanup. |
+| Protocol output still needs credit, an ACK or a later pump | Use `tunnelDeferFinish()` with a specific drain wake when this work ends with the line. Give sessions or separate transport legs that must outlive it their own ownership and time bound. |
 | Only an OS resource needs asynchronous cleanup | Detach the resource and copy the data needed by its cleanup object. Close the normal line immediately. |
 | Closing a line affects a sibling | Detach group membership and record the pending sibling obligation. [Cross-line delivery](./part2-lines-and-callbacks.mdx#other-line-reentry) waits for the current traversal. Settle the original line independently. |
 | Persistent layer-3 state | Use the chain-owned [packet line](./part4-packet-tunnels.mdx#what-a-packet-line-is). Classify each normal companion separately. |
@@ -77,10 +78,12 @@ Stop must settle both active and detached work while neighbors and pools live.
 
 <Anchor id="address-context-metadata-ownership" /> Decide which
 [routing and identity fields](./runtime/routing-context.mdx#address-context-metadata-ownership)
-the companion inherits. For example, an HTTP/2-capable HttpServer establishes
-its wire and service roles before protocol detection. Even a raw upgrade
-relays across those roles. VmessServer selects its TCP service before backend
-Init. Neither path swaps identities during close. Keep association state private
+the companion inherits. For example, [direct HttpServer](./protocols/http.mdx#http-specific-rules)
+keeps the borrowed line through protocol detection and can defer Finish there
+while an HTTP/2 response waits for credit. Only the split server creates a
+service line when it pairs the two transports. [VmessServer](./protocols/vmess.mdx#tcp-service-close)
+creates its TCP service before backend Init so the wire can finish a response
+after the service retires. Keep association state private
 to the implementation and preserve public operation payloads. If a shared
 declaration changes, follow the [external-node ABI](#external-node-abi) rules.
 
@@ -141,7 +144,10 @@ mode when adding helpers. Separate-file unit builds can miss collisions.
 
 Compare each handler with the chosen constructor's defaults.
 
-- `tunnelCreate()` forwards the [normal event directions](./part2-lines-and-callbacks.mdx#the-six-flow-callbacks).
+- `tunnelCreate()` supplies defaults for the [normal event directions](./part2-lines-and-callbacks.mdx#the-six-flow-callbacks).
+  WW propagates normal Finish after handler completion. Register
+  `onLineCleanup` for local resources. Leave Finish at its default unless
+  the role needs protocol work, validation or a drain.
   Its defaults for the two packet-only directions abort. Install `fnInitD`
   or `fnEstU` only for a worker packet line.
 - `packettunnelCreate()` forwards lifecycle events in both directions. Its default
@@ -226,6 +232,7 @@ node templates.
 | `kNodeFlagSingleton` | At most one instance of this type per configuration file. |
 | `kNodeFlagSupportsSplice` | All reachable paths handle ordinary and splice input safely. |
 | `kNodeFlagBlocksSplice` | Disables splice for the entire expanded chain, even if support is also advertised. |
+| `kNodeFlagStreamRelay` | In both directions on a normal stream, the tunnel has no use for new bytes once the [reader beyond it has left](./part2-lines-and-callbacks.mdx#departed-reader). Only declare this if producers may discard those bytes before this tunnel processes them. |
 | `kNodeFlagDnsTransportUnsupported` | The configured input cannot carry both UDP DNS and TCP fallback. The resolver rejects it as a DNS entry. |
 | `kNodeFlagHandlesPacketHeadInit` | Start packet Init at this head so it can initialize its state and forward once. |
 | `kNodeFlagSupportsTrustedPacketChecksums` | Declares capability for the direct packet-pair checksum contract. |
@@ -253,6 +260,29 @@ mismatched descriptor before resolving or invoking the node getter.
 On Windows the DLL and host must use the same C11 or Interlocked atomic
 backend because it affects the public layout.
 
+**Check linkage separately.** A compatible dynamic library can register
+its own handlers and lifecycle hooks. WaterWall can dispatch an event to
+one of those handlers. The handler can use inline queries such as
+`lineIsAlive()` and `lineCanStartWork()` under the usual
+[worker and lifetime rules](./part2-lines-and-callbacks.mdx#line-lifetime-refcount-and-alive).
+
+The [directional helpers](./part2-lines-and-callbacks.mdx#dispatch-through-helpers)
+and [Payload gates](./part2-lines-and-callbacks.mdx#blocking-payload)
+call functions in `ww/net/tunnel_dispatch.c` directly. Checking a selected
+edge with `tunnelNeighborIsAttached()` or `tunnelCanSend()` also requires the
+runtime. The [checked Payload API](./part2-lines-and-callbacks.mdx#checked-payload)
+in `ww/net/tunnel_admission.h` is exposed through `ww/wwapi.h` and uses
+the same runtime. Dispatch frames and queue records remain private.
+Transparent forwarding, local or one-sided close, Abort,
+Finish deferral and completion, packet bypass and feedback waits require it too.
+The stock executable does not export these functions to dynamic libraries.
+An unresolved import can prevent the library from loading before WaterWall
+checks its descriptor. See `CMakeLists.txt` and `ww/node_builder/node_library.c`.
+
+Build a node that needs those operations into WaterWall so it uses the
+same runtime as the worker that owns the line. Linking a separate copy of
+the static `ww` library into a plugin would give it its own runtime state.
+
 When changing a shared declaration, check field offsets, bit positions,
 alignment, the base of the protocol storage and the pool item size.
 Two builds can agree on `sizeof(line_t)` yet read the worker ID or a
@@ -272,17 +302,10 @@ and its tests together.
 
 Check the affected shared declarations and their callers.
 
-- `tunnel_t` includes lifecycle callbacks, a transport-refusal limiter and
-  six host function pointers. `fnDispatchFlow` sits beside the two Payload
-  handlers. The other five handle close, transparency, packet bypass,
-  neighbor attachment and [Payload gates](./part2-lines-and-callbacks.mdx#blocking-payload).
-  Both `tunnelCreate()` and `tunnelchainInsertAt()` call `tunnelBindHostCallbacks()`
-  so a node that allocates its own tunnel receives the same bindings at
-  insertion. Only the host sets these fields. Use the
-  [directional helpers](./part2-lines-and-callbacks.mdx#dispatch-through-helpers)
-  to preserve the sender even at a merge with no unique `prev`. Header-only
-  nodes cannot link private worker functions such as the dispatcher
-  readiness and feedback services.
+- `tunnel_t` holds the node's flow handlers, lifecycle hooks, `onLineCleanup`,
+  optional per-direction Payload admission tables and a transport-refusal
+  limiter. Runtime functions are shared across instances. Check the offset
+  of the aligned `state` array when changing the fields before it.
 - `line_t` groups the fields used during dispatch ahead of the larger
   routing and user records in `ww/net/line_types.h`. The header-only
   [lifetime query](./part2-lines-and-callbacks.mdx#line-lifetime-refcount-and-alive)
@@ -293,25 +316,29 @@ Check the affected shared declarations and their callers.
   Dispatch state includes the `pending_init` pointer to the
   [queued Init receiver](./part2-lines-and-callbacks.mdx#receiver-state-and-yielding),
   a pointer to the optional [selected route](./runtime/topology.mdx#selected-edges),
-  counts for runnable work, runnable upstream events and the full backlog,
-  cleanup linkage and an optional `payload_budgets` pointer to the
-  [directional allowances](./part2-lines-and-callbacks.mdx#busy-input-admission).
-  A flag records whether this line has an [ordered decision](./part2-lines-and-callbacks.mdx#waiting-for-feedback)
-  pending. The lists of later decisions and waiters on this line's backlog
-  precede the routing context, 16-byte mark and user records. The mark
-  has a separate presence bit. Routing embeds two `address_context_t`
+  runnable and backlog counts, a closing deadline and a table handle.
+  One `dispatch_link` connects the line to a [worker queue](./runtime/workers.mdx#worker-thread-identity--wid).
+  `dispatch_queue` points to that queue or is `NULL` while unlinked.
+  The line keeps all queued events in submission order. A normal line
+  also holds the ordered `ready_receivers` list
+  and a separate list of close actions. It embeds its own
+  [queue budget](./part2-lines-and-callbacks.mdx#busy-input-admission)
+  and two directional bindings with cached costs. Initialize both
+  pointers only at the allocation's final address.
+  One `feedback_waiters` list holds [continuations](./part2-lines-and-callbacks.mdx#waiting-for-feedback)
+  currently blocked by this line. Any eligible continuation may proceed
+  independently. The routing context, 16-byte mark and user records follow.
+  The mark has a separate presence bit. Routing embeds two `address_context_t`
   structures with their port and domain fields.
   Packet checksum requests belong to
   the buffer via `sbufSetRecalculateChecksum()` and `sbufGetRecalculateChecksum()`.
 - `worker_t` embeds the [owner-local dispatcher](./runtime/workers.mdx#worker-thread-identity--wid)
-  with its runnable list head, delivery context, ready decisions and blocked
-  receiver inventory. The list head determines whether the FIFO is empty.
-  A `tunnel_feedback_wait_t` records the
-  [wait kind](./part2-lines-and-callbacks.mdx#waiting-for-feedback),
-  participating lines, any direction and receiver, and whether it is
-  the primary line's first ordered decision. Its single link
-  belongs to the primary line's queue of later decisions, one line's
-  backlog waiters or the worker's ready queue.
+  with `runnable`, `parked` and `aborts` queues, one closing table, delivery
+  context and separately scheduled decisions. Each `tunnel_feedback_wait_t`
+  records the [dependency](./part2-lines-and-callbacks.mdx#waiting-for-feedback),
+  lines, owner, direction, drain permission and any producer record limit.
+  Distinct links track the worker's decision inventory, owner slot and current
+  scheduling queue.
   `worker_t` also embeds `dns_resolver_t` with custom transport readiness
   state. The descriptor covers `wloop_t` and `wio_t` in `wevent.h`, including the
   boundary hook, owner-local WIO reference count, terminal and detached
@@ -319,6 +346,9 @@ Check the affected shared declarations and their callers.
   [callback contract](./runtime/event-dispatch.mdx#owner-callback-exit)
   and [WIO accessors](./protocols/sockets.mdx#wio-descriptor-ownership)
   when rebuilding external code.
+- The public `traffic_shaper_t` in `ww/net/traffic_shaper.h` embeds the
+  [reader close decision](./protocols/limits.mdx#speedlimit-independent-drains).
+  Check its layout in nodes that allocate one shaper for each direction.
 - `user_t` includes the membership generation and runtime accounting state.
   Public summaries and accounting snapshots carry that generation too.
   Follow [membership ownership](./protocols/authentication.mdx#active-memberships)
@@ -332,7 +362,9 @@ See [the descriptor example](./part7-shutdown-and-signals.mdx#external-nodes)
 and `tests/unittests/external_node_abi.cmake` for loader checks.
 `tests/unittests/core/legacy_node_compatibility_test.c` checks that the
 host and library agree on the offsets of tunnel state and per-line protocol
-state. It exercises normal cleanup and packet bypass through an external relay.
+state. The host delivers events to an external endpoint. The fixture checks
+inline queries, cleanup on normal close and Abort, packet Finish absorption
+and lifecycle ordering.
 
 #### Line allocation layout {#line-allocation-layout}
 
@@ -440,6 +472,28 @@ BIO, then handle library errors and callback-driven state loss at runtime.
 
 ### Avoiding redundant checks and state {#avoiding-redundant-checks-and-state}
 
+**Rely on dispatcher guarantees.** Check which ordering, lifetime, routing
+and callback exclusion guarantees apply to this line, slot and operation.
+Use them directly. Add a guard, queue, reference, callback or private field
+only for a distinct responsibility. Two copies of a decision can disagree
+when a peer closes or a worker yields.
+
+| What the dispatcher handles on a normal line | What the tunnel may still need to do |
+| --- | --- |
+| [One flow callback at a time per slot](./part2-lines-and-callbacks.mdx#directional-dispatch) | Serialize access to a protocol engine shared by several lines. |
+| [Ordered delivery](./part2-lines-and-callbacks.mdx#receiver-state-and-yielding) of queued input at a receiver | Buffer an incomplete frame or coordinate a handoff between independent lines. |
+| [Protection of the current slot](./part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks) across ordinary forwards | Protect a companion line independently and recheck its association before continuing. |
+| [Forwarding along the selected route](./runtime/topology.mdx#selected-edges) | Choose the branch at Init. For example, `TcpUdpConnector` needs no private per-line copy of that choice for forwarding. |
+| [Finish propagation and cleanup](./part2-lines-and-callbacks.mdx#managed-close) | Validate the last frame and release owned resources in `onLineCleanup`. Defer Finish only when required work must continue after return. |
+| [Rejection of new sends across a sealed edge](./part2-lines-and-callbacks.mdx#departed-reader) | Release a hold for a departed reader while still processing acknowledgments for earlier writes. |
+
+The [Template relay](./doc1.mdx#a-minimal-tunnel-skeleton) inherits every
+flow handler. For a two-line example, [VmessServer](./protocols/vmess.mdx#tcp-service-close)
+uses `tunnelAfterLinkedPayloadFor()` with drain permission. That wait already
+retains both allocations and protects the callback, so it needs no separate
+drain token. The parser still checks that the service can accept the next
+upload because the service can detach during the wait.
+
 Remove a check only if a precondition, earlier validation or API guarantee
 establishes it on every reachable path and intervening work cannot invalidate
 it. A rare branch or missing test provides no such guarantee.
@@ -508,11 +562,10 @@ line-state helpers. For nodes with state, apply these rules.
    `lineZeroState(ls, sizeof(*ls))`. This clears the aligned reservation,
    including padding, in every build. Keep offsets and rounded lengths explicit
    for composite layouts.
-5. On a normal line pass the destructor through a
-   [cleanup callback](./part2-lines-and-callbacks.mdx#managed-close) when
-   requesting local close or [transparent forwarding](./part2-lines-and-callbacks.mdx#completing-protocol-work).
-   A companion may be using the same slot. A received Finish already owns
-   cleanup. Never read a destroyed slot.
+5. Register `onLineCleanup` once on the tunnel for [normal cleanup](./part2-lines-and-callbacks.mdx#managed-close)
+   and Abort. This hook also runs on [transparent forwarding](./part2-lines-and-callbacks.mdx#completing-protocol-work).
+   A cross-line request can queue. Neither destroy state early nor use
+   the slot after cleanup. Normal Finish completes through WW.
 
 ## Subsystem contracts {#subsystem-contracts}
 

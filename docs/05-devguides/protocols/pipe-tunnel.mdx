@@ -16,11 +16,28 @@ with one logical hold and no participants. Its wrapper becomes the creator
 when the destination worker calls `lineRegisterCreator()`. Registration
 transfers the hold to the wrapper's slot before the child's first Init.
 If the first post was accepted and then canceled, worker Stop registers
-the wrapper and closes it without initializing the child.
+the wrapper and retires it without initializing the child.
+
+For a migrated ReverseServer spare, `pipeToWithReservation()` also
+transfers the obligation to return the user's reservation. On success
+the wrapper owns that return until `pipeClaimReservation()` in the
+companion's Init. If admission fails before publication the sender
+returns the reservation. If a published companion is canceled before
+Init, the receiving wrapper returns its claim during cleanup, before it
+publishes detachment. After both sides detach, either worker can remove
+the pair from the registry. Worker Stop reconciles remaining claims once
+both inboxes have quiesced.
+
+Check `pipeCanReply()` before offering a spare for activation. It checks
+the local child's exact edge, the original wrapper's outward edge on a
+local spare and the published attachment and terminal flags on a migrated
+companion. Only an owner worker inspects a slot. See
+[Reverse matching](./paired-streams.mdx#reverse-activation-and-pairing).
 
 The local child calling `pipeTo()` is already attached. After a successful
 transfer, release local parser storage and retire that role when the original
-transport closes. The wrapper still owes the local child an upstream Finish.
+transport closes. WW forwards the original orderly Finish through the local wrapper.
+Abort retires the wrapper and local child through their cleanup hooks.
 This is independent of the companion's upstream Init and downstream Est.
 Apply [managed retirement](../part2-lines-and-callbacks.mdx#managed-close)
 on each exact line, including an ordinary unpaired pass through the wrapper.
@@ -47,7 +64,10 @@ references to both lines.
 Each message retains the pair through delivery or cancellation. The pair
 keeps both allocations even after one attachment retires. On the receiving
 worker, `pipeMessageLineIsUsable()` checks the pair's atomic attachment and
-terminal state and the wrapper's `lineCanStartWork()` permission. A sender
+terminal state and the wrapper's slot. At message and replay entry,
+check the receiving line's [closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission).
+A posted payload can join a paused FIFO without making any flow call.
+Within the batch, recheck the association after each handoff. A sender
 on the other worker can use the destination's immutable ID but cannot
 inspect its slot or logical lifetime.
 
@@ -100,7 +120,8 @@ before the first delivery reaches the child. See `pipeRunMigrationBatch()`.
 On a refused post the child leaves wrapper retirement to the source-side
 wake or worker Stop.
 
-The receiving worker can send a fitting stream buffer directly. Its
+The receiving worker can send an ordinary stream buffer directly when
+the handoff size and retained allocation permit it. Its
 [handoff helper](../reference/buffer-containers.mdx#stream-handoffs)
 splits larger bodies and right-sizes a short suffix if the original
 allocation cannot fit a waiting delivery. A datagram stays whole, with
@@ -109,19 +130,22 @@ brings the turn to at least 1 MiB. A runnable suffix gets another turn.
 
 The [whole wake](../part2-lines-and-callbacks.mdx#callback-boundary)
 returns before reverse feedback can run. When messages share a wake,
-the first handoff can queue a Pause or Finish ahead of the next. Check
-runnable feedback before each handoff and before releasing the last hold.
-A quiet worker can still have a [parked delivery](../part2-lines-and-callbacks.mdx#waiting-for-feedback).
-`pipeScheduleReplay()` uses `tunnelAfterPayload()` to wait for that
-direction without polling. Each direction has its own queue, pressure,
-feedback record and wake.
+the first handoff can queue a Pause or Finish ahead of the next.
+`pipeScheduleReplay()` waits for queued pressure on the selected return
+path. An actual outstanding [handoff](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+uses `tunnelAfterPayload()` even when its gate is silent. Otherwise a
+bounded replay can continue on its own turn. Each direction has its own
+queue, pressure, continuation record and wake.
 
 A parked handoff holds the producer even if the consumer never sent Pause.
 A queue waiting for a replay turn also requests pressure at 64 entries or
-1 MiB. A small introduction can wait for Init feedback without pausing
+1 MiB. A small introduction can wait behind Init without pausing
 the source. A consumer Pause independently stops replay. Resume reaches
 the producer only after both holds clear, the FIFO empties and the last
-delivery settles. Later messages join behind older work.
+delivery settles. Later messages join behind older work. On the sending
+worker the wrapper relays pressure from that receiver. Its own input
+can still accept in-flight payloads and transfer them to the receiving
+worker in order. A Pause across the pipe does not gate the sending slot.
 
 ## Retention and close {#retention-and-close}
 
@@ -132,7 +156,8 @@ BufferQueue cannot represent an insertion, close the affected pair. An orderly
 Finish after queued or parked payload leaves that work on the surviving
 receiver under its own pressure. Even if the local FIFO is empty, the
 dispatcher can still hold the last write. Finish the survivor after replay
-and feedback settle, or close at the 30-second deadline if replay stalls. If the receiver itself
+and feedback settle. The surviving receiver owns a 30-second deadline.
+A stalled replay that exceeds it aborts the receiver. If the receiver itself
 finishes or its worker stops, release the remaining buffers on that worker.
 PipeTunnel detaches a finishing side before posting to its peer. Queued work
 for the detached side releases its payload without reflecting Finish. Message
@@ -140,8 +165,22 @@ cancellation marks the pair terminal and releases the message's resources.
 Worker Stop settles attachments still present in the pair inventory after
 normal callbacks have quiesced.
 
+A parked reply can hold the surviving producer's reads. That producer
+may need an ACK to accept the final upload. Before posting Finish, the
+departing reader clears its published hold so a late reply cannot pause
+the producer again. If the upload still needs replay or delivery, the
+surviving worker arms the drain and withdraws the reply Pause locally.
+Keep the upload consumer's own Pause and gate independent. With no
+pending upload, [managed close](../part2-lines-and-callbacks.mdx#managed-close)
+handles withdrawal. See `pipeRunDepartedReader()` for both directions.
+
+A normal-line Abort delivers no Finish. `pipeCleanup()` atomically marks
+the pair terminal and posts a single Abort to the other owner. This
+suppresses earlier work and wakes a peer parked on its receiver. Worker
+Stop still owns both sides if message admission has closed.
+
 A published attachment can already have closed local admission while
-forced Finish is pending. In `pipeMessageLineIsUsable()` discard a queued
+orderly Finish is pending. In `pipeMessageLineIsUsable()` discard a queued
 delivery to that side and leave the attachment in place. Its wrapper still
 owes the peer Finish. Detaching it here loses that notification. The
 HalfDuplex cases in `halfduplex_workers_cases.c` check pairing behind
@@ -159,7 +198,13 @@ concurrent sender race storage reuse.
 For changes to these boundaries, inspect `ww/net/pipe_tunnel.h` and the
 `tests/unittests/net/worker/pipe_tunnel_cases.c` fixtures in
 `waterwall.worker_context_helpers_unit`. Verify refused handoffs, ordered replay,
-late messages, independent close and worker drain. `pipeRunBlockedReceiver()`
+late messages, independent close and worker drain. The fixture invokes
+worker Stop inside a normal worker message. Wait for a successor batch
+before inspecting cleanup. Two messages captured in the same batch share
+one [callback boundary](../part2-lines-and-callbacks.mdx#callback-boundary).
+`pipeRunExpiredReceiver()` delivers a reply to an expired transport before
+the idle sweep and checks cancellation on both workers.
+`pipeRunBlockedReceiver()`
 covers a multi-piece burst in both directions. `pipeRunBlockedFinish()`
 checks delivery and expiry after source retirement. `pipeRunParkedDatagrams()`
 checks empty datagrams, mixed stream and datagram replay after ring growth,

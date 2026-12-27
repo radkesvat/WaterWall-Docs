@@ -33,20 +33,29 @@ The native client handshake needs a writable carrier. Carrier Init and
 its pressure feedback can queue, so use one
 [owner-loop wake](../runtime/line-tasks.mdx#owner-local-deferral) to
 start at a fresh carrier boundary. Recheck the carrier and its write hold
-on that turn. Wait for any pending producer release and queued work on the
-application too. Its Resume callback can pause or close the carrier.
+on that turn. If the neighbor has yet to attach, wait for
+[`kTunnelDecisionInit`](../part2-lines-and-callbacks.mdx#waiting-for-feedback).
+Use `kTunnelDecisionPressure` for pending pressure on the carrier's write
+path. A pending producer release owns the next startup check. It schedules
+the wake before sending Resume, whose callback can pause or close the carrier.
 A paused carrier waits for Resume. Application bytes can
 queue immediately and still require delivery after application Finish.
-Pause a producer after admitting the first pre-start write. The native
+Block application input and pause the producer after admitting the first pre-start write. The native
 counters cannot yet include these bytes, so an uninterrupted producer
 could fill the 2 MiB input budget before the startup wake gets a turn.
 Keep this hold until the work queue empties and the normal send counters
 permit release. A carrier Resume alone cannot clear it.
-The original connection and close deadlines run throughout. No Est is
-needed to start the handshake. A refused wake aborts the session.
+The original connection and close deadlines run throughout. At entry to
+`sessionDrive()`, check the carrier and any attached application through
+`sessionAdmitDrive()`. A queued start or port wake can arrive after the
+[application deadline](../part2-lines-and-callbacks.mdx#deadline-admission)
+while Finish waits behind the second write. An application that already
+detached leaves its accepted bytes with the independent session.
+No Est is needed to start the handshake. A refused wake aborts the session.
 Terminal cleanup and worker quiescence cancel any pending wake.
-See `caseClientStartupPressure`, `caseClientStartupInterrupted` and
-`caseWorkerStopDuringHandshake` in `gns_pair_test.c`.
+See `caseClientStartupPressure`, `caseStartupWakeExpiry`,
+`caseClientStartupInterrupted` and `caseWorkerStopDuringHandshake` in
+`gns_pair_test.c`.
 
 On server admission, submit service Init before pressure and stream bytes.
 The session can reach admission from a carrier handler, a timer or
@@ -56,27 +65,65 @@ Remember the last combined state sent to the service. Replay an existing
 carrier hold once. A later Resume must follow any already submitted Pause.
 Keep each producer held until delivery in its direction and
 [feedback on both lines](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
-settle. Recheck carrier and session send pressure before releasing it.
+settle. Recheck both exact send edges, carrier pressure and session
+send pressure before releasing it. Local send pressure also blocks input at
+the application slot. When the native send queue recovers, unblock promptly
+so WW can replay waiting writes under the same producer hold. Leave carrier
+input available for ACKs. See `casePressure` in `gns_pair_test.c`.
 Either detach, session termination or worker quiescence cancels the
 decision. See the shared `caseCarrierResumeRevoked`, `caseParkedCarrier`
 and `caseParkedService` cases in `gns_pair_test.c`.
 
+While application Finish waits behind blocked writes, the application's
+pressure withdrawal can reopen the carrier for ACKs. Retain the staged
+batch while a live reader is paused. When `sessionOutputCheck()` reports
+a [sealed application edge](../part2-lines-and-callbacks.mdx#managed-close),
+`sessionFlushInbound()` recycles obsolete replies and continues processing
+the carrier. See the shared `caseFinishBehindSendGate`.
+
 Application Finish removes the application link. A live carrier releases
 that application's read hold so ACKs can arrive for accepted bytes.
-Carrier Finish ends the outgoing drain. During normal operation submit
-the staged receive batch, complete native messages and any remaining
-contiguous reliable stream bytes in order to a still-attached application
-before requesting its close. Cancel any suffix that cannot be submitted
-to the application at that boundary. A TCP carrier adapter handles its accepted
-writes under the [TCP close policy](./adapters.mdx#tcp-socket-close-lingering).
+Carrier Finish ends the outgoing drain and can leave
+[received messages](#carrier-finish) for the application. A TCP adapter
+on the stream side handles accepted writes under
+the [TCP close policy](./adapters.mdx#tcp-socket-close-lingering).
+
+### Carrier Finish with complete native messages {#carrier-finish}
+
+For a live application, `gnsSessionCarrierFinish()` stops the timer,
+keeps the existing staged prefix and appends complete native messages
+in order. Take batches until a short read, including contiguous data
+released by the [native decoder](#reliable-delivery). Release the
+native messages after each batch. Tear down the connection, endpoint
+and port once before waiting for the application. Otherwise a native
+timeout during Pause can erase the remaining receive data.
+
+Use the [receive drain](../reference/protocol-buffers.mdx#carrier-receive-drain)
+to hand the staged buffers to WW. The session keeps its worker and slot
+references until completion or cancellation. The port's pending wake
+can release its reference without reentering the session. A native peer
+disconnect follows the separate final pass in `sessionPoll()`.
+
+Forced carrier cleanup skips the final receive pass. An earlier handoff
+can still be in dispatch while the session holds the next decoded batch,
+even without Pause. Native teardown leaves that batch in the session
+until final release. For an attached application, `associationTerminal()`
+checks `gnsSessionHasUndeliveredStream()`. If decoded bytes remain and the
+application edge is open, [abort the stream](../part2-lines-and-callbacks.mdx#managed-close).
+Bytes already handed to WW and obsolete replies to a closed application
+do not trigger this failure. See `caseCarrierFinishDuringDelivery` in
+`gns_pair_test.c` and `caseTerminalHandoff` in
+`tests/support/c/fixtures/protocols/reliable_pair_cases.h`.
 
 Each attached slot holds one reference to the session. Terminal handling
-disarms native work, detaches the port and unlinks the worker inventory
+disarms native work, withdraws both links, detaches the port and unlinks the worker inventory
 before requesting [managed close](../part2-lines-and-callbacks.mdx#managed-close)
-on remaining links. Already queued input sees a stopped session. A
-received Finish can win on either line. Carry the attached reference
-through its final native call. Each link drops its session reference
-once, including during worker drain.
+on remaining links. Once the carrier is gone, its send gate cannot
+reopen. `sessionCloseDetachedApplication()` cancels obsolete writes
+waiting at that gate while preserving earlier replies sent to WW. A
+received Finish can win on either line. The slot keeps its reference
+through the final native call. Registered cleanup releases it once,
+including during Abort and worker drain.
 
 ## Reliable delivery and send limits {#reliable-delivery}
 
@@ -92,9 +139,10 @@ transport and stock socket fixture.
   connection state. Keep both queue limits and stop at the next gap.
 - The worker may combine stream bytes already in one receive batch. Release
   native messages before calling the application and keep the remaining
-  staged buffers available to reentrant carrier Finish. A paused or blocked
-  application holds the remainder of that batch. Leave later messages in
-  the native receive queue. `Internals/session_output.h` schedules a new
+  staged buffers available to a carrier Finish delivered before the next
+  drive. While the carrier is active, a paused or blocked application
+  holds the remainder of that batch. Leave later messages in the native
+  receive queue. `Internals/session_output.h` schedules a new
   owner turn after 64 datagram or stream handoffs in one drive.
 - A worker can hold the suffix of one batch taken from the port while a
   carrier handoff waits in dispatch. Keep the port marked as driven until

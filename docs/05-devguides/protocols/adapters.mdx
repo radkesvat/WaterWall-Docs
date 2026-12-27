@@ -15,7 +15,7 @@ Follow socket ownership separately from the lifetime of each accepted or borrowe
 | Resource | Owner | Close boundary |
 | --- | --- | --- |
 | Accepted TCP line | TcpListener | Detach producers, settle local state and follow [the close contract](#tcp-dispatch). |
-| Outbound socket | TcpConnector | Send Finish toward the creator when owed. The connector borrows the line. |
+| Outbound socket | TcpConnector | Keep the dial for accepted output. The connector borrows the line. |
 | Static listening socket | SocketManager | Keep endpoint metadata alive through worker drains. |
 | Dynamic UDP endpoint | UdpListener on its owner worker | Invalidate the handle before notifying the peer. |
 
@@ -30,58 +30,72 @@ rules apply at each hop. The [resolver](./dns.mdx#application-backlog)
 stays in the application path after its protocol work ends. A separate
 DNS branch has its own creator.
 
-A failed Init can retire the connector before the reverse Finish reaches
-the listener. A direct root can also complete the whole exchange before
-returning. If the adapter has a decision to make after Init or Est, keep
-the allocation through that submission with `lineCallWithRef()`, then
-verify that the socket still belongs to the slot. Use
-`tunnelAfterFeedback()` for the [pressure decision](#transport-pressure).
-Slot cleanup cancels the decision before clearing state.
+A direct Init can retire the listener before returning. TcpListener
+uses `lineCallWithRef()` for this first submission, then checks its slot,
+socket and open edge before arming reads. A queued Init still precedes
+all application bytes. This includes a new child joining a throttled
+[Mux parent](./mux.mdx). The child blocks its own input during Init.
+An early read parks on that child without expanding the shared writer.
+See `tcp_listener_mux_startup.h` for a readable socket, queued Init,
+a writer at its exact charge limit and release during startup.
 
-An attached TCP socket registers its slot with
-[`wioSetCallBackClose()`](./sockets.mdx#wio-descriptor-ownership).
-When the socket becomes terminal, the callback removes the idle item,
-clears the adapter callbacks and userdata, and requests [managed close](../part2-lines-and-callbacks.mdx#managed-close)
-immediately. A connect failure, failed read registration, fatal write,
-timeout or later backend failure all take this path. A clean EOF can
-still allow accepted output to drain before the socket becomes terminal.
+An attached socket has two distinct notifications. The common owner
+in `adapter_io.c` under `tunnels/Internals/TcpAdapterCommon/src/` installs both
+before the first read.
 
-Both adapters submit each buffer to `wioTryWriteTcp()`. The call consumes
-the buffer on every result. A write can destroy the caller's slot before
-returning `kWioWriteTerminal`. Return immediately without inspecting state.
-A quiescence refusal can leave the socket open for owner cleanup. Only
-`kWioWriteOverflow` requires the adapter to [initiate close](#tcp-adapter-write-accounting).
-Stop on failed read registration too.
+- [Read EOF](./sockets.mdx#wio-descriptor-ownership) arrives once on the
+  open socket. `tunnelCloseAfterInput()` seals the edge immediately and
+  orders the adapter's own Finish behind writes already admitted at that
+  input. A pending peer Finish takes precedence. Keep the socket and its
+  idle item through replay. Earlier reads continue toward the other end,
+  including through a pending DNS lookup. Reject later return traffic.
+- Terminal close has already discarded output. Clear callbacks, userdata,
+  the idle item and progress registrations immediately, then call
+  `tunnelFailLine()`. A reset, registration error, failed connect or fatal
+  send aborts this normal line even when clean EOF already arrived.
+  A bare terminal notification with no error code cannot prove success.
+  The dispatcher waits for active callbacks and runs the registered
+  cleanup once, without an orderly Finish.
 
-During Payload, the dispatcher queues reverse Finish. The socket can
-[release its descriptor](../runtime/event-dispatch.mdx#wio-lifetime)
-before that Finish runs. On an idle line, Finish can run inside the
-close callback while the descriptor is still reserved.
-Idle expiry, overflow and received Finish take over cleanup by detaching
-callbacks and userdata first. Only a healthy established transport can
-enter [detached linger](#tcp-socket-close-lingering).
+Both adapters submit each buffer to `wioTryWriteTcp()`. It consumes
+the buffer on every result. Return immediately on `kWioWriteTerminal`,
+including when the callback has only requested Abort. Any other refusal
+of required stream bytes also fails the line. A failed read registration
+can close inline. Never inspect a terminal WIO or its former slot.
 
-See `runDirectWriteFailureReentryCase()`, `runQueuedWriteFailureCase()`,
-`runSmallPartialWriteCase()` and `runTerminalSocketLoss()` in
-`tests/unittests/tunnels/tcp/tcp_adapter_pause_close_test.c`.
+The TCP fixtures exercise both directions in `tcp_adapter_pause_close_test.c`
+and `tcp_ordered_eof.h`. `runDirectionalPair()` distinguishes EOF from
+reset before a DNS answer and during replay. `checkCrossedEOF()` checks
+both sockets closing with earlier uploads and downloads still pending.
 
 ## Transport pressure {#transport-pressure}
 
 TcpConnector records upstream Pause and Resume while connecting. Resume
 clears `read_paused` immediately but may start a read only when
-`wioIsConnected()` is true. The connect callback installs `onRecv` and
+`wioIsConnected()` is true. The connect callback installs `tcpAdapterOnRead` and
 starts the first read if pressure has cleared. An outstanding Pause still
 allows Est. NIO can process read readiness before connect completion in the
 same poll, so arming reads early can discard the peer's first bytes before
 the callback exists. See `runConnectorGreetingCase()` in the TCP fixture above.
 
-TcpListener records Pause and Resume while accepted-line Init settles.
-It applies the final read preference and pressure before the first read,
-including the first IOCP receive. An intermediate Resume cannot arm a read.
-An already pressured [Mux parent](./mux.mdx) can pass its hold to the new
-child even when an older FIFO suffix crosses a worker yield. Finish or
-socket loss cancels startup. Only the explicit EOF watch below may arm
-read interest for a paused source.
+TcpListener may arm reading as soon as it submits Init. Apply any
+synchronous read-mode and pressure changes first. A later Pause can
+stop a read that has already started. IOCP retains a completed receive
+until reading restarts. Reapply the current read preference on subsequent
+I/O. Neither Resume nor a local wake can reopen a sealed edge or restart
+a socket after read EOF.
+
+After handing off a TCP read, recheck the adapter and socket. When
+`tunnelProducerShouldYield()` reports half capacity in that direction,
+stop further reads if the first consumer is blocked or still has
+input queued. Follow the selected path through transparent relays,
+including a DomainResolver after stream selection. Use one [`kTunnelDecisionWritable` wake](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+on the adapter for that handoff.
+Waiting for the whole direction to drain could starve a decoder of
+credit updates while decoded data waits farther along the line.
+Keep writes available. A received Pause and this local wait each
+hold the reader independently. See `runPacedRead()` in `tcp_ordered_eof.h`
+for both release orders, a transparent hop, pending EOF and socket loss.
 
 While a [ReverseServer half waits for a peer](./paired-streams.mdx#reverse-activation-and-pairing),
 it sets `watch_eof_while_paused` on that exact line before Pause. TcpListener then
@@ -90,38 +104,61 @@ An idle peer can retire while paused. Reporting its EOF promptly removes the
 half from matching before a later user consumes a dead spare. Either side can
 retire in this way. Leaving the wait list clears the request for future pauses.
 
-On readiness backends, peek one byte on read readiness. EOF or an error takes
-the normal close path. A positive peek leaves the data in the socket and
+On readiness backends, peek one byte on read readiness. Clean EOF orders
+close and a fatal error aborts. A positive peek leaves the data in the socket and
 disarms read interest until Resume so the loop cannot spin. On IOCP, keep the
 first [completed receive](../runtime/event-dispatch.mdx#iocp-operations)
 with data until Resume. Neither backend may skip unread bytes to observe
 a later EOF. Resume uses `wioRead()` and restores normal delivery, including
 splice on eligible chains. See `tests/reverseserver_splice_integration.py`.
 
-A short direct write requests Pause immediately. Input arriving while the
-socket connects or an earlier write waits requests Pause at 4 KiB pending
-or 1 MiB of [storage charge](#tcp-adapter-write-accounting). This lets a
-small connecting payload occupy an ordinary read buffer. Before sending
-Pause, `tcpAdapterPauseWrite()` registers the write callback. While attached,
-that registration records the outstanding Pause.
+A direct send that leaves any bytes unsent closes the adapter's input
+gate immediately. An enqueue during connect or behind older output closes
+it at **4 KiB pending bytes** or **1 MiB storage charge**. The first
+threshold reached suffices. Register a retained write wake for **every**
+nonempty WIO queue. A small connecting write needs that wake even if it
+never causes pressure.
+
+| Receiver | Gate before Pause | Producer notification |
+| --- | --- | --- |
+| TcpListener | Block downstream Payload | Upstream Pause or Resume |
+| TcpConnector | Block upstream Payload | Downstream Pause or Resume |
+
+The local gate and a delivered or pending Pause have separate lifetimes.
+A socket write can finish just as the [line deadline](../part2-lines-and-callbacks.mdx#deadline-admission)
+expires. In `tcpAdapterOnWriteComplete()`, `tunnelRunDrain()` checks the
+line before the adapter acts on that progress. For example, the peer
+can receive `A` from WIO while `B` still waits at the adapter. At expiry
+the wake leaves the gate closed and Abort cancels `B`. See
+`runWriteWakeDeadline()` in `tcp_ordered_eof.h`.
+
+If admitted, rearm the callback while WIO still has bytes.
+At zero pending bytes, Unblock even if the producer has closed. A replay
+can block again under the same Pause. On an open edge,
+`kTunnelDecisionInputDrained` waits for this adapter's queued writes,
+including empty records. Recheck the socket, gate, pressure and edge.
+Send one Resume only after both WIO and this input have drained.
+Earlier hops can remain blocked waiting for that Resume. A later
+reply from another hop can start a new pressure cycle.
 
 WIO starts pending writes before reporting connect success. A pending
-write permits Est. An immediate write failure suppresses Est. Keep the
-Pause through Est and queued feedback, including a reply that can start
-another write or close the line. On completion, both adapters use
-`tunnelAfterFeedback()` to coalesce the decision. `tcpAdapterResumeWrite()`
-clears the registration before sending one Resume if output is still
-empty. A later write completion gets another opportunity if needed.
-Detaching cancels any pending decision. See `runCompletionBeforeReply()`,
-`runEstReplyCase()` and `runAcceptedInitPauseCase()` in the TCP fixture.
+write permits Est. A terminal send suppresses it. Keep pressure through
+replay of an Est reply already queued at this adapter. Local withdrawal
+of a delivered Pause on a sealed edge sends no Resume across it. The
+opposite socket read direction keeps its own pressure. See
+`runCompletionBeforeReply()`, `runEstReplyCase()` and `runFailureAfterEst()`.
 
-UdpConnector's embedded DomainResolver owns the initialization backlog. Once
-UdpConnector accepts packets, its per-destination DNS queues share one line
-budget. Empty retained buffers consume charge. A DNS completion releases
-Pause only after earlier input has settled and all queues are empty.
-This keeps a second lookup from exposing a transient Resume. Socket
-writes send or drop each complete datagram. The [receive path](#udp-dispatch)
-owns datagrams waiting for Init or Est separately.
+UdpConnector's private DomainResolver owns the initialization backlog.
+After startup, per-destination DNS queues share one line budget. At 1 KiB
+of retained bytes or charge, Block upstream before Pause. When all these
+queues empty, Unblock to replay accepted input. Wait for this input to
+drain and recheck the shared budget before resuming the producer.
+A second lookup can renew the gate during replay, even across a worker
+yield. A datagram still at the resolver can reach the connector after
+Resume and trigger a new Pause. Each UDP socket attempt sends or drops
+one complete datagram.
+The [receive path](#udp-dispatch) owns datagrams waiting for Init or Est
+separately.
 
 ## TCP adapter write accounting {#tcp-adapter-write-accounting}
 
@@ -149,29 +186,49 @@ can append enough entries to move the deque's storage. Copy the entry
 before calling out and never keep a pointer to a queue slot across a
 callback. See `testWrappedGrowth()` in the TCP write queue fixture below.
 
-On `kWioWriteOverflow` WIO discards the refused buffer and all writes
-that have yet to start. The adapter calls `tcpAdapterDetach()`, then
-`wioCloseAfterDrain()` and initiates managed close. Only a started write can
-still drain on an established socket. A terminal error stops all output. See
-`tests/unittests/tunnels/tcp/tcp_write_queue_test.c` and
-`runActiveWriteChargeCase()` in `tcp_adapter_pause_close_test.c`.
+The WW input queue and the WIO queue account for different buffers.
+A stopped receiver leaves further input under the [line's dispatch
+budget](../part2-lines-and-callbacks.mdx#busy-input-admission).
+On `kWioWriteOverflow`, WIO discards the refused buffer and unstarted
+entries. The adapter fails the line. Even a partially sent prefix cannot
+justify successful stream completion after a lost suffix.
+`tcp_write_queue_test.c` covers the raw socket limit, active remainder
+and deque growth. `runActiveWriteChargeCase()` and `runCapacityCase()`
+cover the two independent queues.
 
 ## Adapter flushing {#adapters-flush-on-their-own}
 
-Finish ends the exchange on that line. A middle tunnel submits ready
-final bytes toward the live side before forwarding Finish. The TCP
-adapter clears its callbacks and userdata with `tcpAdapterDetach()` and
-retires its slot immediately. The WIO stays attached to the worker for
-draining and linger. Reserve [`wioDetach()`](./sockets.mdx#descriptor-transfer)
-for transferring a socket between workers.
+[Managed close](../part2-lines-and-callbacks.mdx#managed-close) keeps
+Finish behind admitted writes at the receiver. An empty WIO alone
+cannot end the exchange. For example, a short write can drain during
+the same poll as EOF, leaving the next accepted record runnable for
+another worker turn. The socket stays attached through that gap.
 
-- If still connecting, cancel the dial and discard all accepted bytes.
-  Even a successful connect waiting for owner notification must never
-  send those bytes. See `runCloseLingerPendingConnectCase()`.
-- On a healthy established socket, [`wioCloseAfterDrain()`](./sockets.mdx#wio-descriptor-ownership)
-  drains accepted writes in order under a fixed deadline. [Linger](#tcp-socket-close-lingering)
-  can also discard late input. Neither path pulls more tunnel data,
-  emits Resume or depends on the retired line.
+Once Finish enters, the adapter chooses the disposition of that socket.
+
+- Cancel an unused dial. For accepted output on a pending dial, clear
+  the connect callback and defer Finish. Keep connect timeout, idle item
+  and write progress active. Even a synchronous system connect result
+  still needs owner completion. Send the bytes, suppress reads and Est,
+  and complete Finish on the last positive write. Dial failure, timeout
+  or lost bytes aborts the line.
+- A healthy established socket with read EOF skips receive linger.
+  Close an empty socket or transfer only the last WIO remainder to a
+  fixed-deadline flush. An eligible socket whose read side remains open
+  can instead enter [bounded linger](#tcp-socket-close-lingering).
+- Call `wioTryStartCloseDrain()` for a checked ordinary handoff.
+  Refusal leaves this live socket with the adapter. Keep its registered
+  wake and defer Finish until it drains. Recheck the closing deadline
+  before releasing the association. Remove the idle item and detach all
+  callbacks and userdata on transfer. No later drain callback can
+  reenter the retired slot.
+- The independent drain stays on the same worker without a line reference.
+  Reserve [`wioDetach()`](./sockets.mdx#descriptor-transfer) for actual
+  transfer between workers.
+
+`runOrderedEOF()`, `runBulkReplay()` and `runCloseLingerPendingConnectCase()`
+cover both ownership intervals, including a refused handoff and a slow
+four-MiB replay interrupted by the original line deadline.
 
 ## TCP socket close lingering {#tcp-socket-close-lingering}
 
@@ -188,7 +245,7 @@ and [RFC 9113, HTTP/2 WINDOW_UPDATE](https://www.rfc-editor.org/rfc/rfc9113.html
 `settings.linger-on-normal-close` once per node. The setting defaults to `true`
 and controls only that node's sockets. In `TcpConnector` it applies across all
 destinations. Apply this policy when the adapter receives `Finish` on a healthy,
-established socket and the owner worker can still admit a detached drain,
+established socket whose read side remains open and whose worker can admit a drain,
 including when reads were paused for flow control.
 
 | Exact line at the closing adapter | Omitted or `true` | `false` |
@@ -208,7 +265,7 @@ shutdown. `TcpListener` supplies no byte cap.
 VPN connector, `1048576` selects a 1 MiB per-socket budget; transport-carrier
 connectors can retain time-only cleanup with `0`.
 
-Ordinary TCP Finish uses `wioCloseAfterDrain()` to flush accepted writes.
+Ordinary TCP Finish uses the [checked flush handoff](#adapters-flush-on-their-own).
 Bounded linger is available on Linux. Other platforms accept the setting
 and use the ordinary drain path.
 An unfinished connect, socket EOF or error cannot start linger. After
@@ -227,23 +284,24 @@ Call `lineClearPeerWriteShutdown(line)` when retiring the fallback branch
 before reusing the line for another branch. The marker records the observed
 shutdown independently of fallback mode and the adapter's ordinary close policy.
 
-The adapter detaches callbacks and userdata before offering the socket to
-`Internals/TcpAdapterCommon`. Both adapters retire local state on `Finish`. The [dispatcher](../part2-lines-and-callbacks.mdx#managed-close) releases
-the creator reference. The detached drain holds no line reference and discards late
-input locally without tunnel callbacks. It gives accepted writes up to
-`WIO_DEFAULT_CLOSE_TIMEOUT` (60 seconds) to flush. If the queue drains in time
-and the discard budget has not been exhausted, it calls `shutdown(SHUT_WR)`.
-The peer can see EOF before the descriptor is released. After write shutdown,
-the socket closes after 5 seconds without input or after 30 seconds total even
-if input continues. Peer EOF, socket errors and worker stop can end the drain
-early. Worker quiescence closes admission to new drains, and owner-worker stop
-disposes of existing drains through the idle table without waiting for their
-deadlines.
+Before transfer the adapter restores read interest while it can still
+handle a registration failure. After transfer the detached owner discards
+input locally and allows accepted output up to `WIO_DEFAULT_CLOSE_TIMEOUT`
+(60 seconds) to flush. Incoming bytes cannot extend that deadline.
+Read EOF during this interval stops reads and preserves the exact remaining
+output. If output drains while the read side is still open and the discard
+budget allows it, call `shutdown(SHUT_WR)` exactly once.
+
+The peer can now see EOF before descriptor release. End receive linger
+after 5 seconds without input or 30 seconds total. Peer EOF, socket error
+or worker stop can end it earlier. The listener evaluates the client
+socket independently of the backend's read EOF. See
+[fallback response order](./fallback.mdx#fallback-response-order).
 
 A configured discard budget counts from socket detachment, including reads
 while accepted output is still flushing. Account for the received length before
 recycling its buffer. At or above the budget, stop reads. Close immediately if
-WIO has no pending output; otherwise preserve only the output drain and
+WIO has no pending output. Otherwise preserve only the output drain and
 its original flush deadline. On completion, close directly without starting a
 post-write-shutdown linger period. Budget exhaustion must not extend or replace
 the flush deadline, resume reads, retain the retired line, or send callbacks into
@@ -253,8 +311,8 @@ behavior.
 The budget is checked after a receive and can be exceeded by the read that
 reaches the threshold. It does not bound bytes already queued in the kernel or
 in flight. Allowing accepted writes to flush preserves an opportunity for final
-output delivery, not a delivery guarantee: an empty WIO queue does not prove
-peer receipt, and eventual close with unread input can still cause a reset.
+output delivery. An empty WIO queue cannot prove peer receipt. Eventual
+close with unread input can still cause a reset.
 
 TCP adapters may start [detached socket linger](#tcp-socket-close-lingering)
 on Finish according to the node setting and fallback policy. The context holds
@@ -269,27 +327,27 @@ Return without reading the socket or context again. See
 
 ## TCP adapter idle deadlines {#tcp-adapter-idle-deadlines}
 
-`TcpListener` starts each owned normal line with a `60000 ms` idle deadline.
-Listener-side payload activity extends it using the `600000 ms` active idle
-timeout; the idle-table refresh only extends an existing deadline. Explicit
-`initial-idle-timeout-ms` and `active-idle-timeout-ms` settings override these
-defaults. `TcpConnector` uses a `600000 ms` idle limit for its borrowed normal
-lines, refreshed on adapter activity. Keep both active defaults aligned so
-neither adapter introduces a shorter cleanup limit into a fallback path.
-Target closure still propagates Finish without waiting for these idle deadlines;
-socket output may drain under the adapter close contract.
+TcpListener starts each accepted line with a 60-second timeout and uses
+10 minutes after payload activity. The positive integer settings
+`initial-idle-timeout-ms` and `active-idle-timeout-ms` override these
+defaults. TcpConnector gives each outbound socket 10 minutes from
+association, including time spent connecting.
 
-The listener preserves its source admission gate. Either TCP adapter can refuse
-new work when the owner loop closes or the first local idle timer cannot be
-installed. The listener retires the accepted socket before next Init. The
-connector settles the exact socket and notifies the borrowed line's owner.
-Activity and cleanup resolve the idle table.
+Only a positive read or actual positive send extends an attached socket's
+idle deadline. Count a partial direct send, a later readiness write and
+native IOCP progress. A flush counts only positive writes. Enqueue,
+empty stream input, readiness without progress, discarded input, Pause,
+Resume and Finish cannot refresh inactivity. Expiry aborts that line.
+The worker's separate closing deadline never moves with transport progress.
+
+Install the idle item before publishing a socket. Refuse setup when the
+first timer cannot start. `runWriteActivity()` verifies the individual
+updates and `runBulkReplay()` separates idle and closing timeouts.
 
 `TcpConnector` explicitly sets a separate `60000 ms` WIO connect timeout before
 starting each outbound TCP attempt, after address resolution. Both NIO and IOCP
 cancel that timer on successful connection. It bounds connection establishment,
-not first-payload silence, and immediate socket errors can still finish the line
-sooner. The node's deadline does not change the generic WIO connect default for
+and immediate socket errors can abort the line sooner. The node's deadline does not change the generic WIO connect default for
 other callers.
 
 The initial listener wait approximates NGINX's default, while ten minutes is a
@@ -326,13 +384,29 @@ one whole message. Preserve it across the queue, the write and the reply.
   an exact TCP or UDP source and follow the [actual predecessor](../runtime/topology.mdx#selected-edges)
   through `tunnelPrevDownstream*`. A metadata rewrite never changes which
   child owns the line.
-- TcpUdpConnector has no static `next`. After each child has inserted its
-  helpers, save the callable entry from `tunnelGetBranchEntry()`. Narrow
-  the transport offer once at Init and publish that entry with
-  `tunnelSelectUpstreamInit()`. Refuse an invalid offer by closing the
-  wrapper before any child joins. All subsequent payload, pressure and
-  Finish events follow the same branch. Both private preparation helpers
-  borrow a [single DNS provider](./dns.mdx#dns-branches).
+- TcpUdpConnector stores both callable entries on the instance after the
+  children insert their helpers. Its upstream Init narrows the transport
+  offer once and calls `tunnelSelectUpstreamInit()`. An invalid offer closes
+  the wrapper's slot before any child joins. The wrapper stays active with
+  no static `next` or private line state. Default upstream forwarding and
+  managed Finish follow the [selected branch](../runtime/topology.mdx#selected-edges).
+  Both private preparation helpers borrow a [single DNS provider](./dns.mdx#dns-branches).
+
+Each UdpListener peer, including a dynamic endpoint's pinned peer, and
+each UdpConnector line starts with a 30-second idle item. A complete
+accepted receive or successful send extends the deadline to at least
+300 seconds from activity. A valid empty datagram counts. A paused or
+over-budget discard, transient loss, failed send and posted write do not.
+One peer never refreshes another on the same socket. Expiry stops that
+association. Abort the line when an earlier close or parked input can
+prevent orderly settlement. The listener socket and unrelated bindings
+stay available.
+
+Static replies can cross workers. [SocketManager](./sockets.mdx#socketmanager-endpoints-and-selection)
+returns the successful send time to the exact origin. A late receipt cannot
+grant extra lifetime for time spent in the worker queue. See
+`testStaticWriteReceipts()`, `testDynamicActivity()` and
+`testConnectorActivity()` in the UDP fixtures.
 
 Shared UDP sockets continue to serve other peers while one line waits for
 feedback. If listener Init, connector Est or earlier delivery can still
@@ -379,7 +453,9 @@ the failed socket and pins each affected line. Mark socket loss, detach
 all bindings for those lines, invalidate their DNS requests and release
 their queues before the first [managed close](../part2-lines-and-callbacks.mdx#managed-close).
 One socket can serve several lines. A failure during Payload retires
-the current slot inline and queues sibling cleanup behind earlier work.
+the current slot and orders sibling cleanup behind earlier work. A lost
+socket cannot unblock an outstanding DNS gate, so fail an affected line
+that would otherwise wait there.
 Older admitted input can still reach a sibling and must drop without
 reacquiring a socket. Request managed close for each pinned line, then
 drop its physical hold. If a sibling Finish already retired a slot, the
@@ -435,7 +511,11 @@ and reversed delivery through a queue in `tests/unittests/tunnels/socks/socks5se
 ## Per-worker dynamic endpoint inventory {#per-worker-dynamic-endpoint-inventory}
 
 A dynamic UDP endpoint provider keeps an authoritative registry per owner WID.
-Each entry owns its WIO and, after first ingress, a normal peer line.
+Each entry owns its WIO and, after first accepted ingress, a normal peer
+line. Register that line by endpoint generation in the worker-local idle
+table before publishing it. On timer refusal, recycle the datagram without
+creating a line. Quiesce the table on its owner and release it after
+all worker endpoints have retired.
 Consumers retain a value handle containing a worker and generation. Publish
 the endpoint's line and save the handle before sending Init. After a
 direct Init or a [deferred receive](#udp-dispatch), resolve the saved
@@ -445,13 +525,23 @@ retires the endpoint inline and invalidates the handle. Drop input on
 either loss of association. Subsequent reads take the line directly
 from the active endpoint.
 
+The open request can register an owner tunnel and `on_retire`.
+After successful activation, terminal WIO loss invalidates the handle
+and reports that generation once on the endpoint worker, including before
+first ingress. The callback can run inside a write. Resolve the generation
+in the consumer's registry before invalidating an association. Explicit
+provider close, worker shutdown, activation failure and peer idle expiry
+do not report endpoint loss. See `testProviderLoss()` in the dynamic
+endpoint fixture.
+
 A provider close invalidates the handle and detaches the WIO immediately.
-A stale or repeated close cannot reach another endpoint. If called from
-another tunnel's handler, the provider cannot close a listener slot on that
-stack. Keep the retiring entry in the registry and request a
-[later owner turn](../runtime/line-tasks.mdx#owner-local-deferral). The
-attached creator slot holds the line until that wake, a competing received
-Finish or worker drain. WIO loss on the owner can initiate close directly.
+A stale or repeated close cannot reach another endpoint. A caller may be
+inside a flow handler or even a decision on the same line. Keep the retiring
+entry in the registry and request a [listener decision](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+with `kTunnelDecisionReady`. This lets the listener close its own slot after
+the caller returns. The attached creator slot holds the line until that
+decision, a competing received Finish or worker drain. WIO loss on the owner
+can initiate close directly.
 The slot destructor clears the exact endpoint-to-line link, cancels any
 remaining wake and releases a retiring entry. If the neighbor finishes
 first on an active endpoint, keep the endpoint for another line from the
@@ -490,11 +580,9 @@ out so a repeated stop sees an empty inventory entry.
 
 A source owner closes admission, enumerates its remaining lines, detaches
 producers and settles each line before returning. The creator covers the
-interval before a tail sees Init. For each still-attached line, a tail adapter
-detaches its socket and initiates
-[normal close](../part2-lines-and-callbacks.mdx#managed-close) with its
-cleanup routine for local loss. On received Finish it cleans up and
-returns. Never reflect a close initiated by the owner.
+interval before a tail sees Init. Drain outstanding dispatch and timer
+work before releasing any table or pool. Worker termination aborts
+remaining normal lines without generating a successful Finish.
 
 Source-owner draining runs on the owning event worker while the event loop,
 chain, tunnel states, tail adapters, and line pools are still alive. NodeManager
@@ -507,10 +595,8 @@ may diagnose a residual borrowed registry. Persistent packet lines and
 documented terminal absorbers with no per-line resource are explicit exceptions
 rather than missing inventories.
 
-At final reclamation in Debug,
-`lineUnref()` asserts that every tunnel's line state is already zeroed
-(`debugAssertZeroBuf`). Supply the local destructor to `tunnelCloseFrom()`
-on local loss. On received Finish clear the slot's resources and forward
-only away from the sender. A positive reference protects the allocation
-while the participant can already be retired. Independently owned
-cleanup may outlive that line only after its line links and callback obligations are detached.
+At final reclamation in Debug, `lineUnref()` checks that all tunnel state
+is already zero. Register `onLineCleanup` on each stateful normal slot.
+WW calls it for ordinary completion and Abort. Release every private
+resource and clear the whole slot there. A physical reference can outlive
+logical death. Independent work needs its own resources and lifetime.

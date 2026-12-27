@@ -31,19 +31,31 @@ to the transport. Replies arrive downstream and can complete negotiation
 without application input. Transport connection and idle deadlines still
 apply. A failed handshake closes the initialized sides and cancels waiting
 uploads. On success use `tunnelStartupOpen()` in `ww/net/tunnel_startup.h`.
-A transport Pause still blocks the backlog, including a Pause queued by the
-first write. A prior Resume cannot open negotiation. Only settled feedback
-after the last handoff can release the source. The opposite direction
-relays pressure immediately.
+A transport Resume cannot open negotiation. After acceptance, a
+delivered Pause blocks further replay. Earlier uploads can already have
+reached the transport. A writer that needs a hard stop must block its
+own input. Release the source after the client's upload backlog and
+return pressure have settled.
+
+Keep method, authentication and command replies readable while the
+application has paused downloads. Save the latest read permission
+through negotiation. On success, relay an outstanding Pause to the
+transport only while the application edge remains open. On UDP this
+permission belongs to the relay, leaving the control handshake independent.
 
 For UDP, publish the pinned relay and application links before submitting
 relay Init and any outstanding application receive Pause. The application
 slot owns the replay wake. Check membership of all three participants when
-the wake begins. Check the three lines for
-[runnable feedback](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
-before each queued datagram and before releasing the source. When a
-relay handoff is parked, keep the suffix with the application and use a
-linked delivery decision. Yield at 64 datagrams or 1 MiB per pass.
+the wake begins and require both sending edges to remain open. Apply the
+[closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission) to the
+application even when pressure on a transport woke the writer. A relay
+reply also depends on the TCP control line. See `testFinalFeedback` in
+`tests/unittests/tunnels/socks/socks_est_flow_test.c`. Admit one
+relay datagram at a time during replay. Keep the suffix with the application
+while the write is queued. Before the next datagram or final source Resume,
+check [return pressure](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+on the relay and control paths separately. Unrelated application traffic can
+continue. Yield at 64 datagrams or 1 MiB per pass.
 A relay write cannot deliver reverse Finish or reenter the application
 inside that callback. A local framing failure closes the group immediately.
 A new in-flight datagram joins the same FIFO during replay. Cancel the wake
@@ -68,23 +80,24 @@ maps to the owned relay, including replay when that relay is created; control ta
 are discarded after association acceptance.
 
 On direct TCP, submit the entire coalesced reply tail in order before
-opening the upload gate. The settled decision can request
+opening the upload gate. The release callback can request
 [transparent forwarding](../part2-lines-and-callbacks.mdx#completing-protocol-work)
 once input is delivered and source permission matches next-side pressure.
-A final Pause stays in effect through this transition. A source Resume
-can trigger close, so the decision checks the slot before the transition.
-A source Finish cancels blocked uploads and follows any ready suffix.
+A final Pause stays in effect through this transition. A source Finish
+waits behind earlier uploads even while negotiation or transport pressure
+blocks them. Keep reading the reply and accepting return pressure. Release
+the uploads in order without resuming a departed source. The line's
+closing deadline bounds a stalled exchange.
 See `kBorrowedResume` and `testFinalFeedback()` in `socks_est_flow_test.c`.
 
 UDP application, control and relay lines remain active for
 protocol framing, signal mapping and owned-line cleanup. The borrowed UDP
 application uses the previous direction only. The owned control and relay lines
 each use the next direction only. Closing the association detaches all three
-roles before notification. A received Finish cleans the receiving slot.
-Request [managed close](../part2-lines-and-callbacks.mdx#managed-close)
-on each surviving peer. Older inputs can reach a detached member before
-the queued close. Discard them. A competing received Finish owns that slot’s
-cleanup. The borrowed application owner and worker drain cover every
+roles before notification. From the registered cleanup callback, request [managed close](../part2-lines-and-callbacks.mdx#managed-close)
+on each surviving peer, or propagate Abort. Older inputs can reach a
+detached member before the queued close. Discard them. A competing
+received Finish still leads to a single cleanup. The borrowed application owner and worker drain cover every
 dependent companion. See `socks_est_flow_test.c` for conflicting close,
 both hold-release orders and Stop before replay.
 
@@ -102,6 +115,19 @@ requires the destination offer to include that protocol and publishes the exact
 choice. An incompatible offer finishes the incoming line. The UDP role still
 requires a live dynamic endpoint association.
 
+Publish the control link in the worker's association entry before
+activating the endpoint. Its lifetime ends with removal of that exact
+generation and handle. After matching that identity on the owner worker,
+check the control line's admission for each new UDP client, datagram
+and backend reply. An endpoint can remain published past the control
+deadline while an earlier input holds its Finish. Control cleanup removes
+the entry before closing the provider endpoint. On unexpected provider loss the handle is already
+invalid. `providerRetired()` removes only the matching entry and aborts
+the control, including before first UDP ingress. This notification can
+arrive during a UDP write. Never close the invalid handle again. The
+provider retires its dependent client lines. Peer idle expiry alone
+leaves the association available. See `socks5server_dynamic_provider_test.c`.
+
 In authenticated mode, SOCKS5 checks the TCP control line's account handle
 against current admission policy before opening a dedicated `UDP ASSOCIATE`
 endpoint. An account that expires or exhausts its traffic quota after login
@@ -116,11 +142,12 @@ out of the warning. Only the diagnostic depends on this gate.
 ### CONNECT success and transparent forwarding {#connect-success}
 
 Socks5Server publishes the requested destination, then dispatches next Init for
-a valid TCP CONNECT request. Check the actual neighbor after Init and any
-startup Pause replay. A neighbor that already retired has a queued Finish.
-Keep the request until that Finish submits the SOCKS failure reply and
-continues toward the owner. If the neighbor remains attached, submit CONNECT
-success once. Failure discovered later, including a queued resolver refusal,
+a valid TCP CONNECT request. Check `tunnelCanSend()` after Init and any
+startup Pause replay. An immediate refusal can follow Est. Keep the
+request until the queued Finish submits one SOCKS failure reply to the
+live client. WW forwards Finish after that callback. Discard the request
+tail and any banner on refusal. With an open edge, submit CONNECT
+success once without waiting for Est. Failure discovered later, including a queued resolver refusal,
 closes the admitted stream. CONNECT success reports stream admission by WaterWall. The
 next tunnel may still be dialing a socket or waiting for protocol bytes that
 determine the final destination. Every transport Est is forwarded, including
@@ -161,8 +188,10 @@ can reach the ready forwarder with its private pipe intact. Backend replies
 cross the direction barrier and cannot overtake the success reply.
 
 Socks5Client uses the [dispatcher budget](../part2-lines-and-callbacks.mdx#busy-input-admission)
-for direct TCP uploads and a separate [application budget](../reference/protocol-buffers.mdx#default-backlog)
-for queued UDP datagrams. Direct TCP uploads retain opaque splice buffers.
+for direct TCP uploads. Both directions and control records share the
+default 8 MiB storage limit. There is no separate logical upload cap.
+A distinct [application budget](../reference/protocol-buffers.mdx#default-backlog)
+bounds queued UDP datagrams. Direct TCP uploads retain opaque splice buffers.
 Materialize negotiation replies before parsing. After consuming complete
 messages, the remaining incomplete handshake stream is limited to 4,096
 bytes independently of Est. Prefix extraction leaves the coalesced body
@@ -194,7 +223,10 @@ The copied line owns the credentials. Do not add the SOCKS identity again.
 Hash only the validated address and port in the original wire header. The
 registry compares the full immutable key even if a connector rewrites the route.
 Submit the first datagram behind Init to the same receiver. The map and
-backlink own the association until loss. Detach all remotes before fanout
+backlink own the association until loss. If an old member still holds a
+sealed sending edge, drop the new whole datagram. Its last reply and
+retirement stay with that member. Independent loss removes only the exact
+destination. Later input can recreate it. Detach all remotes before fanout
 and keep their immutable keys through managed cleanup. A competing Finish
 must release only its own slot. Use the [per-datagram sender](./adapters.mdx#datagram-peer) when present and
 otherwise encode the remote line's destination.

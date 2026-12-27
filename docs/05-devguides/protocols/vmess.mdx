@@ -82,7 +82,7 @@ direct TCP Est and map the carrier's first Est to the UDP application once.
 
 Eligible input sends immediately, even before Est or during advisory Pause.
 Direct TCP idle output also proceeds through Pause. A UDP carrier's idle timer
-waits for queued feedback on that carrier and leaves its header due while
+waits for return pressure on that carrier and leaves its header due while
 paused. Resume of that carrier releases the header. Empty TCP input, empty
 native UDP datagrams and oversized UDP datagrams do not start a request.
 Packetaddr preserves empty application datagrams in a nonempty envelope.
@@ -97,11 +97,11 @@ and yields between complete records at 1 MiB of output or earlier if
 the application already has 64 pending deliveries or reaches the
 [early yield point](../part2-lines-and-callbacks.mdx#busy-input-admission). The
 carrier keeps the unread wire suffix charged to its existing input budget.
-One owner-loop wake validates the carrier and application before resuming.
-If a handoff remains blocked or either line has feedback, leave later
-records in the charged reader. A linked decision wakes the reader once
-both settle. The server checks its service or UDP destinations the same
-way and splits large raw stream output at 1 MiB. Complete records
+An owner-loop wake validates the carrier and application before resuming.
+If the application still lacks capacity, use
+[`tunnelContinueProducer()`](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+for the downstream queue. Count empty and parked Payloads. Unrelated
+traffic on the carrier does not delay a new batch. Complete records
 continue through advisory Pause. A verified empty outer record terminates the
 association. Each accepted application datagram retains its record boundary.
 
@@ -111,15 +111,21 @@ toward an open wire side after request submission. False omits that record
 and preserves full close, including strict counter exhaustion. Both settings
 accept valid incoming EOF. Finish never starts a request.
 
-Use [managed close](../part2-lines-and-callbacks.mdx#managed-close) on
-local failure. A received direct TCP Finish cleans its slot and forwards
-only away from the sender. Each UDP leg is an endpoint. Its cleanup unlinks
-both sides before requesting closure of the other line. A competing received
-Finish can own that cleanup. Leave each timer, wake, reservation and session
-key with its slot until the slot destructor cancels, releases or wipes it.
-Reverse notifications can wait past the final write. Never retain a pointer
-to the initiating stack frame. The source owner's drain settles the borrowed
-line and its dependent carrier while their worker and pools remain available.
+On direct TCP, the client consumes available input in the Payload callback.
+On downstream Finish, check the [record boundary](#vmesscommon-and-vmessclient-ordinary-records)
+before recording a normal close. An incomplete length or body aborts the line.
+An application-initiated close can discard an unfinished reply.
+See `tcpResponseAtTransportFinish` in `vmess_client_runtime_test.c`.
+
+Each UDP leg is an endpoint. Its registered cleanup unlinks both sides before requesting
+[managed close](../part2-lines-and-callbacks.mdx#managed-close) on the
+other line or propagating Abort. Abort skips terminal output. A competing
+received Finish still leads to a single cleanup. Leave each timer, wake,
+reservation and session key with its slot until cleanup cancels, releases
+or wipes it. Reverse notifications can wait past the final write. Never
+retain a pointer to the initiating stack frame. The source owner's drain
+settles the borrowed line and its dependent carrier while their worker
+and pools remain available.
 
 See `queuedCarrierStartup`, `queuedCarrierTimer`, `coalescedUdp` and
 `directTerminalFinishPostcondition` in `tests/unittests/tunnels/vmess/vmess_client_runtime_test.c`.
@@ -142,6 +148,13 @@ reservation during each read. It makes no tunnel callbacks and owns no line refe
 Handshake parsing, raw unframed forwarding, server authentication/fallback, packetaddr
 routing, statistics and connection lifetime remain in each node. Either endpoint can
 be built without the other.
+
+At transport EOF, both endpoints check `vmessRecordReaderIncomplete()` after
+consuming the last available framed TCP input. A partial length prefix or a
+pending body means the record was cut short. The body is pending even when
+only its length arrived. Between records, transport EOF is sufficient for
+orderly Finish without an explicit termination record. Raw TCP (`zero`)
+bypasses the record reader.
 
 Count every received byte once as ownership moves from queued or active wire input
 into a partial record prefix or body. Reserve the complete ordinary body's allocation
@@ -183,8 +196,9 @@ Each client direction has inclusive 2 MiB logical and 8 MiB allocation
 charge limits. Compact short ordinary fragments into a smaller pool
 tier when beneficial before admission. Apply these limits at delivery,
 including reader workspace acquired between handoffs. Later input waits in
-the [worker FIFO](../part2-lines-and-callbacks.mdx#busy-input-admission)
-until the active callback returns.
+the [line dispatcher](../part2-lines-and-callbacks.mdx#busy-input-admission)
+until the active callback returns. WW's default 8 MiB storage allowance
+is shared between directions and includes queued control records.
 Retained remainders and incomplete fragments keep reservations. Release
 each reservation and owned buffer once on handoff, refusal or close.
 Deliver complete decoded records incrementally. The receive queue and
@@ -226,9 +240,10 @@ Client packetaddr retains one immutable final IP/port and one owned carrier. Exp
 local DNS may supply that IP; an unresolved domain is refused before transport Init.
 Unexpected reply sources are dropped/counted rather than delivered to another
 association. Server packetaddr owns one bounded destination backend per IP/family/port,
-and encodes replies from that immutable backend target. Queued encoded replies own
-all envelope/payload bytes independently of backend lifetime. Existing per-direction
-logical-byte and allocation-charge budgets remain unchanged by the destination-count limit.
+and builds reply envelopes from that immutable target. The
+[shared reply FIFO](#packetaddr-replies) owns each envelope and its datagram
+independently of backend lifetime. The destination count does not multiply
+the per-direction budgets.
 
 ## VmessServer authentication and association ownership {#vmessserver-authentication-and-association-ownership}
 
@@ -254,44 +269,71 @@ the split. UserController sees that application once. Public `applications` and
 ### TCP service close {#tcp-service-close}
 
 Publish B's ownership in `owned_backends[wid]` and the association on both
-lines before submitting Init. Keep the authenticated target, copied identity
-and service role valid if that submission queues. Submit outstanding receiver
-pressure and the first body records behind Init, even before Est. The service
-maps repeatable Est and pressure back to A. If shutdown cancels a queued
-Init, settle the creator without sending Finish to a service that never joined.
+lines before submitting Init. Keep the authenticated target, copied
+identity and role valid if that submission queues. In `startTcpService()`,
+submit the saved receiver Pause after Init and before the first plaintext.
+The service processes them in order even when unrelated work remains on
+the wire. A receiver that rejects Init receives no body. Later Est reactions
+can send a new Pause or Resume. Relay those in order, including repeated
+stream signals. Startup needs no future Est. See `queuedServiceInit`,
+`branchStartupPause` and `yieldedServicePressure`.
 
-When the authentication callback opens a service directly, an Est from
-Init can trigger a newer Pause or Resume. For a remembered Pause with
-unsettled feedback, `startTcpService()` keeps the first body in the wire
-reader until `tunnelAfterLinkedFeedback()` settles both lines. A newer signal
-supersedes the replay. A fallback opening uses the same wire-owned decision
-with its transcript in `FallbackReplay`. Neither branch needs an Est to
-make progress. See `branchStartupPause` and `yieldedServicePressure` in
-`vmess_runtime_test.c`.
+An orderly source Finish on A can arrive during service startup or after
+a bounded run of decoded records. Once the service exists, retain the
+authenticated request and discard obsolete replies. A service reply can
+arrive after the wire reader has [sealed its edge](../part2-lines-and-callbacks.mdx#managed-close)
+while the VMess slot is still active. After checking wire admission,
+`vmessserverTunnelDownstreamPayload()` discards that reply before charging
+the FIFO. Aborting the wire would also lose a request already parked at
+the service. A live reader can still receive a reply in flight during
+Pause.
 
-When B receives Finish, unlink both sides, remove B from its worker inventory
-and clear the service slot. [Managed close](../part2-lines-and-callbacks.mdx#managed-close)
-retires each exact slot. The dispatcher releases the creator reference.
-The callback that submitted a request on another line can return before
-any of this work runs.
+Queued uploads can delay Finish until after the response writer wakes.
+The reader can also close inline while accepting a record from that writer.
+In `vmessserverDrainResponse()`, whenever `tunnelCanSend()` returns false,
+check whether B is still attached and the wire reader has sealed its edge.
+In that case keep draining uploads and leave the obsolete response suffix
+for wire cleanup. Otherwise abort the wire.
+See `parkedUploadDuringWireClose` and `parkedUploadWithResponseSuffix` in
+`tests/unittests/tunnels/vmess/vmess_runtime_test.c`.
 
-Only A owns the remaining response, record ordinals and optional terminal
-record. Before handing off a TCP record, put any unsent plaintext suffix
-back at the head of the response FIFO with its existing reservation.
-New replies join the tail. Wait for a fresh dispatch boundary before
-taking more backlog. An owner-loop wake continues the pump when the
-previous handoff queued. If B has detached, finish the accepted bytes
-on A in order, send at most one authenticated EOF when configured and
-request local close. A wire callback can observe an earlier record after
-the sender has already sealed EOF.
+If input remains at Finish, `vmessserverFinishInput()` cancels the independent
+parser wake and defers Finish on A. Register `input_ready` with
+[`tunnelAfterLinkedPayloadFor()`](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+and drain permission. This waits for B's earlier uploads and runnable work
+on both lines before the next bounded pass on A under its closing deadline.
+The wait keeps both allocations alive. In `drainFinalInput()`, check that
+B is still linked and can accept uploads before resuming the parser.
+Once all complete records have been submitted and the
+[reader is between records](#vmesscommon-and-vmessclient-ordinary-records),
+WW can retire A and close B behind its last handoff. A truncated final
+record, failed admission or service loss during this drain aborts A.
+See `yieldedServicePressure` and `recordBurstAcrossTurns`.
 
-There is no second response deadline or wait for peer acknowledgement.
-The absolute handshake deadline applies only during authentication. Wire
-loss cancels outstanding wakes, discards untransferred bytes and requests
-retirement of attached services. A received wire Finish never sends output
-back to its source. Raw [fallback](./fallback.mdx) selects its callable
-entry on A and has no separate service. On incoming Finish, hand off any
-eligible replay and forward Finish only toward that entry.
+On B's orderly retirement, unlink both directions, remove B from the
+worker inventory and release its service state. Only A owns the remaining
+response, record counters and optional terminal record. Use
+`tunnelCloseSide(t, wire, true)` to start the
+[closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission)
+on A immediately, including when output is already blocked. Schedule
+`member_ready` on A for the remaining work.
+
+Before handing off a TCP record, put any unsent plaintext suffix at the
+head of A's response FIFO with its existing reservation. New replies join
+the tail. A queued handoff, a silent receiver gate or return pressure
+parks the private suffix on `kTunnelDecisionWritable`. Keep that decision
+eligible for deferred Finish. Once the suffix has been submitted, send at
+most one authenticated EOF when configured, then `tunnelCompleteFinish()`.
+WW preserves order at the wire even if an earlier record still waits at
+its receiver.
+
+Wire loss, failed service delivery, Abort or Stop cancels unfinished work
+without a successful terminal marker. Cancel wakes, recycle retained
+bytes and detach any service. There is no separate response deadline or
+wait for peer acknowledgement. The absolute handshake deadline applies
+only during authentication. Raw [fallback](./fallback.mdx) selects its
+callable entry on A and has no separate service. On incoming Finish, hand
+off any eligible replay before WW forwards Finish toward that entry.
 
 See `queuedServiceInit`, `serviceFinishDuringPartialResponse`,
 `cancelWireResponse` and `serverTerminationReentry` in
@@ -301,15 +343,21 @@ See `queuedServiceInit`, `serviceFinishDuringPartialResponse`,
 
 Native UDP keeps one fixed-destination backend. The carrier owns the original
 target across backend replacement. Borrow it during lookup and copy it into a
-new backend before Init, which can resolve the name or close the carrier.
+new backend before Init. A sealed backend can still have an older reply
+and Finish awaiting delivery. Leave the next frame unassigned and charged
+to the wire reader until exact removal wakes the parser. Only unassigned
+frames may use the replacement. See `nativeReplacement()`.
 
 Authenticated packetaddr UDP uses a bounded table of immutable IP/family/port
 destinations per carrier. `packetaddr-max-destinations` defaults to 64 and accepts 1..1024. Each live entry owns
 one same-worker normal backend, with copied source/listener context and authenticated
 identity published before protected Init. Managed UserController sees each decoded
 application datagram once; envelope/carrier bytes are not separate application traffic.
-At capacity, drop only a datagram requiring a new destination. An exact backend Finish
-removes its entry, permitting later recreation while the carrier remains open.
+Preserve order per destination. Different lines can rotate independently.
+At capacity, drop only a datagram requiring a new destination. A failed
+Init or sealed edge affects that destination alone. Remove the exact
+entry on retirement, permitting later recreation while the carrier stays
+open. Never transfer an assigned datagram to the replacement.
 Replies carry that backend's immutable target and queued reply bytes remain
 independently owned. Capture the application length before adding the envelope
 and count it only after the response queue accepts the datagram.
@@ -320,16 +368,47 @@ source hold before releasing the reference. Reconcile permission on a
 still-eligible carrier. A response to an old destination remains independent
 of a replacement using the same address.
 
-On carrier loss block new replies and detach the group before external
-notifications run. Cross-line retirement keeps each backend in the owner
-inventory until its own slot cleanup. A competing received Finish can take
-that cleanup. For a table with multiple destinations, notify producers on
-an independent owner turn when a wire traversal is active. Recheck the
-table between notifications. If the preceding handoff queued work on A or
-the next destination, wait before notifying that member. A queued close can
-retire the sibling or A itself. A final response write can also queue wire
-pressure before a single producer's Resume. See `packetaddrPermissionReentry`
-and [worker drain](#worker-drain) for the quiescence boundary.
+#### Packetaddr replies {#packetaddr-replies}
+
+Use [shared writer pressure](../part2-lines-and-callbacks.mdx#flow-control-roles-and-admission)
+for packetaddr replies. This is separate from the backend contributions
+that can pause uploads. Native UDP relays wire pressure to its one current
+backend and preserves it across replacement.
+
+The wire owns `pending_down`. In `common/flow.c` the writer takes up to
+64 datagrams per turn in FIFO order. Each entry includes its original
+sender envelope. Frame one complete entry at a time on the wire. Pause
+stops that writer. A `kTunnelDecisionWritable` wake covers a silent block
+or pending return pressure. Recheck after each handoff, including the last
+one before release.
+
+| Response FIFO | Logical bytes including envelopes | Allocation charge | Rule |
+| --- | ---: | ---: | --- |
+| High water | 1 MiB | 4 MiB | Either dimension reaches its threshold. |
+| Low water | 512 KiB | 2 MiB | Both dimensions are at or below their thresholds and the wire is writable. |
+| Hard limit | 2 MiB | 8 MiB | Neither dimension may exceed its budget. |
+
+Use the [budget comparisons](../reference/buffer-budgets.mdx#shared-limits)
+on the shared FIFO. At high water Block the crossing backend's downstream
+input before sending it upstream Pause. `vmessserverResponseAdmission`
+parks a later writer's original datagram on its backend line before
+wrapping it. Leave idle siblings alone. A new backend inherits the gate
+before Init and its Pause follows Init.
+
+At low water reopen admission. Check the bounded destination table on the
+wire turn, wake parked input and send Resume only to live backends that
+received Pause. Wait for a backend's own input to drain before its Resume.
+A subsequent wire turn rechecks the budget and pressure. A backend can
+seal its edge while its last reply waits. Accept that earlier reply before
+Finish without sending Resume to the departed producer.
+
+On wire loss discard obsolete parked replies and detach the group before
+external notifications run. Each backend stays in the owner inventory
+until its slot cleanup. A competing received Finish can take that cleanup.
+See `packetaddrPermissionWhileWriting`, `packetaddrReplyWatermarks`,
+`packetaddrPermissionReentry`, `packetaddrBackendFinishesWithParkedReply`
+and `packetaddrCloseWithParkedReply` in `vmess_runtime_test.c`.
+See [worker drain](#worker-drain) for the quiescence boundary.
 
 ### Authentication and replay {#authentication}
 
@@ -365,8 +444,15 @@ instances have independent replay domains.
 
 Authentication admission counts pending carriers, retained input and all live credential-vector
 allocations, including construction and pinned old generations. The absolute handshake deadline
-starts at Init and input never extends it. Quiescence closes admission and detaches worker timers;
-queued work settles under normal worker-message ownership. Worker stop closes pending carriers
+starts at Init and input never extends it. Each worker pump also checks
+the wire's [closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission)
+before starting or resuming that line's search. A queued job holds the
+allocation even when its wire can no longer start a service. Check once
+for the line's turn and retain the independent work and handshake limits.
+See `authenticationDeadlineAndCancellation` in
+`tests/unittests/tunnels/vmess/vmess_runtime_test.c`.
+Quiescence closes admission and detaches worker timers. Queued work
+settles under normal worker-message ownership. Worker stop closes pending carriers
 through their owners and releases construction state. Ordinary source-owner drain settles established
 carriers, TCP services and dependent UDP lines before pools, helpers or shared state are reclaimed.
 
@@ -404,15 +490,18 @@ a turn, allow up to 64 records per pass, counting pending deliveries from
 previous wire reads across all associated destinations against that
 limit. The wire retains the remaining input,
 including its active head and reservation. Further bytes join behind it.
-The owner wake checks for earlier dispatch on the carrier and its linked
-destinations. It continues through advisory Pause without waiting for
-Resume. Test `recordBurstAcrossTurns` with TCP, native UDP and packetaddr.
-Each mode covers 4,097 records, a later arrival, preserved charge and
-exact byte order. Packetaddr also splits the burst across wire buffers
-within a single callback. During an independent pass, a UDP destination
-can retire on the first write. Keep the remaining records in the reader
-until that destination's Finish runs. Both UDP modes exercise replacement
-without losing or replaying the next datagram.
+For TCP, split large raw output at 1 MiB and resume when the service
+queue has capacity. For UDP, finish the previous batch's assigned
+deliveries before resuming. If a direct handoff seals a member, keep
+the next record in the reader until that exact backend detaches. This
+lets the next record select a replacement without moving an assigned
+datagram. In either mode, admitted input can continue through advisory
+Pause without waiting for Resume. Test `recordBurstAcrossTurns` with TCP, native UDP and packetaddr.
+Each mode covers 4,097 records, a later arrival and preserved charge.
+Packetaddr also splits the burst across wire buffers and distributes
+unequal counts across destinations. Verify byte order per backend.
+Independent retirement of one member leaves other destinations usable.
+The [packetaddr reply writer](#packetaddr-replies) has its own output turn and budget.
 
 At [TCP service close](#tcp-service-close), only the independent wire can
 continue draining accepted output.
@@ -440,20 +529,18 @@ source Resume when closing a paused UDP backend. A pending request alone still
 permits that permission release during the admitted turn.
 
 During [worker drain](../part7-shutdown-and-signals.mdx#8-lines-during-drain),
-the dispatcher cancels a queued backend Init without calling the service.
-The server must release the prepared slot, association and inventory
-entry. A relay can still submit a final same-line write before Finish.
-Raw fallback can forward it on that line. A protected service would need a
-different line, so the server recycles the buffer without creating a
-backend or counting application bytes. See `packetaddrPendingInitAtWorkerDrain`
-and `packetaddrTerminalFlushDuringDrain`.
+cancel a queued backend Init without calling the service. Release its
+prepared slot, association and inventory entry. Worker Stop aborts
+remaining inventoried lines and pending authentication carriers. It
+runs no ordinary Finish handlers or response writers. See
+`packetaddrPendingInitAtWorkerDrain` and
+`packetaddrTerminalFlushDuringDrain`.
 
-A surviving owner can submit a final same-line payload before forwarding
-Finish. Once the loop is quiescing, recycle that payload without opening
-or charging a new backend, even before the worker publishes Quiesced.
-`packetaddrStoppedSourceSettlesFinalPayload` isolates that interval.
-`packetaddrRequestedQuiesceAllowsResume` covers the earlier request,
-when a resumed source can still create a replacement.
+An in-flight wire callback can still reach the server as the loop enters
+quiescence. Discard protected input without opening or charging a backend,
+even before the worker publishes Quiesced. `packetaddrStoppedSourceSettlesFinalPayload`
+isolates that interval. `packetaddrRequestedQuiesceAllowsResume` covers
+the earlier request, when a resumed source can still create a replacement.
 
 Loop quiescence may cancel a parser, response or permission wake without
 running its callback. The wire keeps its charged buffers until cleanup.

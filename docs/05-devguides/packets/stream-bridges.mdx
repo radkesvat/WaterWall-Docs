@@ -21,6 +21,23 @@ publication. A large batch or queued input can pause the stream reader
 in the direction opposite to the read. That hold is independent of pressure
 on writes toward the same carrier.
 
+For ordinary reads, Block the carrier input before Pause. At the end
+of each parser batch, Unblock even if only an incomplete packet remains.
+Replay can reblock that input under the same Pause. Resume once both
+lines settle, while the return edge is open. The owner's deferred parser
+turn drives this release independently of the carrier queue. See
+`testReaderGate()` in both `ipv4_stream_input_test.c` variants.
+
+The carrier and its worker packet line have independent routes. WW can
+queue a read before parser entry, including when a packet callback
+submits another carrier read. WW preserves a datagram's carrier route
+and restores the packet line after each packet delivery. Capture the
+packet line's route at parser entry. If it has metadata, use advisory
+Pause and keep in-flight batches in the parser's bounded FIFO so each
+read retains that additional route. A later handoff can then use its
+original packet route even if another peer has changed the live context.
+See `testDeferredRoutes()` for direct admission and queued reentry.
+
 A [UDP listener](../protocols/adapters.mdx#udp-dispatch) drops
 datagrams while paused. A socket batch can deliver several reads before
 the first packet's ownership recheck runs. On an exact UDP source,
@@ -53,7 +70,7 @@ Return selection scores each unpaused carrier of the active source generation
 using the flow hash and the carrier's mixed line ID. Slot position plays no
 part in that score.
 
-Finish needs the write lock to unregister a carrier. Removing a carrier
+Cleanup needs the write lock to unregister a carrier. Removing a carrier
 moves the last entry into the vacant slot and updates the index. Growth can
 also move entries. Never keep a pointer into a container across changes to
 that container or after unlocking. See `caseRendezvousAcrossRegistryGrowthAndRemoval`
@@ -85,9 +102,22 @@ The selected carrier's slot fixes the UDP return route at Init. No foreign
 worker reads the live line context. A Pong uses the route of its triggering
 read. Same-worker and posted returns both wait behind earlier writes on
 that carrier. While its receiver blocks, the FIFO keeps the selected
-returns and the parser keeps the Ping that needs a Pong. Both wait for
-the receiver to open and for earlier handoffs and feedback to settle
-before rechecking the generation. The FIFO has the [default backlog limits](../reference/protocol-buffers.mdx#default-backlog).
+returns and the parser keeps the Ping that needs a Pong. Use an
+owner-scoped writable decision for a closed gate and a delivery decision
+for earlier handoffs. Recheck the open return edge, source generation,
+identity and applicable pressure after either wait. If the source seals
+the return edge, consume the Ping without waiting for earlier returns
+or sending a Pong. Those returns have no destination. Waiting for them
+would keep the reader blocked, with Finish behind the next input.
+Continue parsing the admitted packet batch and release the reader as
+usual. Finish or Abort unregisters this carrier, cancels both decisions
+and releases staged packets. A final read can enter the parser before
+Finish while its packet still needs a deferred source check. Finish
+cancels that check. In `streamtopackets_ownership_test.c`,
+`casePingBehindReturn()` distinguishes the packet behind the Ping from
+the packet waiting for that final check. Both pass when the reader resumes.
+
+The FIFO has the [default backlog limits](../reference/protocol-buffers.mdx#default-backlog).
 Refused packets are dropped. Sending a Pong across Pause does not reopen
 normal return admission.
 
@@ -96,19 +126,25 @@ published generation at an independent handoff to an idle destination.
 This applies to decoded packets, Pong and selected returns. Check the
 selected line's worker, identity and pressure too. A selected write that
 queues a Pause leaves subsequent writes in the bounded FIFO for another
-turn. Recheck pressure before sending any of them. In
-`streamtopackets_ownership_test.c` the old carrier remains alive when
-a foreign eviction post is refused. No queued bytes from its epoch may
-enter the new source.
+turn. Recheck pressure before sending any of them.
+`caseTakeoverCancelsUnpublishedTraffic()` changes the source while the
+selected write is blocked. The old carrier remains alive when a foreign
+eviction post is refused. No queued bytes from its epoch may enter the
+new source.
 
 ## PacketsToStream heartbeats {#heartbeat}
 
 `PacketsToStream` tracks one outstanding Ping per worker. Arm its reply timer
 before handing off the Ping and publish a fresh monotonic deadline at handoff,
 before a reply or Finish can arrive. A matching Pong must be
-processed before that deadline. An early timer wake rechecks the current wait
-and rearms for the remaining time if needed. Expiry retires only the owned
-normal stream line and preserves the worker packet line for its replacement.
+processed before that deadline. The timeout callback runs on the packet
+worker and checks admission on the normal carrier. For an admitted wake,
+rearm for the remaining time if early or close the carrier if the Pong
+wait has expired. A blocked Pong can keep Finish waiting past the carrier's
+[closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission).
+At that deadline the wake triggers Abort even before the idle sweep.
+The worker packet line survives for the replacement carrier. See
+`casePongWakeAtCarrierDeadline()` in `packetstostream_orderly_shutdown_test.c`.
 
 ## Replacing a carrier after Finish {#carrier-replacement}
 
@@ -127,15 +163,18 @@ to another write after the carrier's own queue has emptied. The decision also
 handles an ordinary Resume. Keep an existing hold published until it runs.
 Pause, carrier detach and shutdown cancel the pending release.
 
-A downstream Finish must target the attached normal stream. It clears the
-association and queues replacement in the same worker FIFO as packet deliveries.
-Local expiry supplies the same detach and replacement work to
-`tunnelCloseFrom()`. The dispatcher releases the initial reference after
-the last participant and lifetime hold are gone. On the new carrier the
-creator is attached before it submits Init. The next slot attaches only
-at delivery, so keep its preparation valid while first bytes queue behind
-Init. A Pause or rejection beyond the first dispatch turn still prevents
-a premature Resume.
+A downstream Finish must target the attached normal stream. Registered
+cleanup resets its parser and heartbeat state after Finish, local expiry or
+Abort. While admission is open, it queues one replacement in the same
+worker-message FIFO as packet deliveries. Wait for the old association
+to detach before assigning a packet or heartbeat. Skip a sealed carrier
+even while its cleanup is pending. The dispatcher releases the initial
+reference after the last participant and lifetime hold are gone.
+
+The new carrier can receive Init while older packet-line controls are
+still rotating. Its first bytes stay behind Init. A Pause or rejection
+beyond the first dispatch turn still prevents a premature Resume. See
+`caseQueuedInitAfterBacklog` and `caseEstOnPacketLineBlocksReplacement`.
 
 This ordering explains the separate retry path. Using `wloopDefer` for
 every replacement would let a later packet run first and be dropped while the
@@ -145,10 +184,10 @@ create the stream first. Otherwise, `wloopDefer` retries creation on a later tur
 so a paused producer can recover even with heartbeats disabled and no further
 packets. Worker quiescence cancels the retry.
 
-A Finish targeting the packet line is fatal. If the owner loop has closed
-normal admission, final packet payload can use a still-attached stream.
-Once that stream closes, late packet payload is recycled without creating a
-replacement or restoring parser state that worker Stop already released.
+A Finish targeting the packet line is fatal. The last admitted wake can
+finish submitting packets before owner quiescence. After quiescence the
+dispatcher rejects new submissions and worker Stop aborts any remaining
+normal carrier without scheduling a replacement.
 
 **Focused tests**
 

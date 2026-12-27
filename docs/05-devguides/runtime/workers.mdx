@@ -18,54 +18,46 @@ these slots. Every registered worker owns an event loop during normal operation.
 extra stack slot beyond the maximum of 254 event workers.
 
 The worker's [directional dispatcher](../part2-lines-and-callbacks.mdx#directional-dispatch)
-owns the callback stack, queued events and one loop wakeup.
-The traversal has one line and one direction. For a normal forward, the
-dispatcher first walks the private parent frames for the resolved receiver,
-even when the line has no pending work. A match anywhere forces FIFO
-delivery. The walk is bounded by the chain length. A receiver's
-[dispatch slot](../part2-lines-and-callbacks.mdx#normal-line-slots) tracks
-its lifecycle. The worker's frame stack identifies running handlers.
-The line's lifetime holds also cover cleanup and the initial hold of a
-raw or packet line.
-
-The worker checks the FIFO itself for runnable events. A zeroed list
-head is empty until its first use. Each line counts its own entries in
-`runnable_event_count` so a quiet line can progress while another waits.
-`runnable_upstream_count` tracks the upstream events that must precede an
-upstream Finish. At each receiver the dispatcher uses `chain_index` to
-find the slot's [optional dispatch data](../part5-tunnel-anatomy.mdx#line-allocation-layout).
-It records the number of runnable deliveries in each direction, the
-receiver's Payload gates and any queued cleanup. A forward checks the
-count for its exact receiver and direction so it cannot overtake older
-work. The worker FIFO still establishes delivery order.
-The dispatcher frees the extra data once both counts are zero and the
-slot has no gate or pending cleanup. Never keep a pointer to this data
-across a callback.
-
-[Blocked deliveries](../part2-lines-and-callbacks.mdx#blocking-payload)
-wait outside the runnable counts. They share the line's directional
-allowances and backlog reference. The worker inventories the gates for
-shutdown even when no events are runnable.
-[Queued payloads](../part2-lines-and-callbacks.mdx#busy-input-admission)
-remain intact until delivery or cancellation.
-
-Only one [normal Init](../part2-lines-and-callbacks.mdx#receiver-state-and-yielding)
-can wait on a line. `line->pending_init` identifies its exact receiver
-even when the FIFO has only one entry. Unlinking that Init clears the
-pointer before delivery or discard so its handler can extend the path.
-[Packet Init](../part4-packet-tunnels.mdx#packet-line-initialization)
-uses no such reservation.
-
-Reversals, calls to a different line including its first Init, and work
-behind a pending transition or an older delivery at the hop all queue.
-A normal upstream Finish also queues behind runnable upstream work for
-other receivers on that line. A [captured wake](../part2-lines-and-callbacks.mdx#callback-boundary)
-includes all its messages, control and custom batches. A worker-message
-retry also finishes its batch before any queued reversal can run. The
-worker arms an owner-only exit hook on its exact loop. The hook consumes
-at most one FIFO quantum per eligible exit and preserves a scheduled yield
-through intervening callbacks. See `testWorkerMessageTunnelBoundary()`
+owns the callback stack, three line queues, independently scheduled
+decisions, a closing table and one fairness wake.
+An active traversal covers one line. An idle same-direction receiver
+can run inline. A normal slot already on the stack, including any
+ancestor, must wait. A reversal or another line's Init waits for the
+[entire captured batch](../part2-lines-and-callbacks.mdx#callback-boundary)
+to return. The owner loop hook preserves the pass's event and decision
+allowances through intervening callbacks. See `testWorkerMessageTunnelBoundary()`
 in `tests/unittests/net/worker/worker_messages_cases.c`.
+
+**A line belongs to at most one worker queue.** A line that stays in the
+same queue keeps its position, even when more work arrives.
+
+| Queue | When a line waits here |
+| --- | --- |
+| `runnable` | At least one event or close action can run. Ready lines rotate after one turn each. |
+| `parked` | No event or close action can run, but queued work or an input block remains. An empty gate alone qualifies. |
+| `aborts` | A normal line awaits forced cleanup. Abort takes priority over ordinary delivery. |
+
+During a turn, `servicing` keeps the line off `runnable` and `parked`
+until the worker settles pending Aborts. Cleanup can wake another line
+before this one rejoins the tail. If the current line itself aborts,
+it joins `aborts` immediately. The `aborting` flag keeps it off the
+ordinary queues through cleanup. See `serviceLine()` in `ww/net/tunnel_dispatch.c`.
+
+There is no global order between lines. Feedback decisions, closing
+deadlines and their references are independent of queue membership.
+[Part 2](../part2-lines-and-callbacks.mdx#receiver-state-and-yielding)
+defines event counts, selection and the two service allowances.
+
+Use `chain_index` to find the [slot](../part5-tunnel-anatomy.mdx#line-allocation-layout).
+Its optional data holds a mixed-direction view of that receiver's
+records, gates and pressure, the pending transition and registered
+drain operations. Never retain a private pointer across a callback.
+One `pending_init` identifies the exact queued receiver until unlink,
+when the handler can extend the path. The predecessor's slot tracks
+whether [its own close must wait](../part2-lines-and-callbacks.mdx#receiver-state-and-yielding)
+through that Init. Preserve its prepared context until the handoff settles.
+[Packet Init](../part4-packet-tunnels.mdx#packet-line-initialization)
+needs no such reservation.
 
 On normal lines, [transparent forwarding](../part2-lines-and-callbacks.mdx#completing-protocol-work)
 preserves every destination. Only [packet bypass](../part2-lines-and-callbacks.mdx#packet-line-bypass)
@@ -79,12 +71,14 @@ receiver must wait behind them, even if another line drains in between.
 See `casePacketAndStop()` in `tests/unittests/net/tunnel_dispatch_test.c`.
 
 A [local close](../part2-lines-and-callbacks.mdx#managed-close) can run
-cleanup immediately. A [cross-line request](../part2-lines-and-callbacks.mdx#other-line-reentry)
-waits behind earlier submissions to the target line. Both block new
+cleanup immediately. A [cross-line close or transparency request](../part2-lines-and-callbacks.mdx#other-line-reentry)
+waits behind earlier submissions at the target slot. Both block new
 independent work for that exact slot immediately. On a registered normal
 line `lineCanStartWork()` requires the active phase. A queued request
 leaves the protocol attached for earlier deliveries. A running Finish or
-cleanup holds the line. Forced cleanup closes admission for the whole line.
+cleanup holds the line. A [completion request](../part2-lines-and-callbacks.mdx#deferred-completion)
+ends drain admission even when the slot must stay attached for Init.
+Abort closes admission for the whole line.
 
 For a normal line with a [branch or merge](./topology.mdx#selected-edges),
 the dispatcher stores the path's endpoint and first exceptional pair
@@ -157,7 +151,7 @@ resources. See [callback boundaries](../part7-shutdown-and-signals.mdx#4-normal-
 
 | Need | Mechanism |
 | --- | --- |
-| Decide after a queued reply, Pause or Finish on one or two local lines | Register a [feedback decision](../part2-lines-and-callbacks.mdx#waiting-for-feedback) and cancel it before detaching its owner. |
+| A gate, producer limit or delivery blocks local work | Register a [specific continuation](../part2-lines-and-callbacks.mdx#waiting-for-feedback) and cancel it before detaching its owner. |
 | Let the current owner callback unwind | Use an embedded, zero-initialized `wloop_deferred_t` with [`wloopDefer()`](./line-tasks.mdx#owner-local-deferral). Keep the underlying obligation in the component inventory. |
 | Run on the owner of a specific normal line | Use a [scheduled line task](./line-tasks.mdx#scheduled-line-tasks) with an independently synchronized live handle. |
 | Cross workers or order work in the message queue | Use a force-queued worker message with explicit cleanup and check the submission result. |

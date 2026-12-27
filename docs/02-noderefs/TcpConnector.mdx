@@ -199,11 +199,16 @@ linger settings remain node-wide. A destination's `dns-behaviour` accepts only
 #### TCP close linger {#tcp-close-linger}
 
 `linger-on-normal-close` is a node setting shared across all destinations.
-On `Finish`, `TcpConnector` detaches the socket and retires its state on
-the borrowed line. On Linux, an eligible established socket flushes accepted
-writes, sends FIN and briefly discards late peer input to reduce the risk of
-reset and truncation. If the connection is still pending, WIO cancels it and discards
-queued output, even if a late success arrives.
+An orderly close waits for uploads already accepted at the connector.
+If a dial is still pending, the connector cancels it only when it has
+no output to send. Otherwise it keeps the dial and writes the accepted
+bytes without starting new reads or reporting establishment to the
+finished side. A failed dial or write aborts the line.
+
+On Linux, an eligible established socket flushes the last pending bytes,
+sends FIN and briefly discards late input to reduce the risk of a reset.
+This also applies after a read Pause. A socket that has already observed
+its own EOF skips receive linger and preserves its outstanding writes.
 
 Set the option to `false` for ordinary WIO close on ordinary connections. This
 avoids the extra socket retention and increases the risk that unread peer data
@@ -509,21 +514,15 @@ cleanup limit; `TcpConnector` does not have a separate first-payload idle phase.
 
 ### Idle Timeout
 
-Each outbound connection is tracked in a worker-local idle table. The current
-idle timeout is about `600 seconds`. Read and write activity refreshes the
-timeout.
+Each outbound connection has a 600-second inactivity limit from socket
+setup. A positive read or actual write extends it, including a partial
+write on a later worker turn. Queueing data, completing a dial without
+transferring bytes or retrying a stalled write leaves it unchanged.
 
-If the connection expires, the socket is closed and downstream `finish` is sent
-to the previous node.
-
-This ten-minute cleanup limit matches `TcpListener`'s default active idle
-timeout. A target that closes sooner still causes downstream `finish` without
-waiting for the idle deadline. The limit is not an NGINX maximum; fallback
-targets allowing longer inactivity require both adapter idle limits to
-accommodate it.
-
-During shutdown, if the owner loop refuses the first idle timer or the connect
-attempt, the connector closes its socket and sends Finish to the line owner.
+Expiry aborts that line. A separate closing deadline limits ordered
+cleanup even during progress. A clean target EOF starts orderly close
+right away, preserving earlier output. During shutdown a refused timer
+or connect attempt still releases the socket.
 
 ### Notes and Caveats
 
@@ -615,13 +614,14 @@ The internal flow is:
    unresolved hostname. An IP or already-resolved destination skips this step.
 3. Once the destination is an IP address with a port, `TcpConnector` creates the
    outbound socket and starts an asynchronous connect.
-4. After connect succeeds, `TcpConnector` sends downstream `est` to the previous
-   node.
-5. Upstream payloads are written to the socket, and socket reads become
-   downstream payloads.
+4. Upstream writes can queue before connection establishment. WIO
+   starts these writes on connect success.
+5. The connector begins permitted reads and reports downstream `est`
+   while the edge remains open. A terminal send suppresses establishment.
 
-If destination setup, DNS resolution, socket setup, or connect fails, the line is
-finished downstream toward the previous node.
+If a clean source EOF arrives during DNS, an earlier accepted upload
+can still require a lookup and dial. An empty retirement, reset, failed
+lookup or worker stop cannot start a late dial.
 
 ### Flow Control and Buffering
 
@@ -630,17 +630,18 @@ these rules apply to socket writes, including while connecting.
 
 | Queue state | Behavior |
 | --- | --- |
-| A direct write completes only partially | Pause the previous node immediately. |
-| A blocked queue reaches `4 KiB` of logical bytes or `1 MiB` of capacity charge | Pause the previous node. |
-| Pending writes complete and earlier feedback settles | Resume the previous node if paused. |
-| Above `16 MiB` retained bytes or capacity charge | Close the connection and finish the line. |
+| A direct send leaves bytes unsent | Block upstream input, then Pause the previous node. |
+| A connecting or queued write reaches 4 KiB pending or 1 MiB storage charge | Apply the same gate and pressure. |
+| Pending socket writes complete | Reopen input for ordered replay, including when Finish is waiting. |
+| Socket and connector input are empty and feedback has settled | Resume the paused producer once if the edge remains open. |
+| Above 16 MiB of WIO bytes or charge | Abort this line and discard unsent data. |
 
 WIO owns one write queue per socket. It includes the write in progress
 and accepts an exact fit at 16 MiB of pending bytes and 16 MiB of storage
 charge. Partial writes reduce pending bytes. The entire allocation stays
 charged until completion or cancellation. Even an empty buffer must fit
-before WIO releases it. Overflow closes this connection and discards
-writes that have yet to start.
+before WIO releases it. A reset, fatal write error or lost output on
+overflow aborts this connection and discards the remaining writes.
 
 These limits prevent unlimited memory growth when the remote side is slow or the
 connection is not ready yet.

@@ -64,17 +64,29 @@ NIO and native IOCP share the close path in `ww/event/wevent.c`.
 | `wioClose(io)` | Stop I/O immediately, discard queued writes, notify once and release the owned descriptor before returning. This also ends an existing drain. |
 | `wioCloseWithError(io, error)` | Record the nonzero error for the close callback and close immediately. |
 | `wioCloseAfterDrain(io)` | Allow healthy established TCP output to drain under one fixed deadline. This call can close immediately. |
+| `wioTryStartCloseDrain(io)` | Arm or preserve that deadline for pending output without closing on refusal. On success the caller can transfer responsibility. On refusal it still owns the live socket. |
 | `wClose(loop, fd)` | Close the owner or directly close a valid unregistered descriptor, even during teardown. Leave borrowed descriptors and a close already in progress alone. |
 
-A clean TCP EOF stops read interest and requests a drain. During a drain
-the socket stays open. The close timer marks this state internally.
-Writes from completion callbacks can join the queue, but neither a write
-nor a repeated drain request extends the deadline. A pending connect,
-confirmed peer write shutdown with detection enabled, hard error, expired
-deadline or refusal to arm the timer forces immediate close. Pending
-connect output is discarded even after immediate NIO success awaiting
-owner notification. Because `wioCloseAfterDrain()` may close the socket
-before returning, rely on the registered callback for notification.
+A clean TCP EOF removes read interest. A stream cannot rearm reads
+after EOF. Preserve write readiness or completion in the same dispatch
+batch. The optional `wioSetCallBackReadEOF()` registration is consumed
+once on the **open** socket, after the optional peer shutdown diagnostic.
+The owner now decides when to close. Return without accessing the WIO
+after notification. A terminal error takes the close path instead.
+
+Without an EOF callback, WIO requests its ordinary automatic drain.
+For a socket that never opted in, confirmed peer write shutdown still
+causes immediate close. Registering the callback also protects pending
+output for the lifetime of that socket, including after the callback is
+cleared at handoff. A new WIO generation resets both fields.
+
+The close timer marks an independent drain. Neither another write nor
+a repeated drain request extends it. A hard error, expiry or explicit
+`wioClose()` stops it. `wioCloseAfterDrain()` also closes immediately if
+no output can drain, the dial is still pending or a timer cannot be
+armed. This includes an immediate connect success awaiting notification.
+[TCP adapters](./adapters.mdx#adapters-flush-on-their-own) retain a
+required dial and use checked transfer for a healthy established socket.
 
 `wioSetCallBackClose()` registers one [inline close owner](../runtime/event-dispatch.mdx#wio-lifetime).
 The latest registration on a live socket replaces the previous one.
@@ -154,9 +166,10 @@ timers before handoff. A heartbeat or timeout otherwise still belongs to
 the original loop. On native Windows IOCP, hand off the socket before it
 is associated with a completion port.
 
-Clear any close callback with `wioSetCallBackClose(io, NULL)` before
-detaching. Detaching with a close callback is fatal because cancellation
-can run outside both workers. Install a new callback after `wioAttach()`.
+Clear terminal and EOF registrations with `wioSetCallBackClose(io, NULL)`
+and `wioSetCallBackReadEOF(io, NULL)` before detaching. Carrying either
+callback through descriptor transfer is fatal because cancellation can
+run outside both workers. Install new callbacks after `wioAttach()`.
 
 Transfer requires the sole reference. Detach clears the original table
 entry and marks the WIO detached while keeping the descriptor open.
@@ -244,6 +257,21 @@ bind on NetBSD retires the new IPv6 half too. Previously acquired
 endpoints remain in the registry for their own cleanup.
 
 Static UDP messages carry the endpoint's persistent `udpsock_t`.
+`postUdpWriteFrom()` accepts an optional receipt for a listener line.
+Same-worker success updates the live peer directly. A cross-worker send
+holds the exact line allocation and returns the envelope to its origin
+only on complete transmission. The socket worker never enters a foreign
+slot. The origin verifies admission and socket identity before applying
+the send time. Refusal, cancellation, a retired endpoint or stale line
+settles its hold without refreshing a peer. A canceled write still owns
+its buffer. A canceled receipt has already transferred that buffer to WIO.
+
+`wioWriteDatagramChecked()` reports `kWioWriteDropped` on transient loss,
+so a successful zero-length datagram is distinguishable from a drop.
+The ordinary datagram helpers return zero for both. All consume the buffer.
+A terminal write can retire the calling owner inline.
+
+
 On retirement the socket owner publishes the atomic gate, clears both
 WIO slots and queues each worker's [peer drain](./adapters.mdx#udp-send-retirement).
 A terminal datagram write publishes retirement before another message

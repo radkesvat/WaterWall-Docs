@@ -208,19 +208,25 @@ on the application line leaves the DNS transport state untouched.
 Submitting a custom lookup can synchronously create or close a DNS line,
 including one owned by a private head. During application Init, keep the
 resolver in Resolving and use its [owner-local replay wakeup](../runtime/line-tasks.mdx#owner-local-deferral)
-to submit the direct or chain lookup on a fresh worker turn. Native
-submission can run directly. The [cross-line rule](../part2-lines-and-callbacks.mdx#other-line-reentry)
+to submit the direct or chain lookup on a fresh worker turn. Admit the
+borrowed application slot on that wake before creating the channel.
+Finish can still be waiting behind startup input when the
+[line deadline](../part2-lines-and-callbacks.mdx#deadline-admission) expires.
+Native submission can run directly. The [cross-line rule](../part2-lines-and-callbacks.mdx#other-line-reentry)
 also applies to private heads.
 
 On local close, detach the line from the virtual socket and request
 [cleanup on the creator](../part2-lines-and-callbacks.mdx#managed-close)
-with `tunnelCloseFrom(creator, line, cleanup)`. The virtual handle can
+with `tunnelCloseFrom(creator, line)`. The virtual handle can
 close before the request runs. Unlink the handle and release its input
 queue then. The line holds a separate owner-local reference to the detached
 socket record so earlier inbound events can still identify it, ignore
 signals and recycle buffers. If received Finish arrives first, it owns
 cleanup. Release the preparation storage and the line's socket reference
 exactly once. A private DNS head identifies the resolver for cleanup.
+Both creator forms register a cleanup hook. It releases the socket reference
+on Abort too. Only an orderly peer Finish on an established TCP virtual
+socket reports EOF.
 
 For a chain DNS entry, check the configured node's input after construction.
 Its node and input declarations together must admit both L4 streams and
@@ -234,8 +240,8 @@ write. Init or its downstream Pause can still be queued when the helper
 returns. Reuse the channel's coalesced `asyncdnsWakeTransport()` timer to
 recheck readiness. c-ares retains blocked UDP and TCP output. Downstream
 Pause holds writes until Resume. Transport Est is independent of write
-admission. See `testCustomLookupTurn()`, `testOwnedPreparation()` and
-`testQueuedFeedback()` in
+admission. See `testCustomLookupTurn()`, `testTransportClosingDeadline()`,
+`testOwnedPreparation()` and `testQueuedFeedback()` in
 `tests/unittests/tunnels/domainresolver/domainresolver_transport_test.c`.
 
 When the borrowed application line needs a lookup, its next Init waits for the
@@ -358,30 +364,51 @@ and forward the outstanding signal after Init. A lookup failure closes
 only the initialized path. DNS service retries and deadlines continue
 independently of application pressure.
 
-**Normal line with an exact TCP offer.** A lookup starts a source hold
-and [blocks upstream Payload](../part2-lines-and-callbacks.mdx#blocking-payload)
-at the resolver. The [dispatcher budget](../part2-lines-and-callbacks.mdx#busy-input-admission)
-covers the entire line in each direction. A literal or cached IP normally
-needs no hold. A payload submitted to the busy resolver during immediate
-next Init still waits for delivery and feedback.
+**Normal line without a lookup.** A numeric or already resolved destination
+can continue immediately. Once the next Init has consumed its settings,
+the resolver can become transparent even with uploads or replies queued
+at its slot. The [dispatcher](../part2-lines-and-callbacks.mdx#directional-dispatch)
+keeps their order. A greeting during Init, an upload to the busy resolver
+or a first datagram already queued behind Init causes no local Pause.
+Relay actual consumer pressure. See `runGreeting()` and `runBudget()` in
+`domainresolver_flow_test.c`.
 
-A DNS answer, including a synchronous cache hit, requests
-`openResolvedStream()` with [`tunnelAfterFeedback()`](../part2-lines-and-callbacks.mdx#waiting-for-feedback).
-That decision waits for runnable work while parked uploads stay in place.
-Next Init can then consume the prepared settings before the resolver
-releases them. A source Finish that wins this race cancels the decision
-and the uploads. A previous tunnel may still have its own startup hold.
+**Normal line with an exact TCP offer.** Block upstream Payload and pause
+the source when a lookup starts. The [dispatcher budget](../part2-lines-and-callbacks.mdx#busy-input-admission)
+covers both directions together.
 
-`tunnelStartupOpen()` in `ww/net/tunnel_startup.h` releases uploads in order
-once next Init returns and the consumer permits delivery. Each new Pause
-during replay blocks the next upload. The decision waits for this slot's
-input and the feedback from the last write. Source Finish follows ready
-uploads and cancels work still blocked on DNS or transport pressure.
-No Resume goes back to a finished source.
+A DNS answer, including a synchronous cache hit, schedules
+`openResolvedStream()` with `kTunnelDecisionReady` to leave the DNS callback.
+Submit the next Init even if earlier events are still queued. If Init queues,
+`kTunnelDecisionInit` keeps the resolver's input gate and prepared settings
+in place until the next tunnel consumes them. Becoming transparent earlier
+would destroy that storage even on an empty stream. See
+`kResolverBackloggedInit` in `domainresolver_flow_test.c`.
+
+A saved source Pause applies only while the source edge is open. The next
+Init can produce Est, Pause or a reply. An advisory Pause can arrive after
+previously accepted bytes. Block at a receiver that needs an immediate stop.
+
+`tunnelStartupOpen()` in `ww/net/tunnel_startup.h` opens the input when
+the consumer permits delivery. Check this receiver's pending uploads and
+the last write's return pressure before releasing the source. Waiting for
+every upstream upload would prevent a stacked CONNECT gate from releasing
+the resolver. A consumer Pause can keep the source held through transparency.
+
+Clean EOF with an accepted upload leaves Finish behind that upload. A DNS
+answer can still start a dial. Keep preparation through delivery of the
+accepted Init, then forward the upload and let WW complete Finish. No Est,
+reply or Resume can return to the retired source. With the source edge sealed
+and no upload pending at the resolver, skip the dial and let Finish retire
+the slot. Lookup failure closes only the initialized path. Abort, an
+observed reset, expiry or quiescence suppresses the late answer while its
+reference still settles. The shared provider continues servicing unrelated
+queries.
 
 **Datagrams, flexible offers and packet lines.** A paused UDP listener drops
-new arrivals. Pausing in Init could lose the very datagram that created the
-line. Keep a separate application FIFO with first-input pressure, preserving
+locally held input and new arrivals. Pausing in Init could lose the very
+datagram that created the line. During lookup, pause the source only after
+retaining the first input in the resolver's application FIFO. Preserve
 [mutable routes](#datagram-snapshots) until each handoff. Allocate backing
 storage on demand. Retain at most 2 MiB of logical bytes and 2 MiB of
 [queue charge](../part3-buffers-and-padding.mdx#choosing-the-right-buffer-quantity),
@@ -407,7 +434,7 @@ preparation destructor and clears the whole aligned reservation. An owned
 DNS transport keeps its separate association. The worker packet line keeps
 the resolver active and forwards Finish only on its initialized path.
 
-See the delayed Init, late Pause, exact-limit and Finish cases in
+See the delayed Init, late Pause, shared-limit and Finish cases in
 `tests/unittests/tunnels/domainresolver/domainresolver_flow_test.c`, the UDP
 route fixture in the same directory and `checkDirectionalReplay()` in
 `tests/unittests/tunnels/tcp/tcp_adapter_pause_close_test.c`.
@@ -433,10 +460,17 @@ Each virtual socket retains at most 128 input entries, 1 MiB logical bytes and
 2 MiB queue charge. A resolver/worker channel caps the inventory at 128
 sockets and shares 8 MiB logical/16 MiB charge across their input queues.
 Admission refusal closes the affected DNS transport without native fallback.
-Input high/low watermarks of 64/32 KiB Pause and Resume its exact DNS producer;
-these holds are independent of the original application's DNS/order hold.
-Queued buffers are owned, remain FIFO-ordered across partial TCP reads, and
-settle on receive or socket/channel closure. Readiness is deferred until the
+At 64 KiB the owning DNS slot blocks its downstream input before sending
+Pause. At or below 32 KiB it unblocks, then waits for that exact input
+to drain. Replay can block again under the same Pause. Send one Resume on
+the open edge after the final hold clears. Detachment cancels the decision.
+The original application's DNS hold and the virtual socket's opposite
+direction are independent. Check the DNS line's creator with
+`tunnelDispatchAdmitCallback()` before reopening the input gate or
+accepting a write, including a retry that would block again.
+The virtual socket owns queued input even after line cleanup. Preserve
+FIFO order across partial TCP reads. Release buffers on receive or when
+the socket or channel closes. Readiness is deferred until the
 enclosing c-ares operation returns. Repeated notifications preserve the earliest
 pending processing deadline. Continuing traffic must not postpone already-ready
 responses. Before admitting the first write, `dnsTransportSettleWrite()` waits for

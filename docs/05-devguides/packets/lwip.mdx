@@ -21,18 +21,32 @@ The runtime owns each worker engine beyond individual line Finish.
 
 TCP accept and the first UDP datagram register PTC as creator before scheduling
 normal Init. CTP receives a normal Init through its private DomainResolver.
-Both bridges initiate local termination with
-[managed close](../part2-lines-and-callbacks.mdx#managed-close). Their cleanup
-detaches the PCB and removes the exact flow. Received Finish ends at that
-endpoint. A packet callback can mark a normal line for closure while older
-events still precede its cleanup. Skip retiring lines for new work. A worker
-retiring a private source range must wait for actual removal from PTC's
-owner list before acknowledging it. See `PacketsToConnection/common/source_scope.c`.
+Both bridges register normal-line [cleanup](../part2-lines-and-callbacks.mdx#managed-close).
+A normal Finish ends at that endpoint. Scope revocation, TCP reset and fatal
+I/O errors abort only affected normal lines. Skip pending input and retries
+after Abort. Never let a retired flow consume another generation's data.
 
-On a TCP reset, PTC detaches the PCB and queues close behind accepted receive
-deliveries. A previously queued `ptcWriteRetryTask()` clears its pending flag
-and returns if the PCB has gone. Closing from that older task would put Finish
-ahead of those bytes. The queued close retains responsibility for retirement.
+On source-range revocation, each worker walks PTC's owner list once. Mark
+every match for Abort, including lines already closing or aborting. If
+there are matches, queue one continuation for the next worker-message
+batch. Abort cleanup unlinks the lines before that callback sweeps detached
+drains and remaining stack bindings. Only then acknowledge retirement.
+Cancellation settles the same acknowledgement as a failure. See
+`PacketsToConnection/common/source_scope.c` and `caseScopeRetirement()`
+in `packetstoconnection_schedule_rejection_test.c`.
+
+For orderly TCP closure, preserve both [receive credit](#window-updates)
+and [ordered writes](#ordered-bridge-close). An unconnected CTP flow with
+no pending output can release its PCB immediately. On dial refusal check
+the upstream direction for uploads still parked at the resolving prefix.
+Those bytes also require Abort. See `caseDialRefusal()` in the CTP scheduling
+fixture.
+
+When a UDP packet matches an existing flow, check admission on its normal
+line before copying the datagram. CTP does this even while paused. A reply
+can arrive at the [closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission)
+before WW withdraws the Pause. That receive must trigger Abort and release
+the packet. See `casePausedUdpReadAtDeadline()` in the CTP scheduling fixture.
 
 The worker can run the UDP delivery task in the same wake as service Init
 or Est. If that line has pending feedback or an earlier datagram still
@@ -370,30 +384,34 @@ allocation through its callback. A direct dispatch outside the loop can
 already have detached the PCB and cleared the slot on return. Never add
 debt back to a cleared slot.
 
-The 4 MiB TCP receive window can exceed a normal line's waiting allowance.
-For each direction, send up to 1 MiB per Payload. The first accepted task can
-cross Pause. Coalesce later bytes in the bridge's [receive staging](../reference/device-buffer-storage.mdx#ptc-staging)
-until the previous piece has reached the receiver and its
-[feedback](../part2-lines-and-callbacks.mdx#waiting-for-feedback) has settled.
-When unpaused after the final piece, return the delivered and previously
-paused subsets together. A Pause later in the same wake or beyond a dispatcher
-yield still withholds the full receive amount.
+The 4 MiB TCP receive window bounds the bridge's [receive staging](../reference/device-buffer-storage.mdx#ptc-staging).
+Send up to 1 MiB per Payload. The first accepted task can cross Pause.
+Coalesce later bytes until the previous piece has reached the receiver and
+its [feedback](../part2-lines-and-callbacks.mdx#waiting-for-feedback) has
+settled. Use a delivery decision on that direction. A direct handoff to a
+relay can leave the same bytes parked farther along the path. After the
+final piece, return the delivered and previously paused subsets together
+when unpaused. A Pause later in the same wake or beyond a dispatcher yield
+still withholds the full receive amount.
 
-The blocked writer uses a separate decision for Resume. It can unblock the
-other direction even while a receive handoff waits. Keep a published write
-Pause in effect until the window and queue have room after feedback. This
-covers an Est reply that fills the send window again, additional writes in
-flight, and concurrent ACK and poll notifications.
+Write pressure has a separate owner. PTC blocks **downstream** input when
+a write leaves a suffix or its ACK records exhaust the byte or entry
+allowance. CTP blocks **upstream** input for any unwritten prefix or suffix,
+including during connect. Block before Pause. A TCP sent callback can
+[retry the write inside lwIP](#ordered-bridge-close). Poll schedules a
+retry on the owning worker. On recovery, open the gate even
+if the sender has closed. Keep the existing Pause across any second short
+write. Use `kTunnelDecisionInputDrained` on that bridge input. A reply
+already queued there during Est gets the recovered capacity first. Recheck
+the PCB, writer pressure and open edge before sending one Resume. A later
+upload can trigger a new Pause. The writer can release its hold while
+opposite-direction pressure and receive credit are still pending.
 
-On peer close, drain ready receive pieces before reporting Finish. Cancel
-the suffix if delivery blocks or Pause wins. Finish cancels both decisions.
-An independent TCP drain takes the full outstanding debt, including any
-bytes waiting for feedback.
-
-See `ww/lwip/bridge_credit.h`, `caseWindowAndFin` and `caseCreditWaitsForWholeWake` in
-`packetstoconnection_receive_batch_test.c`, `caseScaledSendCapacity` in
-`packetstoconnection_schedule_rejection_test.c` and the credit, Est reply
-and owner-close cases including `caseParkedWindow` in `connectiontopackets_schedule_rejection_test.c`.
+See `ww/lwip/bridge_credit.h`, `caseCreditWaitsForWholeWake` in
+`packetstoconnection_receive_batch_test.c`, `caseResumeWaitsForDeliveryHeadroom`
+and `caseScaledSendCapacity` in `packetstoconnection_schedule_rejection_test.c`,
+and `caseCreditWaitsForFeedback`, `caseParkedWindow` and
+`caseEstReplyKeepsWritePressure` in `connectiontopackets_schedule_rejection_test.c`.
 
 PTC and CTP return each complete deferred delivery or Resume credit amount through
 `tcp_recved32()` while its owner engine is entered. The helper evaluates
@@ -429,13 +447,47 @@ If the batch flush fails, lwIP keeps the ACK pending through each unsuccessful
 fast-timer retry. The next tick can send it without new input. A successful
 send clears the pending flags.
 
+## Ordered TCP closure {#ordered-bridge-close}
+
+After a clean peer FIN, enqueue the owner close task behind earlier
+receive tasks. Submit the remaining bounded receive pieces in order
+before sealing that edge. An earlier handoff can still be parked.
+`tunnelCloseAfterInput()` keeps the PCB and local input through the last
+accepted write. A received Finish already ordered there takes precedence.
+A closing endpoint holds an exact write retry through `tunnelRetainDrain()`
+and an owner-loop wake. This lets a poll or ACK open the gate outside
+stack traversal after ordinary task admission has ended. Cleanup cancels
+the wake before clearing the slot.
+
+An ACK on the persistent packet line can reach a closing TCP connection
+before the worker processes its timeout or Abort. In `ctpTcpSentCallback()`
+and `ptcTcpSendCompleteCallback()`, validate the PCB and account for bytes
+already acknowledged. Before flushing any pending output, check
+`tunnelDispatchHasTime(ls->line)` on the **normal line**. This permits
+earlier accepted writes to drain after a clean FIN. At the
+[closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission) or after
+Abort, return `ERR_OK` without submitting new bytes or scheduling Resume.
+The dispatcher owns cleanup. Only a callback that calls `tcp_abort()`
+itself can report `ERR_ABRT`.
+
+The dispatcher admits the bridge's Finish handler. It can hand off the
+unwritten suffix, outstanding receive credit and PCB to a
+[bounded independent drain](../reference/device-buffer-storage.mdx#independent-drains).
+Recheck the normal line's deadline after copying the suffix, just before
+the new owner takes over. A successful handoff leaves no
+normal-line pointers with the drain. A refused transfer, reset or terminal
+write failure while attached must Abort before orderly completion.
+The worker packet line and unrelated flows keep running. See
+`caseWindowAndFin` and the real ACK and FIN cases in both
+`caseSegmentPressure` fixtures under `tests/unittests/tunnels/packet_bridges/`.
+
 ## Worker drain and teardown {#bridge-drain}
 
-During worker drain, PTC closes each owned service through the dispatcher and
-cancels scoped output before removing its route. CTP detaches its PCB,
-registration, feedback decision and deadline.
-It preserves borrowed state, pending buffers and references until the
-source sends Finish, regardless of node storage order.
+During worker drain, PTC aborts its remaining owned services and cancels
+scoped output before removing each route. CTP detaches its PCB,
+registration, feedback decisions and deadline. It preserves any surviving
+borrowed slot and pending buffers until the source retires that line.
+A required control refusal can already have aborted the line.
 
 PTC and CTP attach separate netifs to the owner's shared engine. Their
 `onWorkerStop` hooks detach local PCBs, listeners, drains, timers and netifs.

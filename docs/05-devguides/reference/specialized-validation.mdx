@@ -60,11 +60,15 @@ For changes to [buffer containers](./buffer-containers.mdx) and
 ## Normal-line terminal boundaries {#normal-line-terminal-boundaries}
 
 Use [Part 6's lifetime validation rules](../part6-build-test-review.mdx#validating-logical-lifetimes)
-with real creator-owned pooled lines. The focused `httpserver_reentrant_finish`
-and `httpserver_chunked_terminator` fixtures cover the H2-capable wire/service
-geometry, startup, nested close, final FIFO, fixed deadlines, raw relay and
-shutdown/refusal settlement. `tlsserver_record_delay_lifecycle` covers synchronous
-accepted ciphertext and close_notify, including Finish from a due timer.
+with real creator-owned pooled lines. `tunnel_dispatch` covers rotation,
+input and gate wakes, directional transfers, a controlled closing clock,
+forced cleanup and final grant settlement. `httpserver_reentrant_finish`
+and `httpserver_chunked_terminator` cover one-line detection and service
+admission, final frames, raw relay, deadlines and shutdown. Test direct
+and TLS-wrapped HTTP/2 credit progress with parked input in both roles.
+Keep [split HTTP](../protocols/http.mdx#http1-split-finish) terminal
+handoffs separate from the direct path. `tlsserver_record_delay_lifecycle`
+covers accepted ciphertext and close_notify, including Finish from a due timer.
 `reality_close_lifecycle` and `vmess_client_runtime` cover nested terminal output.
 `vmess_runtime` covers service Init behind a large backlog across dispatch turns,
 context and accounting, service retirement with a charged wire
@@ -102,12 +106,14 @@ verify that the client can start without `Est` and that a later `Est` never
 restarts it. Retain task-admission failure handling and callback-lifetime checks.
 
 The two stream endpoints follow [managed close](../part2-lines-and-callbacks.mdx#managed-close).
-The client registers its line before Init and waits for
-[queued feedback](../part2-lines-and-callbacks.mdx#directional-dispatch)
+The client registers its line before Init. Check that the slot survived
+and the output edge remains open. If return pressure is pending, wait for
+that [pressure](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
 before scheduling request progress and the original watchdog. A direct
 start can already have lost the slot when Init returns. Each worker detaches its stream
 when it closes, including when a peer Finish wins before the completion
-sweep. Count a verified stream only once.
+sweep. The sweep checks the owned stream's closing deadline before
+scheduling its close task. Count a verified stream only once.
 
 With `allow-early-response=true`, verification can finish while the client
 still has request bytes to send. If the completion sweep finds an unfinished
@@ -119,8 +125,12 @@ continue indefinitely after an early reply. See
 `caseEarlyResponseDuringPause` in
 `tests/unittests/tunnels/tester/testerclient_orderly_shutdown_test.c`.
 
-The server borrows the line.
+The server borrows the line. Both endpoints register `onLineCleanup`.
 A local failure retires the normal slot even when shutdown is still pending.
+An unexpected Abort on an active worker fails the exchange without running
+Finish. Revoke the sender and discard any parked buffer. Worker teardown
+releases state without declaring a verdict. Exercise both cases with a
+blocked request and response in the stream turn tests below.
 A failed packet role stops sending and keeps its worker-owned resources
 until Stop. A packet Finish remains fatal.
 
@@ -136,12 +146,18 @@ to propagate pressure. Several streams can share a
 [worker wake](../part2-lines-and-callbacks.mdx#callback-boundary), and a
 [scheduled task](../runtime/line-tasks.mdx#scheduled-line-tasks) can run
 before all feedback has arrived. Keep the pressure checks and receiver
-limits. Exercise `waterwall.halfduplex_roundtrip` and
+limits. Once the output edge seals, a local Resume can withdraw the
+old hold. Check `tunnelCanSend` before admitting new sender work. Exercise `waterwall.halfduplex_roundtrip` and
 `waterwall.mux_parent_buffer_limit_roundtrip` without sockets.
 
-Reserve one sender through queued feedback and the split continuation.
+Reserve one sender through queued pressure and the split continuation.
 Mark the stream request or response complete before handing off its final
-bytes. A queued Pause must take effect before the next burst. Carry the
+bytes. The client waits for delivery before closing on an early reply.
+Earlier requests and responses can queue behind a silent gate. For new
+production, check `tunnelProducerShouldYield()` before each buffer.
+At half the direction's effective allowance, park on
+[`kTunnelDecisionProducer`](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+until usage falls to a quarter. Recheck permission before sending. Carry the
 count of split payloads across a dispatch yield. A large configured burst
 can span several turns. Yield at 64 submissions or after reaching 1 MiB
 and keep the configured delay for the end of the burst. A Resume or another
@@ -159,21 +175,26 @@ complete UDP DATA frames per send task. The first TCP piece also carries
 the header. Preserve the configured frame size and the original warmup
 decision until the final byte. Count the sequence, packet, bytes and
 pacing once per completed frame. Generate bytes from their offset to
-avoid holding the unsent suffix in memory. The next task waits for
-[delivery and feedback](../part2-lines-and-callbacks.mdx#waiting-for-feedback).
+avoid holding the unsent suffix in memory. Pace new DATA with the same
+directional producer limits. A silent gate can retain several pieces
+without stalling the opposite direction. Keep HELLO, END and terminal
+REPORT decisions tied to their [delivery](../part2-lines-and-callbacks.mdx#waiting-for-feedback).
 An upload END during a download body defers the server REPORT to the
-frame boundary. On failure close without inserting ERROR into that body.
+frame boundary. If a local failure prevents completion after submitting the
+DATA header, abort the stream. An ERROR would overwrite the body and
+ordinary Finish could signal successful transfer of a truncated frame.
 See `caseLargeUpload` and `caseLargeDownload` in the same fixtures. Check both
 directions with `caseDataBurst` in the SpeedTest fixtures and run
 `waterwall.speedtest_mux_direct_pair` for several streams on one parent.
-Reserve the client's sender through Init feedback. Rejection starts neither
+Reserve the client's sender through Init pressure. A sealed edge starts neither
 HELLO nor the watchdog. A surviving paused stream gets one watchdog and
 starts measurement only with HELLO after Resume. Settle the HELLO reply
 before choosing a UDP retry or a DATA send. An ACK makes any older retry
 obsolete. Its callback cannot take over a paced DATA send. Exercise both
 immediate and yielded Finish in `caseFinishDuringInitSkipsHello`, pressure in
 `casePauseDuringInitDefersHelloAndMeasurement` and a queued ACK in
-`caseAckDuringHello`.
+`caseAckDuringHello`. The latter also checks that repeated Est across a
+dispatch yield leaves HELLO admission and the watchdog on time.
 
 In TCP mode, validate DATA order even with `verify-payload=false`. Warmup
 and measured sequences each start at zero and advance by one. Warmup can
@@ -191,8 +212,11 @@ the result. Only read the next header if the handler permits it.
 See `caseTerminalFrameStopsParser` and `caseEndStopsParsingBeforeOwnerFinish`
 in the two fixtures under `tests/unittests/tunnels/speedtest/`.
 An independent send task can finish its current handoff before reverse
-Finish runs. Wait for queued pressure before starting the next burst.
-Cancel pending decisions before clearing line state.
+Finish runs. Check pressure and the output edge on the next send task.
+Cancel pending decisions before clearing line state. SpeedTestClient
+detaches its published stream in `onLineCleanup`. An unexpected Abort
+contributes one failed result to the aggregate. Worker shutdown releases
+unfinished streams without adding a result. See `caseAbortedStreamFailsOnce`.
 
 Any extra byte after upload END at the server or the last required REPORT
 at the client fails the TCP stream. Check the bytes left in the frame
@@ -208,11 +232,13 @@ for each required REPORT. The marker becomes true before an inline callback
 or once the worker accepts a queued copy. The peer can request close on the
 last REPORT. Later refused or canceled copies leave that admission intact.
 Keep the sender reserved through the final UDP copies. Record server
-success once during cleanup only if every requested direction finished
-and at least one REPORT for each was admitted, including when a peer
-Finish wins.
+success once during normal cleanup only if every requested direction
+finished and at least one REPORT for each was admitted, including when a
+peer Finish wins. Abort during that last REPORT cancels the result.
+Exercise both endings in `caseDownloadFinish`.
 
-In `caseDownloadFinish`, delay reverse Finish beyond a dispatch turn. END
+For a delayed peer close, queue ordered fixture Payloads ahead of Finish.
+The edge seal cancels queued pressure, so Pause cannot force a yield. END
 alone or an outstanding direction must leave the count at zero. For
 bidirectional TCP, reply to the download REPORT with upload END. An
 invalid header after END must produce one ERROR, no upload REPORT and

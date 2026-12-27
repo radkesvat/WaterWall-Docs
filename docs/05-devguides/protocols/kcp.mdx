@@ -28,14 +28,17 @@ line for each confirmed session. KCP, FEC and timers live in an independent
 engine. Each attached client slot and each server service slot holds an
 engine reference. The server carrier slot holds its shared carrier root.
 Publish these links and the worker inventory before submitting Init.
-The client's HELLO can follow queued carrier Init. The server publishes the
-confirmed session, submits READY, then submits service Init before releasing
-stream bytes or applying a saved Pause.
-CONFIRM runs in the carrier's active slot. READY reverses direction and
-service Init targets another line. Both wait for the
-[outer callback](../part2-lines-and-callbacks.mdx#callback-boundary).
-If building READY fails locally, close the carrier and stop before service
-Init. The service slot keeps its own reference until cleanup in either case.
+The client's HELLO can follow queued carrier Init. Publish the confirmed
+server session and submit READY with `tunnelSubmitPayload()`. Local
+admission, including queueing behind a busy carrier, permits service Init.
+A construction or admission failure stops startup before Init. The service
+slot keeps its engine reference until cleanup even when Init was canceled.
+
+READY precedes later output on the carrier. Service Init precedes service
+pressure and stream bytes. The two lines rotate independently, so a busy
+carrier need not drain before service startup. Later wire failure still
+retires the affected sessions. See `caseReadyAdmission` in
+`tests/unittests/tunnels/kcp/session_fixture.c`.
 
 HELLO, CHALLENGE, CONFIRM and READY negotiate fresh independent 128-bit
 nonces and matching FEC settings. The 40-byte outer envelope verifies both
@@ -48,18 +51,18 @@ first Est downstream to its carrier, even when several services share it.
 Publish each delivery before submission. Neither side sends Est upstream
 or requires it before startup bytes.
 
-On received application Finish, detach the application and clear its
-slot before beginning the independent send drain. Transfer the slot's
-engine reference through this call. On carrier Finish,
-abort the client session or all sessions on that server carrier. Before
-any sibling callout, unlink the carrier, detach all affected services
+On received application Finish, detach the application before beginning
+the independent send drain. Use the submitted Finish time for its
+deadline. The exact slot retains its engine reference through WW cleanup.
+Carrier Finish stops the client engine or every engine on that server
+carrier. Decide the [application outcome](#carrier-finish) per session.
+Before any sibling callout, unlink the carrier, detach all affected services
 and abort their engines. Hold each affected service line through sibling
 notifications. The shared carrier root borrows the line until slot cleanup.
 Detached engines retain only the inactive root and its pool for cleanup.
-A queued close and an earlier received Finish share a single
-cleanup obligation. Request [managed close](../part2-lines-and-callbacks.mdx#managed-close)
-on remaining attached lines, including a creator whose Init never reached
-its neighbor. See `KcpClient/common/line_state.c` and
+A queued close, an earlier received Finish and cancellation by Abort
+share one cleanup obligation per attached slot, including a creator whose
+Init never reached its neighbor. See `KcpClient/common/line_state.c` and
 `KcpServer/common/{line_state,helpers}.c`. In `tests/unittests/tunnels/kcp/session_fixture.c`,
 `caseServiceInitBacklog` checks ordered startup behind a large backlog and
 `caseServerCarrierFinish` checks cleanup on carrier loss.
@@ -69,11 +72,14 @@ its neighbor. See `KcpClient/common/line_state.c` and
 Application-side Pause/Resume controls reads on the live carrier. Each server
 service owns one hold with idempotent accounting. Resume reaches a shared
 carrier only when every service hold is clear. Relay repeated notifications
-when the aggregate holds permit them. During local application Finish or peer
-CLOSE, set the closing state and detach the application before releasing its
-hold. A last hold release allows a live carrier under normal dispatch to receive
+when the aggregate holds permit them. On detachment, set the closing state
+and clear the application link before releasing its hold. A last hold
+release allows a live carrier under normal dispatch to receive
 ACKs during drain. Session-local terminal retirement also clears its hold when
-the shared carrier survives. Carrier loss and worker shutdown abort the drain.
+the shared carrier survives. Before the endpoint receives Finish, withdrawal
+of an application read hold can also let ACKs through so blocked writes
+ahead of that Finish can drain. Respect other services' holds in both cases.
+Carrier loss and worker shutdown abort the drain.
 The carrier's advisory Pause still permits protocol updates, acknowledgements,
 retransmissions, due pings and ready wire output. A parked handoff on the
 actual destination keeps the rest of the batch in the session.
@@ -110,19 +116,28 @@ receives a duplicate PING and skips record delivery.
 
 Both nodes negotiate `D = min(close-drain-timeout-ms)` with default 30000 and
 integer range `1..INT_MAX`. The first local or peer closing event fixes the send
-deadline at that event plus D; later packets and handshake progress never restart
-it. An earlier application Finish keeps its original timestamp when negotiation
-shortens D. Request a flush on local Finish through the serialized driver.
+deadline at that event plus D. If an earlier local Finish reaches KCP
+after a peer CLOSE, use its original submission time to shorten the deadline.
+Negotiation can also shorten D. Later packets never restart the clock.
+Request a flush on local Finish through the serialized driver.
 Waiting for the next update can expire a short drain before the first send.
 The flush still waits for readiness and respects the send window. Previously
 accepted data drains before exactly one CLOSE is queued.
 Only KCP acknowledgment of that CLOSE confirms local sending; a flush, empty
 queue before CLOSE, deadline, transport failure or shutdown does not.
 
-A received CLOSE retires the application exactly once and starts any independent
-accepted-output drain before publishing its KCP ACK. From peer CLOSE through the
-end of retention, flush pending ACKs immediately so a duplicate CLOSE receives
-another ACK even while outgoing data is still in flight. A peer-only responder
+A received CLOSE fixes the deadline before the driver publishes its ACK.
+If the application is open, detach it, cancel writes still waiting to enter
+KCP and close it once after earlier inbound deliveries. Bytes already accepted
+by KCP keep their bounded drain. If the application has already sealed its
+edge, it can have a local Finish waiting behind a write. Keep that slot
+and its send gate working until the write enters KCP and Finish runs.
+The reader is gone in both cases. See `casePeerCloseBehindSendGate` in
+`session_fixture.c` for both roles with and without FEC.
+
+From peer CLOSE through the end of retention, flush pending ACKs immediately.
+A duplicate CLOSE receives another ACK even while outgoing data is still in
+flight. A peer-only responder
 remains until receipt plus D. A confirmed local sender retains ACK-capable state
 until confirmation plus D.
 These fixed obligations bound retention by 2D from the first closing event.
@@ -132,12 +147,44 @@ The output filter relies on `ikcp_flush` emitting all ACKs and window probes
 before the first PUSH. Preserve that order or update the filter together.
 ACK-only retention uses a deadline wakeup rather than continuous KCP ticks.
 
+### Carrier Finish after peer CLOSE {#carrier-finish}
+
+A TCP adapter can have a reply waiting in WW when it reports
+[read EOF](../part2-lines-and-callbacks.mdx#departed-reader). The edge
+seals immediately. The adapter can still write that reply before its local
+Finish reaches KCP. If the peer's ordered CLOSE arrives in between, leave
+the KCP slot attached for any final sends while the carrier is live.
+
+On ordinary carrier Finish, preserve the queued reply through
+[managed close](../part2-lines-and-callbacks.mdx#managed-close) only
+when KCP already consumed the peer's CLOSE and no outgoing application
+bytes remain. Check the WW input at the KCP slot. In
+`kcpSessionCanFinishReader()`, check pending application work and both
+the unsent and unacknowledged KCP segments. Each local DATA record fits
+one segment and includes a flag and at least one payload byte. A one-byte
+PING can remain outstanding without affecting delivery. The sender waits
+for DATA acknowledgments before sending CLOSE, and a pending receive
+holds the ACK flush. An empty receive queue alone cannot establish EOF.
+
+Abort an attached application on missing CLOSE, lost outgoing DATA or
+forced carrier Abort. The server records each service's outcome before
+releasing the session map. See `KcpClient/downstream/fin.c`,
+`KcpServer/common/line_state.c` and `caseCarrierEndWithParkedReply`
+in `tests/unittests/tunnels/kcp/session_extra_cases.h`.
+
 ### Datagram staging and application holds {#application-holds}
 
 KCP/FEC callbacks stage owned datagrams. Outward submissions happen after
 library calls return. The driver serializes new input behind admitted work.
-Keep the engine alive across submissions. Before starting an independent
-drain, check the association and `lineCanStartWork()`.
+Keep the engine alive across submissions. On each entry to `drive()`, the
+endpoint uses `sessionAdmitDrive()` to check the carrier and this session's
+attached application or service. A timer can find that line past its
+[closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission) while
+Finish waits for a send window. Service expiry leaves other sessions on
+the shared carrier active. After detachment the carrier and negotiated
+deadline govern the independent drain. See `caseLinkedSendDeadline` in
+`session_fixture.c`.
+
 For a staged packet, resolve the current carrier or service link before
 removing the packet from KCP or allocating an onward buffer. Submit it once through
 the [neighbor helper](../part2-lines-and-callbacks.mdx#dispatch-through-helpers),
@@ -146,17 +193,29 @@ exact line across an outer call when using it again, then recheck survival
 and membership. `Internals/session_output.h` waits for delivery and feedback
 before the next handoff in that direction. After 64 handoffs the owner
 schedules another turn. If recovering a gap exposes many stream records,
-leave the suffix in KCP while the application is paused or a record waits
-in dispatch. It may contain an ordered CLOSE. Hold the ACK flush until that
+leave the suffix in KCP while a live reader is paused or a record waits in
+dispatch. It may contain an ordered CLOSE. Hold the ACK flush until that
 record can be processed. Keep the idle, negotiation and close deadlines
 armed during waits. A due update cannot drain a parked output batch.
 
-Each session's source-pressure latch counts locally queued/unacknowledged KCP
-segments. Admit the entire source payload before a pressure callback. Set the
-latch above its threshold and clear it below the threshold; equality retains
-the state. ACK-only input can clear the local hold. The automatic
-threshold saturates at `INT_MAX`; it is advisory and does not impose a hard
-buffer cap.
+A reader can [close its edge](../part2-lines-and-callbacks.mdx#managed-close)
+while its final write still waits for KCP send credit. Finish queues behind
+that write. Waiting for the reader would also block the incoming ACKs that
+release the write. When `sessionOutputCheck()` returns `kSessionOutputDiscard`,
+`receiveRecords()` consumes and validates each obsolete DATA record in order
+and recycles it locally. Keep processing PING, CLOSE and ACKs. Malformed
+records still fail the session. See `caseReplyBehindFinish` and
+`casePausedReply` in `session_fixture.c` and `caseMalformedReplyAfterFinish`
+in `receive_cases.h`.
+
+Count queued and unacknowledged KCP segments after admitting the whole
+source payload. Above the configured threshold, block that session's
+application input before publishing pressure. ACKs can clear the gate
+when the segment count falls below the threshold. Equality preserves the
+current state. The automatic threshold saturates at `INT_MAX`. A single
+admitted payload can exceed it. Later in-flight writes stay charged to WW.
+In `caseZeroWindowReopen` the first write reaches KCP and WW holds 63.
+All 64 drain under one producer Pause when the remote window reopens.
 
 The application producer stays paused while either the local KCP hold or carrier
 pressure is active. The client combines these reasons for its borrowed application;
@@ -261,13 +320,13 @@ datagram or record. At an IPv4 send budget of 4125 bytes, a full
 4097-byte datagram crosses the
 [small buffer boundary](../reference/buffer-pools.mdx#payload-capacities).
 A 32 or 64 KiB allocation per packet can retain tens of MiB while a
-flight waits in the [worker FIFO](../part2-lines-and-callbacks.mdx#directional-dispatch).
+flight waits in the [receiving input queue](../part2-lines-and-callbacks.mdx#directional-dispatch).
 KCP sizes its buffers using its own input budget. Divide the 6 MiB
 difference between the internal queue limits over the 1024 datagrams
 in a default flight. If a pooled allocation costs more than its length
 plus that 6 KiB allowance, use dedicated ordinary storage with the
 selected tier's padding. Charge the actual allocation to KCP's retained input.
-For reentrant input a busy session uses `kcpCompactWireInput()`
+For carrier input received during a native drive, use `kcpCompactWireInput()`
 with the same threshold. It decodes locally and needs no extra padding.
 Exercise `caseDefaultBidirectionalFlight` at both sides of the tier
 boundary and the direct `kcp_fec_roundtrip` case when changing this policy.
@@ -301,12 +360,17 @@ a process-wide transport heap budget.
 
 KcpClient inventories its owned transport/session objects per worker,
 including detached drains and ACK-retention sessions. KcpServer inventories
-borrowed carrier roots and every session's owned service line. Quiescence closes
-new-session admission and detaches session and pending-challenge timer roots.
+borrowed carrier roots and every session's owned service line. A shutdown
+request closes new-session admission. An established session can still send
+its ordered CLOSE and ACK during an admitted turn. The request can arrive
+between cleanup of the initiating slot and delivery of Finish to KCP.
+Aborting there would report a failed exchange to a peer on the active worker.
+See `caseShutdownDuringFinish` in `session_fixture.c` for both directions.
+Worker quiescence detaches session and pending-challenge timer roots.
 Worker Stop immediately aborts handshake, data drain, CLOSE wait and ACK
 retention; shutdown does not wait for graceful deadlines or label abandoned
-sending confirmed. Detach associations and authoritative entries before outward
-Finish so later callbacks cannot revive normal work. Retire the client
+sending confirmed. Detach associations and authoritative entries before releasing other
+members. Forced cleanup at worker drain sends no ordinary Finish. Retire the client
 transports, server services and borrowed carrier slots while chains,
 neighboring state, loops and pools remain alive. The UDP owner and node
 worker hooks must tolerate either drain order. Final
