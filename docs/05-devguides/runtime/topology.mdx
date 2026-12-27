@@ -13,20 +13,121 @@ offer. A chain can pass startup and refuse a particular line.
 | Decision | Source |
 | --- | --- |
 | Declare placement, layers and flags | `ww/objects/node.h` and the node's `instance/node.c` |
-| Expand and validate the graph | `buildNodes()` and `validateTunnelChains()` in `ww/managers/node_manager.c` |
+| Control startup and rollback | `ww/managers/node_manager.c` |
+| Describe and resolve connections, group and validate instances | `ww/net/topology.h` and `ww/net/topology.c` |
+| Assign slots, check total sizes and create pools | `ww/net/chain.c` |
 | Validate masks and solve edge constraints | `ww/net/node_layer_solver.c` |
-| Insert a helper and resolve a callable branch | `ww/net/tunnel.c` and `ww/net/chain.c` |
 | Publish the transport offer | `ww/net/address_context.h` and the creator's Init path |
 
-## Layer groups and startup validation {#layer-groups--strict-topology-validation}
+## How WaterWall builds a chain {#topology-expansion}
 
-Before constructing tunnels, `validateConfiguredPaths()` in
-`ww/managers/node_manager.c` follows `next` from every declared node.
-Each target must exist. In a frozen map of N nodes, following N links
-visits N + 1 nodes, so a node must repeat. Only these configured links
-participate in this cycle check. During assembly, private helpers and branches
-also count toward the [chain limit](../doc1.mdx#the-runtime-model).
-The `waterwall.configured_paths` test covers both checks.
+A tunnel describes its local connections. The builder resolves them for the
+whole configuration. Three questions determine the result.
+
+| Question | Example |
+| --- | --- |
+| Where can an event go? | A Router has one default `next` and may select an alternate branch during Init. |
+| Which instances share a chain? | Both branches need slots in the same line layout. A private DNS provider can share that layout without receiving application traffic. |
+| Who destroys each instance? | NodeManager destroys configured instances. A parent [destroys its own private children](#private-child-lifetime), even when their chain never reached finalization. |
+
+### Construction order {#construction-order}
+
+1. **Check the configuration.** Before running constructors,
+   `validateConfiguredPaths()` follows `next` from every declared node,
+   including disconnected ones. Each target must exist. In a frozen map
+   of N nodes, N successive links visit N + 1 nodes, proving a cycle.
+   This check only sees configured `next` links.
+2. **Create and describe.** Constructors create inactive instances and their
+   private children. After all configured instances exist, `topologyBuild()`
+   visits each instance once, including private helpers added by declarations.
+   The optional `bool onDescribe(tunnel_t *self, topology_t *graph)` declares
+   local requirements. Leave it unset for ordinary configured links.
+3. **Resolve connections.** The builder connects each ordinary output to the
+   target's [expanded entry](#inserting-an-internal-helper-before-a-tunnel)
+   and resolves branches. Conflicting predecessors and directed cycles
+   through the expanded paths or their dependencies reject startup. A
+   reciprocal Bridge pair can share storage and layer constraints without
+   adding a directed path between the two instances.
+4. **Group and index.** Follow all connections in both directions for
+   membership, including storage-only relationships. Each connected group
+   must contain a configured instance. Each group gets one chain whose
+   pointer stays stable. `tunnelchainInsert()`
+   assigns each instance a [dispatch slot and protocol offset](../part5-tunnel-anatomy.mdx#line-allocation-layout).
+   Even a stateless helper needs a slot. PipeTunnel and its child share a
+   `node_t` but have separate `tunnel_t` instances and slots. Follow
+   the actual connections to determine route order.
+5. **Validate the whole configuration.** Inside `topologyBuild()`, run the
+   [layer solver](#resolve-layers) once per chain. Check the [L4 payload
+   kinds](#configured-l4-links) while the builder still knows the named
+   endpoints and the actual hops through private helpers. Fill the resolved
+   entries. Each optional `bool onValidateTopology(const tunnel_t *self)`
+   can now inspect the solved layers and final indices. The graph is read-only.
+6. **Finalize.** Once every group passes, NodeManager takes ownership of all
+   chains and finalizes pools, [packet lines](#packet-bootstrap), padding
+   and [splice eligibility](../reference/splice-eligibility.mdx).
+
+During description, leave `prev`, `next`, `chain` and layout fields to the
+builder. Never call another instance's topology hook. Visit order must have
+no effect on which paths are valid or where they lead. Keep the temporary
+`topology_t` inside the hook and propagate a failed declaration immediately.
+For an entry output such as `&rule->target_tunnel`, supply an initialized
+instance field. A pointer to a local variable would be invalid when
+`onDescribe` returns.
+
+The [chain limit](../doc1.mdx#the-runtime-model) includes all branches and
+helpers. The builder also checks aggregate padding and the complete line
+allocation. If any step through validation fails, `topologyBuild()` frees
+the temporary graph and all proposed chains. It returns zero chains,
+clears links, membership, indices and offsets, and restores each entry
+output to its previous value. If finalization later fails, NodeManager
+already owns the complete list and can release each chain once. Only
+finalized chains participate in [central shutdown hooks](../part7-shutdown-and-signals.mdx#6-lifecycle-stages-and-external-node-abi).
+
+### Declaring helpers and connections {#inserting-an-internal-helper-before-a-tunnel}
+
+For example, TlsClient can append a private StreamFragmenter. TcpConnector
+has a private DomainResolver at its input. The two declarations compose
+without either tunnel inspecting the other's state.
+
+```text
+Configured    TlsClient → TcpConnector
+Expanded      TlsClient → StreamFragmenter → DomainResolver → TcpConnector
+```
+
+With a fragmenter configured, TlsClient registers this hook in its constructor.
+
+```c
+bool tlsclientTunnelDescribe(tunnel_t *t, topology_t *graph)
+{
+    tlsclient_tstate_t *ts = tunnelGetState(t);
+    return topologyAfter(graph, t, ts->fragment_tunnel);
+}
+```
+
+See `tunnels/TlsClient/instance/chain.c`. Only configured instances supply
+automatic `next` links. A private helper can itself declare more helpers.
+For example, `tunnels/WireGuardServer/instance/chain.c` declares each
+successive hop of its private connection path.
+
+| Operation | Use |
+| --- | --- |
+| `topologyNext` | Inspect the raw configured successor before target expansion. Use this for settings checks. |
+| `topologyBefore` / `topologyAfter` | Add one helper at the input or ordinary output. To add another, declare it relative to its immediate neighbor. |
+| `topologyConnect` | Declare the ordinary output explicitly, for example the named download path of HalfDuplexClient. Optionally request its resolved entry. |
+| `topologyBranch` | Declare a selectable alternative while preserving the default output. Constrain its input layer to the supplied side and request the callable entry for [selected Init](#selected-edges). |
+| `topologyInput` | Connect an input to a shared receiver without assigning a unique `prev`. TcpUdpListener uses this for both private listeners. |
+| `topologyShare` | Group instances with no flow link between them. |
+| `topologyDependency` | Share a chain and include the dependency in cycle detection without directing application traffic through it. See [HalfDuplexServer](../protocols/paired-streams.mdx#halfduplex-setup-and-direct-forwarding). |
+| `topologyRelate` | Group two instances and constrain the layers of specific sides, as for Bridge peers. |
+
+Each declaration links two distinct instances. For an ordinary link the
+builder uses the source's last output helper and the target's first input
+helper when present. A branch starts at the selector itself. For example,
+an authenticated server can append a UserController on the protected path
+while its [raw fallback](../protocols/fallback.mdx#shared-fallback-replay)
+bypasses that controller.
+
+## Layer groups and startup validation {#layer-groups--strict-topology-validation}
 
 The descriptor has three independent layer fields. A relative flag always
 refers to the **other** side of the tunnel.
@@ -47,23 +148,35 @@ For example, BlackHole may run alone or terminate a chain.
 
 `nodeLayerSolveChain()` builds a directed graph of callback edges. Each edge
 starts with the intersection of its participating node and side requirements,
-so the possibilities are L3, L4 or both. The solver propagates these relations
-until no edge can narrow further.
+so the possibilities are L3, L4 or both. The solver groups edges connected
+by layer constraints. Within each group, it records whether each edge must
+match the first edge or use the opposite layer.
+
+For example, if A must match B and B must match C, then A must match C.
+A rule that also requires A and C to be opposite rejects startup, even
+when all three links individually allow both layers. If both choices
+remain valid, the solver keeps both. See `testUnfixedLayerRelations()`
+in `tests/unittests/core/node_layer_validation_test.c`.
 
 - `SameAs` adds an equality only when the referenced side exists. If it is
   absent, the [placement flags](../part5-tunnel-anatomy.mdx#node-flags)
   determine whether the boundary is permitted.
 - `Opposite` requires both sides and an explicit base layer, for example
   `kNodeLayerAnything | kNodeLayerOppositePrev` on `next`.
-- Dynamic callback targets can register relations using
-  `tunnelchainRegisterLayerRelation()`. Paired Bridge tunnels equate their two
-  `prev` edges and their two `next` edges. The relations survive
-  `tunnelchainCombine()`.
+- Paired Bridge tunnels use `topologyRelate()` to equate their two
+  `prev` edges and their two `next` edges.
+- `topologyBranch(graph, from, side, target, &state->entry)` connects an alternate
+  path back to its selector without replacing the selector's default output.
+  The supplied side constrains the input layer of the first hop, including
+  any private helper. Use `kTunnelLayerSideNext` for Router, SniffRouter,
+  HalfDuplexClient, PacketSplitStream and IpManipulator. Use
+  `kTunnelLayerSidePrev` for raw fallback or TcpUdpConnector. A rule can
+  reuse the default path without adding a second edge to the runtime route.
 
-An empty intersection rejects startup. The manager reports the conflict with
-`LOGF`, calls `startupFailureRecord(1)` and lets startup rollback reclaim the
-configuration. Preserve the affected nodes, sides and requirements in the
-diagnostic subject to [restricted configuration rules](./configuration.mdx#restricted-configuration-input).
+An empty intersection rejects startup. Log the conflict with `LOGF`,
+return failure and let the builder record the error for startup rollback.
+Preserve the affected nodes, sides and requirements in the diagnostic subject
+to [restricted configuration rules](./configuration.mdx#restricted-configuration-input).
 
 When a bridge has fixed sides, declare each side explicitly.
 
@@ -91,12 +204,27 @@ relation, for example `kNodeLayer3 | kNodeLayer4Stream | kNodeLayerSameAsPrev`
 on `next`. For a converter, keep `layer_group` coarse and declare the input
 and output kinds separately after parsing settings.
 
-After expansion, `validateConfiguredL4Links()` checks each configured L4
-`next` link. The source's `next` side and target's `prev` side must have at
-least one kind in common. This uses the configured endpoints even if a private
-resolver was inserted. An incompatible link reports the nodes, sides and kinds.
-`SameAs`, `Opposite` and registered relations still operate on L3/L4. Check
-framing and datagram sizes across the full path separately.
+For each L4 route, `nodeLayerValidateL4Link()` checks that the two sides
+have at least one kind in common. The builder checks ordinary `next`
+links, named connections and alternate branches. It checks both the declared
+endpoints and the actual hops through private helpers. A resolver that
+accepts both kinds cannot hide a mismatch at the named connector.
+
+| Route | Source side | Target side |
+| --- | --- | --- |
+| Ordinary link or named primary | `next` | `prev` |
+| Router rule or HalfDuplexClient upload | `next` | `prev` |
+| Raw server fallback | `prev` | `prev` |
+
+For example, TrojanServer can accept a TCP stream and send authenticated
+traffic to a UDP-only service. Its raw fallback still needs a stream entry.
+A fallback to UdpConnector fails at startup, even if a private resolver
+precedes that connector. A branch that names the default target must still
+accept the branch's declared source side.
+
+An incompatible link reports the nodes, sides and kinds. `SameAs`,
+`Opposite` and registered relations still operate on L3/L4. Check framing
+and datagram sizes across the full path separately.
 
 ### Decide whether to allocate and initialize packet lines {#packet-bootstrap}
 
@@ -108,62 +236,18 @@ finalization.
 NodeManager queues packet Init only for a head with `kNodeFlagChainHead`, no
 `prev`, and a `next` edge resolved to L3. A head with
 `kNodeFlagHandlesPacketHeadInit` receives Init itself and must forward it once.
-Otherwise dispatch starts at the next node. Check
-[packet bootstrap](../part4-packet-tunnels.mdx#packet-line-initialization)
-for separate startup responsibilities.
+Otherwise dispatch starts at the next node. Bridges that begin an internal
+L3 path queue [packet Init](../part4-packet-tunnels.mdx#packet-line-initialization)
+in `onPrepare` so it precedes reader activation regardless of storage order.
 
-## Expanding the chain before indexing {#topology-expansion}
+## Selecting a path on a normal line {#selected-edges}
 
-1. In `onChain`, add any helper whose placement is already known.
-2. Consume a solved snapshot in `onSolvedTopology` only if placement depends
-   on adjacent layers. The hook can run repeatedly. Return `true` exactly when
-   the topology changed and stop using the snapshot immediately. NodeManager
-   solves again before invoking another hook. Expansion must converge within
-   the chain limit.
-3. After an unchanged pass and the configured-link checks, `onIndex` may
-   consume the final layers. Call `tunnelDefaultOnIndex()` to record the supplied
-   index and advance the protocol offset. Even a stateless helper needs its
-   own [dispatch slot](../part5-tunnel-anatomy.mdx#line-allocation-layout).
-   NodeManager rejects an altered index or an incorrect offset advance before
-   publishing the pools. See `testInvalidDispatchIndex()` in
-   `tests/unittests/core/node_layer_validation_test.c`. Do not mutate topology
-   during indexing or later.
-4. Finalization accounts for every added tunnel, including its line-state
-   reservation, padding and [splice eligibility](../reference/splice-eligibility.mdx).
-
-### Inserting an internal helper before a tunnel {#inserting-an-internal-helper-before-a-tunnel}
-
-In `onChain`, use `tunnelInsertBefore(target, inserted, chain)`. Supply a
-mutable chain and two distinct tunnels that have yet to join a chain. The
-target must have a previous neighbor. The helper must have no neighbors.
-Debug assertions check these preconditions.
-
-A pending startup failure returns `false` without mutation. The helper registers
-`inserted` first. A chain-capacity or aggregate-size refusal records startup
-failure, returns `false` and leaves the links untouched. Return immediately
-on failure.
-
-On success the path becomes `previous -> inserted -> target`. The helper
-changes `previous->next` only if that link pointed to `target`. This preserves
-a branch owner's separate default route. Resolve the real branch entry with
-`tunnelGetBranchEntry(owner, target)`. It returns `NULL` if the target is
-unreachable.
-
-The caller handles optional helpers, deferral until a previous neighbor exists,
-configured-next validation, target insertion and onward traversal.
-`tunnelInsertBefore()` calls neither tunnel's `onChain`. Nested traversal
-can merge and destroy the supplied chain. Check startup failure and reacquire
-the chain with `tunnelGetChain()` before continuing.
-
-### Selecting a path on a normal line {#selected-edges}
-
-A chain can contain several paths. For example, a selector B can have a
-default edge to C and a rule targeting D. If D inserts resolver R, the
-alternate is B → R → D. Bind the branch back to B during construction,
-resolve `tunnelGetBranchEntry(B, D)` after insertion and retain R as the
-callable entry. A nested `onChain` can merge and destroy the original
-chain. Reacquire the chain from the selector before adding another branch.
-See `tunnels/Router/instance/chain.c` and
+Suppose Router B has a default edge to C and a rule targeting D. If D
+declares resolver R before itself, B's `next` still points to C and the rule
+stores R. Init on the alternate path travels B → R → D. Several rules may
+name D, or name the default C, without creating any extra instances. B
+cannot claim a node inside another branch as its own target, even within
+the same chain. See `tunnels/Router/instance/chain.c` and
 `tests/unittests/tunnels/router/router_chain_ownership_test.c`.
 
 Publish any protocol state the branch needs before calling
@@ -171,8 +255,8 @@ Publish any protocol state the branch needs before calling
 of the selected edge at submission. A queued Init reserves the choice
 until delivery or cancellation. Only delivery attaches the receiver.
 
-For example, `TcpUdpConnector` stores `tcp_entry` and `udp_entry` on the
-instance during chaining. Its upstream Init narrows the transport offer
+For example, the builder fills `tcp_entry` and `udp_entry` on the
+`TcpUdpConnector` instance. Its upstream Init narrows the transport offer
 and selects one entry for the line. The selector stays active and uses
 the [default upstream handlers](../part2-lines-and-callbacks.mdx#dispatch-through-helpers)
 for Payload, Pause and Resume. They follow this line's choice even though
@@ -209,21 +293,22 @@ route lookup and selection live in `ww/net/tunnel_route_internal.h`. See
 `tests/unittests/net/tunnel_dispatch_routes.h` for two inputs, an inserted
 hop, a close across a retired gap and 256 descending indices.
 
-### Owning a private child {#private-child-lifetime}
+## Owning a private child {#private-child-lifetime}
 
 Keep private children out of the configured node map. `nodeConfigureChild()`
-adopts the template type string and allocates the child's name and optional
-next link. Duplicate the type first when using a registry template. On rollback
-or normal destruction, call `tunnelOwnedChildDestroy()` before releasing copied
-settings and clearing descriptor strings with `nodeClearChild()`. The latter
-accepts zeroed and partially configured descriptors.
+adopts the template type string, allocates the child's name and borrows
+the settings. Duplicate the type first when using a registry template.
+Leave the child descriptor's `next` and `hash_next` empty. Declare its
+placement in `onDescribe`. On rollback or normal destruction, call
+`tunnelOwnedChildDestroy()` before releasing copied settings and clearing
+descriptor strings with `nodeClearChild()`. The latter accepts zeroed and
+partially configured descriptors.
 
-For example, TlsClient copies its nested `fragment` settings, configures the
-child with the owner's next link and inserts `TlsClient -> StreamFragmenter`
-during chaining. The child binds the configured next entry, including any
-private predecessors. It participates in normal layer solving, indexing,
+For example, TlsClient copies its nested `fragment` settings and creates
+the [private StreamFragmenter](#inserting-an-internal-helper-before-a-tunnel).
+Both use the same line. The child participates in indexing, layer solving,
 padding and lifecycle traversal. TlsClient still blocks splice. Do not drive
-the child's shutdown hooks twice or create another line for this composition.
+the child's shutdown hooks twice.
 
 For private DNS branches, see [DomainResolver](../protocols/dns.mdx#domainresolver-dns-side-branches).
 
@@ -274,6 +359,11 @@ record startup failure and return `NULL`.
 
 ## Bridge and reverse-node adjacency {#bridge-and-reverse-node-adjacency}
 
+Each [Bridge](../../02-noderefs/Bridge.mdx) must name a distinct Bridge
+in the same configuration. Both `pair` settings must point to each other.
+Each instance records its own peer and declares layer relations between
+their corresponding sides.
+
 Keep `ReverseServer -> Bridge` and `Bridge -> ReverseClient` directly adjacent.
 Place transforms, loggers and limiters outside these two gaps. Both reverse
 nodes check their adjacent Bridge and the required branch on its peer in
@@ -304,8 +394,14 @@ orientations and both normal routes.
 
 ## Verification {#verification}
 
-`tests/unittests/core/node_layer_validation_test.c` covers metadata shape,
-edge solving, L4 compatibility and splice eligibility. The integration cases
+`waterwall.configured_paths` checks configured cycles and the expanded
+instance limit. `tests/unittests/net/tunnel_insert_before_test.c` exercises
+private helper placement, duplicate inlet rejection and cleanup after a failed
+declaration. `tests/unittests/core/node_layer_validation_test.c` covers
+metadata shape, edge solving, L4 compatibility, rollback after a validator
+refuses a configuration and splice eligibility. The integration case
+`waterwall.l4_payload_proxy_topology` checks the TCP fallback of a UDP-only
+service with real connectors. The integration cases
 `node_layer_bridge_l3_l4_conflict` and `node_layer_tundevice_tcpconnector_conflict`
 exercise startup refusal. For payload changes, also verify the actual offer
 and refusal path through Init.

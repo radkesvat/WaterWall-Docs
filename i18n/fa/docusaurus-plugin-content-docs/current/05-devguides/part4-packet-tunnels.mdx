@@ -33,27 +33,21 @@ packet line یک `line_t` واقعی است، اما برخلاف line اتصا�
 - در زمان اجرای عادی بسته نمی‌شود؛
 - فقط زمانی نابود می‌شود که **خود chain** نابود شود.
 
-کد منبع در این مورد صریح است. در `tunnelchainFinalize()` از
-`ww/net/chain.c`، اگر chain node از نوع packet داشته باشد، برای هر worker یک
-packet line ساخته می‌شود (در اینجا پاک‌سازی pool‌های پیرامون کد حذف شده است):
+در `ww/net/chain.c`، تابع `tunnelchainFinalize()` پس از آماده‌شدن poolهای
+زنجیره، در صورت فعال بودن `contains_packet_node` برای هر worker یک
+packet line می‌سازد.
 
 ```c
-line_t **packet_lines = memoryAllocate(sizeof(*packet_lines) * tc->workers_count);
-if (! packet_lines)
-{
-    startupFailureRecord(1);
-    return;
-}
-
-// ... ساخت و اعتبارسنجی Pool مربوط به Line همهٔ Workerها ...
-tc->packet_lines = packet_lines;
-
 for (wid_t i = 0; i < tc->workers_count; i++)
 {
     if (tc->contains_packet_node)
     {
-        packet_lines[i]                 = lineCreateForWorker(0, tc->line_pools, i);
+        packet_lines[i]                 = lineCreateForWorker(0, tc, i);
         packet_lines[i]->is_packet_line = true;
+    }
+    else
+    {
+        packet_lines[i] = NULL;
     }
 }
 ```
@@ -476,55 +470,37 @@ line، ‏line‌های عادی را پشت آن بسازید یا مدیریت
 
 ## مقداردهی اولیه‌ی packet line
 
-مقداردهی packet line با line اتصال متفاوت است.
+`Init` روی خط بسته برای آماده‌سازی مسیر در هر worker است. چند مسیر
+ممکن است از خط بستهٔ مشترک یک worker استفاده کنند. برای هر مسیر بررسی
+کنید کدام گره مسئول فرستادن `Init` است.
 
-در chain‌ای که **ابتدای آن یک node از نوع packet در layer 3 است**، مدیر node
-هنگام راه‌اندازی روی packet line هر worker یک `Init` در upstream می‌فرستد؛ **یک
-بار برای هر worker، نه یک بار برای هر packet**. بنابراین `Init` مربوط به packet
-line یک رویداد راه‌اندازی اولیهٔ worker است، نه بازشدن اتصال.
+- **سر زنجیرهٔ لایهٔ ۳.** در هر پیکربندی، پیش از اجرای `onPrepare`،
+  ‏NodeManager به‌ازای هر سر زنجیره که یال خروجی آن به لایهٔ ۳ حل شده
+  است، یک `Init` در جهت upstream در صف هر worker می‌گذارد. تحویل معمولاً
+  از گره بعدی آغاز می‌شود. اگر گره آغازین پرچم `kNodeFlagHandlesPacketHeadInit`
+  داشته باشد، خودش ابتدا `Init` را می‌گیرد و پس از آماده‌سازی وضعیت محلی،
+  آن را یک بار به گره بعدی می‌فرستد.
+- **مسیر لایهٔ ۳ درون زنجیره.** هر نمونهٔ `StreamToPackets`،
+  ‏`ConnectionToPackets` یا `WireGuardServer` در `onPrepare` برای هر worker
+  یک کار در صف می‌گذارد تا `Init` را از خروجی لایهٔ ۳ خود به گره بعدی
+  برساند. اگر چند قاعدهٔ Router به یک نمونهٔ سرور اشاره کنند، همان نمونه
+  فقط یک بار در هر worker مسیر خود را آماده می‌کند.
 
-اما اگر پلی به packet line‌ها متکی باشد و ابتدای chain **خودش** node از نوع
-layer 3 نباشد، Init خودکار رخ نمی‌دهد و Bridge باید آن را فعال کند.
-`StreamToPackets` دقیقاً همین کار را در `onStart()` انجام می‌دهد: راه‌اندازی اولیه
-را در صف همهٔ worker‌ها می‌گذارد تا تونل‌های سمت packet، ‏`Init` خود را پس از
-راه‌اندازی ببینند، نه از راه بازورودِ درجا به مسیرهای `Init`:
+پذیرش همهٔ این کارها در صف الزامی است. اگر هر فراخوانی
+`sendWorkerMessageForceQueueWithCleanup()` نتیجه‌ای جز
+`kWorkerMessageSubmitAccepted` برگرداند، شکست راه‌اندازی را ثبت کنید
+و برگردید. در worker، تابع `streamtopacketsQueueWorkerPacketInit()`
+خط بستهٔ همان worker را می‌گیرد و برای ارسال `Init` به گره بعدی،
+`lineCallWithRef()` را به کار می‌برد. از بین رفتن این خط هنگام ارسال
+نقض قرارداد است و فرایند را متوقف می‌کند.
 
-```c
-static void streamtopacketsQueueWorkerPacketInit(void *worker, void *arg1, void *arg2, void *arg3)
-{
-    discard worker;
-    discard arg2;
-    discard arg3;
-
-    tunnel_t *t = arg1;
-    line_t   *l = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), getCurrentWorkerWID());
-
-    if (UNLIKELY(! lineCallWithRef(l, tunnelNextUpstreamInit, t)))
-    {
-        LOGF("StreamToPackets: worker packet line died during packet-side init");
-        abortProgramNow(1);
-    }
-}
-
-void streamtopacketsTunnelOnStart(tunnel_t *t)
-{
-    for (wid_t wi = 0; wi < getWorkersCount(); wi++)
-    {
-        if (UNLIKELY(
-                sendWorkerMessageForceQueueWithCleanup(wi, streamtopacketsQueueWorkerPacketInit, NULL, t, NULL, NULL) !=
-                kWorkerMessageSubmitAccepted))
-        {
-            LOGF("StreamToPackets: failed to admit required packet-side Init on worker %u", (unsigned int) wi);
-            startupFailureRecord(1);
-            return;
-        }
-    }
-}
-```
-
-بنابراین هنگام ساخت یا تغییر Bridge مربوط به packet، فرض نکنید packet line از
-قبل به‌صورت خودکار Init شده است. بررسی کنید آیا Init را مدیر node می‌فرستد، چون
-ابتدای chain از نوع layer 3 است، یا تونل شما باید در `onStart()` آن را فعال کند.
+**خواندن از دستگاه را تا `onStart` به تعویق بیندازید.**
+‏NodeManager همهٔ پیکربندی‌ها را پیش از نخستین `onStart` آماده می‌کند.
+برای مثال، `TunDevice` در `onStart` دستگاه را فعال می‌کند. در این لحظه
+ممکن است worker هنوز `Init` را اجرا نکرده باشد. مهم این است که در صف
+همان worker، کار مقداردهی پیش از نخستین تحویل بسته قرار گیرد. اگر تونل
+کمکی و دستگاه هر دو کار خود را در `onStart` آغاز کنند، ترتیب پردازش
+اعضای زنجیره می‌تواند تحویل بسته را از `Init` جلو بیندازد.
 
 ## جهت تونل‌های جفت: قاعده‌ی PingClient / PingServer
 

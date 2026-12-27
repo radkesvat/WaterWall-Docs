@@ -123,7 +123,7 @@ in their constructors. The shared implementation in `ww/net/packet_tunnel.c`
 installs fatal Finish handlers for both directions. The tunnel must reserve
 zero line-state bytes and place `packet_lifecycle_anchor_t` at offset zero
 in tunnel state. Check the configuration result in the constructor, then check
-`packettunnelLifecycleAnchorBind()` after chaining. `packettunnelLifecycleAnchorPublish()`
+`packettunnelLifecycleAnchorBind()` after chain finalization. `packettunnelLifecycleAnchorPublish()`
 checks the exact packet line, holds a reference during publication and
 requires the line to remain alive on return. Each native read begins with an
 empty [routing context](./runtime/routing-context.mdx#queued-datagrams).
@@ -254,8 +254,8 @@ each normal line, or do both. `WireGuardServer` reserves
 `sizeof(server_line_t)` for the borrowed ingress role even though its
 inner output is packet-oriented. `PacketSplitStream` initializes both resolved
 branch entries on one worker packet line. Uploads go to `up`, while `down`
-is the chained next neighbor. Stop branch construction on failure and
-resolve private entries only after successful chain merges. The split
+is the ordinary next neighbor. The [builder](./runtime/topology.mdx#topology-expansion)
+resolves both entries, including any private helpers. The split
 owns no stream lines and absorbs pressure. See `packetsplitstream_unit`
 and `packet_analysis_split_stream` for both paths and the upload report. For lwIP bridge state and worker placement
 see [PTC and CTP ownership](./packets/lwip.mdx#packetconnection-bridge-ownership).
@@ -281,9 +281,10 @@ describe how to preserve pressure and arrival order if a stream disappears.
 
 ## Packet-line initialization {#packet-line-initialization}
 
-During startup, NodeManager queues one upstream `Init` per worker for **each
-chain head whose outgoing edge resolves to layer 3**. This also applies when
-several heads share a chain and its worker packet lines.
+For each configuration, NodeManager queues one upstream `Init` per worker
+for **each chain head whose outgoing edge resolves to layer 3**, then runs
+that configuration's `onPrepare` hooks. Several heads can share a chain and
+its worker packet lines.
 
 By default, delivery begins at the head's `next` node. A head that must prepare
 its own worker state first sets `kNodeFlagHandlesPacketHeadInit`. NodeManager
@@ -292,21 +293,41 @@ then delivers `Init` to the head on that worker's packet line. Its upstream
 `TesterClient` uses this path so a queued `Est` from its neighbor sees
 the initialized test flow.
 
-A bridge that starts a separate layer-3 path inside a chain initializes its
-packet-side consumers on each worker. For example, `StreamToPackets` queues
-that work from its own `onStart()` and the worker delivers `Init` when its loop
-starts.
+An L4 head cannot initialize a separate L3 path within the chain. Each
+instance that starts such a path queues its own upstream `Init` once per
+worker **during `onPrepare`**. For example, with
+`TcpListener → StreamToPackets → TunDevice`, the bridge queues packet Init
+and the device activates its reader later, in `onStart`. The two hooks
+run in separate passes even if the device has the earlier chain index.
 
-In `tunnels/StreamToPackets/instance/start.c`, each forced worker post must
-return `kWorkerMessageSubmitAccepted`. Refusal records a startup failure.
-The worker resolves its packet line and calls `lineCallWithRef()` around
-`tunnelNextUpstreamInit`. If the packet line dies, it logs the invariant
-violation and aborts.
+| Owner | Packet-side startup |
+| --- | --- |
+| [StreamToPackets](./packets/stream-bridges.mdx) | Initialize the packet consumer before any stream delivers a frame. |
+| [ConnectionToPackets](./packets/lwip.mdx#packetconnection-bridge-ownership) | Queue Init with callback gates closed. Open them in `onStart`. The worker checks the gate again before forwarding Init. |
+| [WireGuardServer](./packets/wireguard.mdx#initialization) | Initialize the L3 output of each server instance. Distinct servers on Router branches share worker packet lines. Rules targeting the same server share its single initialization. |
 
-Each `WireGuardServer` instance queues one upstream `Init` per worker from its
-layer-3 output during `onStart()`. Servers on distinct Router branches share
-each worker's packet line and use it to initialize their respective `next` nodes.
-Multiple rules that target the same server share that instance's startup.
+See `instance/prepair.c` in each tunnel. Force-queue each post, including
+the one to worker 0. Check for `kWorkerMessageSubmitAccepted` on **every**
+worker. A refusal fails preparation before any producer starts. Previously
+accepted posts follow [worker cancellation](./part7-shutdown-and-signals.mdx#5-run-or-cancel-ownership)
+on rollback. On successful startup each worker resolves its own packet line
+and submits `tunnelNextUpstreamInit()`. In StreamToPackets and
+ConnectionToPackets, a false return from the enclosing `lineCallWithRef()`
+means that a persistent packet line died. Log the invariant violation
+and abort.
+
+See `tests/unittests/tunnels/packet_bridges/streamtopackets_ownership_test.c`
+for refusal and deferred delivery and
+`tests/unittests/tunnels/wireguard/wireguard_server_lifecycle_test.c`
+for one packet Init per worker before the earliest producer runs.
+
+A packet head can also need local setup without sending another Init.
+For example, [TesterServer](../02-noderefs/TesterServer.mdx) can sit before
+a device that absorbs the manager's Init. With `packet-init-on-start`
+enabled, TesterServer queues its own worker setup during `onPrepare`.
+This preserves any earlier Init and prevents late setup from erasing the
+response to the first device packet. See `casePacketHeadPreparation()` in
+`tests/unittests/tunnels/tester/testerserver_orderly_shutdown_test.c`.
 
 ### External readers and packet startup {#external-readers-and-packet-startup}
 
@@ -320,8 +341,8 @@ admission on Linux and Windows. Darwin/BSD retain their external reader.
 Native output remains deferred onto event workers.
 
 The risk is initialization order, even when workers have not started dispatching.
-`createHandle` runs before chain finalization establishes packet lines, line-state
-offsets and buffer padding. An early reader can create buffers with insufficient
+`createHandle` runs before WaterWall assigns line-state offsets, allocates
+packet lines and establishes buffer padding. An early reader can create buffers with insufficient
 padding or enqueue delivery before the packet side's `Init`. Workers wait behind
 `workers_run_flag` until startup finishes, but queued messages retain their order.
 A Payload queued ahead of Init can later access uninitialized state and crash.
@@ -331,20 +352,17 @@ Order the startup hooks so every destination is ready before first delivery.
 
 1. In `createHandle`, validate settings and allocate inactive state. Keep reader
    threads and automatic callback delivery disabled.
-2. In `onPrepare`, finish setup that needs finalized topology or buffer padding,
-   while keeping the reader inactive.
+2. In `onPrepare`, finish setup that needs finalized topology or buffer padding.
+   Queue any [manual packet Init](#packet-line-initialization) and keep the
+   reader inactive.
 3. In `onStart`, bind the publication target and finish reader-visible settings,
-   buffer geometry and lifetime gates. Ensure the required packet Init has been
-   successfully queued for every destination worker **before** starting the reader.
-   Required bootstrap admission failure must fail startup. Do not start reading.
+   buffer geometry and lifetime gates before activating the reader.
 
-For a layer-3 head, NodeManager queues Init after finalization and before
-`onPrepare` and `onStart`. For a stream-headed chain, a bridge such as
-StreamToPackets or ConnectionToPackets queues its packet bootstrap in `onStart`.
-If another node owns that bootstrap, explicitly establish its ordering before
-reader activation. Choosing `onStart` alone does not establish ordering between
-different nodes' hooks. Queue admission is not Init completion, but placing Init
-ahead of delivery in the same worker FIFO preserves the required order.
+`nodemanagerStartConfigs()` finishes preparing all configurations before
+calling any `onStart` hook. This guarantees queue order independently of
+[chain storage order](./runtime/topology.mdx#construction-order). Init can
+still be pending when a reader starts. Queue activation or packet delivery
+behind Init in the same destination worker's FIFO.
 
 An auxiliary reader thread is not an event worker. Use a device-owned buffer pool
 and an explicit destination worker. Never index worker state with its raw
