@@ -19,23 +19,24 @@ Each carrier has one [bounded IPv4 parser](../protocols/stream-codecs.mdx#ipv4-s
 On the stream worker, `PacketsToStream` can submit the first decoded
 packet to the dispatcher immediately. `StreamToPackets` authorizes its
 first valid frame during the read and waits to recheck that source before
-publication. A large batch or queued input can pause the stream reader
-in the direction opposite to the read. That hold is independent of pressure
-on writes toward the same carrier.
+publication. A large batch or queued input can pause the stream reader.
+Hold the input in the direction of the read. That hold is independent of
+pressure on writes toward the same carrier.
 
-For ordinary reads, Block the carrier input before Pause. At the end
-of each parser batch, Unblock even if only an incomplete packet remains.
-Replay can reblock that input under the same Pause. Resume once both
-lines settle, while the return edge is open. The owner's deferred parser
-turn drives this release independently of the carrier queue. See
+For ordinary reads, `tunnelHoldInput()` stops fresh production and parks
+subsequent reads in WW. When the parser finishes a batch, switch to
+`tunnelHoldPressure()` to admit queued reads even if an incomplete packet
+remains. Replay can close the gate again under the same hold. Release
+the hold once both lines settle. The owner's deferred parser turn drives
+this release independently of the carrier queue. See
 `testReaderGate()` in both `ipv4_stream_input_test.c` variants.
 
 The carrier and its worker packet line have independent routes. WW can
 queue a read before parser entry, including when a packet callback
 submits another carrier read. WW preserves a datagram's carrier route
 and restores the packet line after each packet delivery. Capture the
-packet line's route at parser entry. If it has metadata, use advisory
-Pause and keep in-flight batches in the parser's bounded FIFO so each
+packet line's route at parser entry. If it has metadata, use only the
+advisory hold and keep in-flight batches in the parser's bounded FIFO so each
 read retains that additional route. A later handoff can then use its
 original packet route even if another peer has changed the live context.
 See `testDeferredRoutes()` for direct admission and queued reentry.
@@ -43,8 +44,8 @@ See `testDeferredRoutes()` for direct admission and queued reentry.
 A [UDP listener](../protocols/adapters.mdx#udp-dispatch) drops
 datagrams while paused. A socket batch can deliver several reads before
 the first packet's ownership recheck runs. On an exact UDP source,
-`StreamToPackets` admits those reads into its bounded FIFO and requests
-Pause at 64 KiB of queued bytes or 1 MiB of allocation charge. This leaves
+`StreamToPackets` admits those reads into its bounded FIFO and holds the
+reader at 64 KiB of queued bytes or 1 MiB of allocation charge. This leaves
 half of each queue limit for in-flight work, including room for a maximum
 UDP payload. A large active batch can still pause the reader immediately.
 Other sources pause on the first queued read. Release the hold after the
@@ -84,6 +85,16 @@ retire and change the participant count. A foreign worker must use
 [`lineRetainAllocation()`](../part2-lines-and-callbacks.mdx#line-lifetime-refcount-and-alive)
 under the registry lock without querying logical life.
 
+- The owner publishes downstream pressure under `lines_lock` and uses
+  `tunnelNotifyPressure()` to refresh it while the carrier is active.
+  A foreign selector reads only the published flag. On the owner worker,
+  selection checks `tunnelOutputOpen()` and `tunnelConsumerPaused()` directly.
+  A local packet can arrive after a hold or release but before the registry
+  update. Skipping a newly held carrier lets a writable sibling win. A newly
+  released carrier can already win when the registry still shows no available
+  lines. See `caseLocalSelectionBeforePublication()` in
+  `streamtopackets_ownership_test.c`. Keep these checks read-only under the
+  registry lock. The actual handoff checks admission and enforces expiry.
 - `streamtopacketsSelectReturnLine()` holds the read lock while retaining
   the winner and copying its worker ID, line ID and source generation.
   On the carrier's worker, `streamtopacketsDeliverSelectedWrite()` checks
@@ -104,15 +115,17 @@ The selected carrier's slot fixes the UDP return route at Init. No foreign
 worker reads the live line context. A Pong uses the route of its triggering
 read. Same-worker and posted returns both wait behind earlier writes on
 that carrier. While its receiver blocks, the FIFO keeps the selected
-returns and the parser keeps the Ping that needs a Pong. Use an
-owner-scoped writable decision for a closed gate and a delivery decision
-for earlier handoffs. Recheck the open return edge, source generation,
+returns and the parser keeps the Ping that needs a Pong. Both share
+one notification on the return direction. Use `tunnelNotifyGateOpen()`
+for a closed gate and `tunnelNotifyDelivery()` for earlier handoffs.
+`streamtopacketsProgress()` drains earlier returns before the Pong.
+Recheck the open return edge, source generation,
 identity and applicable pressure after either wait. If the source seals
 the return edge, consume the Ping without waiting for earlier returns
 or sending a Pong. Those returns have no destination. Waiting for them
 would keep the reader blocked, with Finish behind the next input.
 Continue parsing the admitted packet batch and release the reader as
-usual. Finish or Abort unregisters this carrier, cancels both decisions
+usual. Finish or Abort unregisters this carrier, cancels notifications
 and releases staged packets. A final read can enter the parser before
 Finish while its packet still needs a deferred source check. Finish
 cancels that check. In `streamtopackets_ownership_test.c`,
@@ -120,15 +133,15 @@ cancels that check. In `streamtopackets_ownership_test.c`,
 the packet waiting for that final check. Both pass when the reader resumes.
 
 The FIFO has the [default backlog limits](../reference/protocol-buffers.mdx#default-backlog).
-Refused packets are dropped. Sending a Pong across Pause does not reopen
-normal return admission.
+Refused packets are dropped. Sending a Pong under advisory pressure keeps
+normal return admission paused.
 
 A source can change between submission and a later callback. Recheck the
 published generation at an independent handoff to an idle destination.
 This applies to decoded packets, Pong and selected returns. Check the
-selected line's worker, identity and pressure too. A selected write that
-queues a Pause leaves subsequent writes in the bounded FIFO for another
-turn. Recheck pressure before sending any of them.
+selected line's worker, identity and pressure too. If a selected write
+leaves delivery pending, keep subsequent writes in the bounded FIFO for
+another turn. Discard a selected return if the carrier is paused at handoff.
 `caseTakeoverCancelsUnpublishedTraffic()` changes the source while the
 selected write is blocked. The old carrier remains alive when a foreign
 eviction post is refused. No queued bytes from its epoch may enter the
@@ -154,16 +167,37 @@ After creating a live, unpaused stream line, `PacketsToStream` sends packet-side
 Resume so a Pause from an earlier carrier cannot strand the packet producer.
 Submit the triggering packet or heartbeat after Init without waiting for Est.
 The carrier belongs to another line. A burst of packets can fill its
-queue before it gets a turn. At the dispatcher's early yield point
-(`tunnelPayloadShouldYield()`), send Pause on the packet line and keep
-the ordinary packet drop policy until the carrier drains. A Pause from
-the carrier cancels the local release until the matching Resume.
-Use one [linked feedback decision](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
-for the carrier and its worker packet line. A packet parked on the carrier
-still holds packet-side Resume. Est on the packet line can lead
-to another write after the carrier's own queue has emptied. The decision also
-handles an ordinary Resume. Keep an existing hold published until it runs.
-Pause, carrier detach and shutdown cancel the pending release.
+queue before it gets a turn. Check the carrier's
+[directional backlog](../part2-lines-and-callbacks.mdx#busy-input-admission)
+with `tunnelPayloadShouldYield()` after the whole packet transfers.
+At the threshold send Pause on the packet line and keep the ordinary
+packet drop policy until the carrier drains. No normal-line writer or
+input gate belongs on the shared packet line. Check the carrier's current
+upstream pressure on packet arrival. While the carrier is attached,
+use `tunnelNotifyPressure()` to update the separate packet source.
+An active hold cancels release and sends packet-side Pause if needed.
+To resume, wait for [delivery](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+on the normal carrier, including any parked packet. Request
+`tunnelNotifyIdle()` on the worker packet line. Est on that line can
+cause another write after the carrier queue empties. On this packet
+turn, `packetstostreamProgress()` verifies that the attached carrier is
+live, open, unpaused and still empty before sending Resume. A new
+handoff restarts the delivery wait. Keep only one release pending across
+the two lines. A large first allocation can cross high water in the
+same worker batch that opens its carrier. Both actions owe the source a
+single Resume. See `caseInitialIdleAndBacklog()`.
+
+Carrier cleanup cancels the packet line notification because that line
+survives replacement. Quiescence cancels both sides. See `caseCarrierPressure()` in
+`packetstostream_orderly_shutdown_test.c` for small datagrams that retain
+large allocations and an independent carrier hold.
+
+The packet turn can see a new hold before the carrier's pressure
+notification runs. In that case, `syncCarrierPressure()` refreshes the
+[sample](../part2-lines-and-callbacks.mdx#waiting-for-feedback).
+Otherwise a release before the next pressure check could leave the
+packet source stopped indefinitely. See
+`caseCarrierReholdsBeforePacketRelease()` in the same fixture.
 
 A downstream Finish must target the attached normal stream. Registered
 cleanup resets its parser and heartbeat state after Finish, local expiry or
@@ -174,8 +208,8 @@ even while its cleanup is pending. The dispatcher releases the initial
 reference after the last participant and lifetime hold are gone.
 
 The new carrier can receive Init while older packet-line controls are
-still rotating. Its first bytes stay behind Init. A Pause or rejection
-beyond the first dispatch turn still prevents a premature Resume. See
+still rotating. Its first bytes stay behind Init. A carrier hold or rejection
+beyond the first dispatch turn still prevents a premature packet Resume. See
 `caseQueuedInitAfterBacklog` and `caseEstOnPacketLineBlocksReplacement`.
 
 This ordering explains the separate retry path. Using `wloopDefer` for

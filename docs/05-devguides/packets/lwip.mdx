@@ -47,20 +47,27 @@ the upstream direction for uploads still parked at the resolving prefix.
 Those bytes also require Abort. See `caseDialRefusal()` in the CTP scheduling
 fixture.
 
+The normal-line owner reads `tunnelConsumerPaused()` for upstream data
+in PTC and downstream data in CTP. Never use a worker packet line to infer
+per-connection pressure. TCP uses a [directional read retry](#window-updates).
+UDP uses a delivery notification for its private queue.
+
 When a UDP packet matches an existing flow, check admission on its normal
-line before copying the datagram. CTP does this even while paused. A reply
-can arrive at the [closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission)
-before WW withdraws the Pause. That receive must trigger Abort and release
-the packet. See `casePausedUdpReadAtDeadline()` in the CTP scheduling fixture.
+line before copying the datagram. CTP does this even while paused. Sealing
+the edge withdraws pressure immediately. A reply can still arrive at the
+[closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission).
+That receive must trigger Abort and release the packet. See
+`casePausedUdpReadAtDeadline()` in the CTP scheduling fixture.
 
 The worker can run the UDP delivery task in the same wake as service Init
-or Est. If that line has pending feedback or an earlier datagram still
-awaits delivery in the same direction, retain whole datagrams with
+or Est. If the line has runnable work in either direction or an earlier
+datagram still awaits delivery in the same direction, retain whole datagrams with
 their own routes in the [UDP ingress queue](../protocols/adapters.mdx#udp-dispatch).
 The bridge checks its gate at delivery. PTC also checks the source epoch
-against the restored route. A Pause discards held input, even when a Resume
-follows in the same wake. Cleanup cancels the decision and releases the
-queue. See `caseUdpInitFeedback`, `caseUdpHeldRoutes` and `caseUdpEstFeedback`
+against the restored route. If arrival or drain observes a hold, drop
+queued datagrams. A hold that came and went between checks has no effect.
+Cleanup cancels the notification and releases the queue. See
+`caseUdpInitFeedback`, `caseUdpHeldRoutes` and `caseUdpEstFeedback`
 in the two bridge scheduling fixtures.
 
 ## lwIP engine ownership {#lwip-engine-ownership}
@@ -383,42 +390,54 @@ cross-burst timer or delay policy.
 
 ### When to send a window update {#window-updates}
 
-PTC and CTP record the delivered subset of `rx_uncredited` before TCP
-Payload submission. The [line task](../runtime/line-tasks.mdx) holds the
-allocation through its callback. A direct dispatch outside the loop can
-already have detached the PCB and cleared the slot on return. Never add
-debt back to a cleared slot.
+On acceptance, count each TCP byte once in `rx_uncredited`. This includes
+deferred tasks, the unread suffix on the bridge slot and the submitted
+prefix in `receive_credit.pending`. The 4 MiB TCP receive window bounds
+this [staging](../reference/device-buffer-storage.mdx#ptc-staging).
+WW can separately own queued bytes whose window credit has already returned.
 
-The 4 MiB TCP receive window bounds the bridge's [receive staging](../reference/device-buffer-storage.mdx#ptc-staging).
-Send up to 1 MiB per Payload. The first accepted task can cross Pause.
-Coalesce later bytes until the previous piece has reached the receiver and
-its [feedback](../part2-lines-and-callbacks.mdx#waiting-for-feedback) has
-settled. Use a delivery decision on that direction. A direct handoff to a
-relay can leave the same bytes parked farther along the path. After the
-final piece, return the delivered and previously paused subsets together
-when unpaused. A Pause later in the same wake or beyond a dispatcher yield
-still withholds the full receive amount.
+Follow the [TCP adapter read rule](../protocols/adapters.mdx#transport-pressure)
+in `wwLwipBridgeReceive()`. Submit an already-read piece of up to 1 MiB,
+then check the current consumer level. Stop if paused or if the direction
+has reached high water **and** the first handoff is blocked. A decoder
+can need more control input while a later hop has queued data. On a stop,
+withhold credit and request a writer retry with `tunnelWrite()`. Later
+accepted tasks append to the unread suffix. Recheck the handoff on the
+retry, then continue in order. Never return credit for a private suffix.
 
-Write pressure has a separate owner. PTC blocks **downstream** input when
+When the submitted batch can proceed, return its credit once, including
+any earlier withheld prefix. A hold arriving later in the same worker
+wake can stop the next handoff without revoking returned credit. The
+[line task](../runtime/line-tasks.mdx) holds the allocation through its
+callback. After each send check the slot and output before touching its
+state. An inline receiver can close the flow and transfer all outstanding
+credit to the [closer](#ordered-bridge-close).
+
+Write pressure has a separate owner. PTC holds **downstream** input when
 a write leaves a suffix or its ACK records exhaust the byte or entry
-allowance. CTP blocks **upstream** input for any unwritten prefix or suffix,
-including during connect. Block before Pause. A TCP sent callback can
+allowance. CTP holds **upstream** input for any unwritten prefix or suffix,
+including during connect. A TCP sent callback can
 [retry the write inside lwIP](#ordered-bridge-close). Poll schedules a
-retry on the owning worker. On recovery, open the gate even
-if the sender has closed. Keep the existing Pause across any second short
-write. Use `kTunnelDecisionInputDrained` on that bridge input. A reply
-already queued there during Est gets the recovered capacity first. Recheck
-the PCB, writer pressure and open edge before sending one Resume. A later
-upload can trigger a new Pause. The writer can release its hold while
-opposite-direction pressure and receive credit are still pending.
+retry on the owning worker. On recovery, release the input even if the
+sender has closed. WW replays queued input before clearing the source
+hold. A reply already queued during Est gets the recovered capacity first.
+A second short write during replay renews the hold. Opposite-direction
+pressure and receive credit remain independent.
 
-See `ww/lwip/bridge_credit.h`, `caseCreditWaitsForWholeWake` in
+PTC enters `ptcNextGateEnter()` and CTP enters `ctpPrevGateEnter()`
+before changing a writer hold. Quiescence can close those gates between a
+successful stack retry and input replay. Normal-line cleanup cancels
+writer and read retries separately. Queue low water alone cannot
+authorize `tcp_recved32()`. Pressure on a shared
+packet line cannot identify a TCP flow.
+
+See `ww/lwip/bridge_credit.h`, `caseCreditAtHandoff` in
 `packetstoconnection_receive_batch_test.c`, `caseResumeWaitsForDeliveryHeadroom`
 and `caseScaledSendCapacity` in `packetstoconnection_schedule_rejection_test.c`,
-and `caseCreditWaitsForFeedback`, `caseParkedWindow` and
+and `caseCreditHeldAtHandoff`, `caseParkedWindow` and
 `caseEstReplyKeepsWritePressure` in `connectiontopackets_schedule_rejection_test.c`.
 
-PTC and CTP return each complete deferred delivery or Resume credit amount through
+PTC and CTP return each complete deferred receive credit amount through
 `tcp_recved32()` while its owner engine is entered. The helper evaluates
 window-update policy once for the full amount. The standard `tcp_recved()` API
 retains its 16-bit argument. Neither operation opens a batch. WaterWall's
@@ -455,8 +474,15 @@ send clears the pending flags.
 ## Ordered TCP closure {#ordered-bridge-close}
 
 After a clean peer FIN, enqueue the owner close task behind earlier
-receive tasks. Submit the remaining bounded receive pieces in order
-before sealing that edge. An earlier handoff can still be parked.
+receive tasks. If a private receive suffix remains, call
+`tunnelStartCloseDeadline()` and leave the directional retry in charge.
+At high water the shared queue may have less free space than a full TCP
+window. Never push the entire suffix through a blocked handoff to reach FIN.
+After the final submission, or immediately when no unread bytes remain,
+cancel the read retry and call `tunnelCloseAfterInput()`. This preserves
+the first deadline even if draining took multiple turns. A paused reader
+alone cannot delay that call. An earlier handoff can still be parked.
+
 `tunnelCloseAfterInput()` keeps the PCB and local input through the last
 accepted write. A received Finish already ordered there takes precedence.
 A closing endpoint holds an exact write retry through `tunnelRetainDrain()`
@@ -471,7 +497,7 @@ already acknowledged. Before flushing any pending output, check
 `tunnelDispatchHasTime(ls->line)` on the **normal line**. This permits
 earlier accepted writes to drain after a clean FIN. At the
 [closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission) or after
-Abort, return `ERR_OK` without submitting new bytes or scheduling Resume.
+Abort, return `ERR_OK` without submitting new bytes or scheduling a retry.
 The dispatcher owns cleanup. Only a callback that calls `tcp_abort()`
 itself can report `ERR_ABRT`.
 
@@ -490,7 +516,7 @@ The worker packet line and unrelated flows keep running. See
 
 During worker drain, PTC aborts its remaining owned services and cancels
 scoped output before removing each route. CTP detaches its PCB,
-registration, feedback decisions and deadline. It preserves any surviving
+registration, progress requests and deadline. It preserves any surviving
 borrowed slot and pending buffers until the source retires that line.
 A required control refusal can already have aborted the line.
 

@@ -14,16 +14,16 @@ Trace the borrowed application or carrier separately from the line created by th
 
 `QuicClient` and `QuicServer` keep their constructors, lifecycle hooks and
 directional callbacks in the [standard layout](../part5-tunnel-anatomy.mdx#directory-layout). Each node selects application or carrier
-input explicitly and maps generated wire data, decoded application data and
-application pressure in `common/output.c`. In `Internals/QuicCommon`, `config.c`
+input explicitly and maps generated wire data and decoded application
+data in `common/output.c`. In `Internals/QuicCommon`, `config.c`
 reads the node settings, `quic_credentials.cc` validates the engine configuration
 and constructs TLS credentials, and `quic_engine.cc` drives QUICHE. The C runtime
 separates context lifetime, input, flow and timers. The shared session maps the
 client's borrowed application to its owned carrier, or the server's borrowed
 carrier to its owned service. An active driver and each
 published slot keep the independent context alive. Node callbacks preserve
-their explicit direction when mapping Init, Finish and flow notifications
-between the two lines.
+their explicit direction for Init and Finish. The context maps consumer
+pressure between the two lines.
 
 ## Client trust and verification {#client-trust}
 
@@ -80,8 +80,8 @@ needs none.
 
 Submit outward events after the QUICHE call returns. An owner-loop pump
 can reach a receiver inline. [Reversals and other-line calls](../part2-lines-and-callbacks.mdx#directional-dispatch)
-from a running handler wait for the outer return. Est and Pause relays
-submit once and return. Before Resume on a live path, wait for the outstanding Payload
+from a running handler wait for the outer return. Submit Est once
+and return. Before releasing a live producer, wait for the outstanding Payload
 in the affected direction and feedback on both lines. Resulting input
 and Finish run their own handlers. A [departed reader](#peer-fin)
 can release carrier reads earlier.
@@ -94,25 +94,33 @@ the carrier and engine retain their own deadlines. Check the current
 destination link before each handoff. See `testLinkedAlarmExpiry` in
 `quic_node_test.c`.
 
-Combine carrier pressure with the local application hold. Relay repeated
-carrier signals while there is no local hold. Due loss/ACK alarms and ready
-FIFO output continue through Pause. Block application input and pause its
+Read `tunnelConsumerPaused()` on the carrier at promotion and when
+[combining pressure](../part2-lines-and-callbacks.mdx#flow-control-roles-and-admission)
+with the local application hold. Carrier data travels upstream on the
+client and downstream on the server. The opposite read hold has its own
+release and reader departure watch. In `context.c`, `quicCarrierPaused()`
+and `checkApplication()` use `sessionOutputLevel()` to sample the current
+level and request a one-shot notification on change.
+`quicProtocolProgress()` checks the association and rechecks both lines
+before releasing either producer. Cancel both watches on detach and
+never rearm on a closed output. Due loss/ACK alarms and ready FIFO output continue
+during a carrier hold. Block application input and pause its
 producer when any byte count, entry count or charge exceeds three quarters
 of its limit. The allocation limit is twice the configured byte budget.
 Accepted unacknowledged chunks remain charged.
 
 ACKs alone can reduce the backlog. Leave the datagram reader open.
-Unblock application input when usage falls below the low watermarks.
-This replays in-flight writes. Hold the producer until
+When usage falls below the low watermarks, change the input gate to
+`tunnelHoldPressure()` so WW can replay in-flight writes. Hold the producer until
 [feedback on both exact lines](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
-settles. In `releaseApplicationPressure()`, recheck that all three dimensions
+settles. In `quicReleaseApplicationPressure()`, recheck that all three dimensions
 are below one half of their limits. Equality keeps the hold. Clear only the
-local reason and send Resume only if the carrier is also clear. A queued
-carrier Pause can otherwise arrive too late to prevent an extra application
-read. Detaching either side cancels this decision. See
+local reason. Release the producer only if the carrier is also clear.
+A carrier hold can be visible before its scheduled notification runs.
+Detaching either side cancels the pending release. See
 `testCarrierPauseWithAck` and `testParkedCarrier` in `quic_node_test.c`.
 
-An external Pause reaching a UDP adapter can stop ACK ingress. Finite pauses
+A hold observed by a UDP adapter can stop ACK ingress. Finite pauses
 recover when deadlines permit, while prolonged pauses can close the association.
 
 ### Peer FIN and application Finish {#peer-fin}
@@ -136,20 +144,20 @@ A peer stream FIN can precede the ACKs needed to admit a final write.
 On an open application path, let service Init and earlier plaintext
 handoffs settle before consuming FIN. Either callback can produce a
 reply. Temporary pressure preserves that order. Peer FIN then releases
-any remaining carrier read hold. Suppress further producer Resume
-signals and keep the application attached until its accepted writes
+any remaining carrier read hold. Keep the application attached
+without restarting its producer until its accepted writes
 reach QUIC.
 
 **A reader can leave while an earlier reply is still queued.** For
 example, a TCP adapter can accept `R`, then report [read EOF](./adapters.mdx#tcp-dispatch)
 while its writer is blocked. WW still owes that adapter `R`. If QUIC
 waits for it before consuming peer FIN, the pump also stops feeding
-the ACKs that would release the last upload. A pending carrier Resume
+the ACKs that would release the last upload. A pending carrier read release
 can block the same ACKs even without FIN.
 
 While waiting for application delivery or holding carrier reads for the
 application, `quicUpdateReaderWait()` registers a single
-[reader departure decision](../part2-lines-and-callbacks.mdx#departed-reader).
+[reader departure notification](../part2-lines-and-callbacks.mdx#departed-reader).
 Check downstream for QuicClient and upstream for QuicServer. This sees
 through transparent relays such as TcpConnector's resolved DNS slot and
 stops at a protocol that can still use the bytes.
@@ -163,7 +171,7 @@ nor progress extends the deadline. See `parkedReply()` and
 `testFinishBehindSendGate()` in `quic_node_test.c` for both roles.
 
 The carrier slot still owns its association. A reply or carrier Finish
-triggered by Resume runs after the submitting flow or loop callback.
+triggered by a producer retry runs after the submitting flow or loop callback.
 
 `close-drain-timeout-ms` defaults to 30,000 and accepts integer values
 1–86,400,000. While the carrier is active, the first local application
@@ -203,8 +211,10 @@ before processing those packets would also reject a complete reply.
    send a reciprocal FIN during this drain. Before releasing decoded
    bytes, require a healthy engine and `ww_quic_engine_peer_finished()`.
    A FIN packet that arrived across a gap cannot satisfy that check.
-3. Use a [linked delivery decision](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
-   with drain permission when a previous handoff is pending. One checked
+3. When a previous handoff is pending, request a
+   [delivery notification](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+   on the application. Its callback requests a turn with drain permission
+   on the carrier. Recheck the reader and delivery on that turn. One checked
    handoff at a time lets the application block again even when the
    complete reply exceeds its line budget. Once WW accepts the last
    buffer, retire the carrier. WW orders application Finish behind the
@@ -238,7 +248,9 @@ full chain padding. Both QUIC nodes advertise zero additional left padding
 and `kNodeFlagBlocksSplice`.
 
 During normal operation, leave the next event in the engine FIFO while
-its destination has an outstanding handoff or queued feedback. The owner wakes on delivery
+its destination has an outstanding handoff or queued feedback.
+`output_ready` identifies that destination. A delivery notification on
+the other line cannot release this event. The owner wakes on delivery
 or [application reader departure](#peer-fin).
 The 256-step pump quota schedules another turn for runnable work. Continue
 servicing QUIC alarms during a wait. Once the engine closes, retire a
@@ -344,7 +356,7 @@ The owner worker inventories live sessions, including detached application
 drains. It also counts contexts awaiting their final slot cleanup or driver
 return. Worker quiescence closes local admission and disables timer and
 continuation rearm even if the global request has yet to arrive. Cancel
-the timer, pump continuation and pending decisions before acknowledging
+the timer, pump continuation and pending notifications before acknowledging
 quiescence and again on retirement if necessary. Worker Stop aborts
 outstanding delivery and retires the remaining slots while chains and
 pools remain available. Either the

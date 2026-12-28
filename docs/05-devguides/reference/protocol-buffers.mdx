@@ -22,7 +22,8 @@ use that component's specific storage contract.
 
 ### Default application backlog {#default-backlog}
 
-For ordinary readiness waits use a [receiver block](../part2-lines-and-callbacks.mdx#blocking-payload).
+For ordinary backpressure use a [managed input hold](../part2-lines-and-callbacks.mdx#flow-control-roles-and-admission).
+If the head record needs a capacity check, use [Payload admission](../part2-lines-and-callbacks.mdx#blocking-payload).
 Keep protocol storage for incomplete framing, shared capacity, timing,
 credit or work that must outlive the source. For example, Mux must keep
 decoding sibling traffic and control frames when one child stops.
@@ -34,16 +35,17 @@ budget share the allowance. Empty entries can consume charge.
 [Queue charge and allocation charge](../part3-buffers-and-padding.mdx#choosing-the-right-buffer-quantity)
 can differ for splice wrappers.
 
-The dispatcher owns [complete queued inputs](../part2-lines-and-callbacks.mdx#busy-input-admission)
-across both directions until delivery or cancellation. The normal-line
-default is 8 MiB shared storage, including records, controls and saved
-routes. It imposes no separate logical byte cap. Apply the local budget when the receiving
-tunnel actually retains data. [Fixed-header readers](./buffer-containers.mdx#nested-admission)
+The dispatcher owns complete queued inputs until delivery or cancellation.
+Its [Payload and WW control ceilings](../part2-lines-and-callbacks.mdx#busy-input-admission)
+apply across both directions on one normal line. A wire control frame
+is Payload. Charge the receiver's private budget when it retains data.
+Socket write queues use [WIO accounting](../protocols/adapters.mdx#tcp-adapter-write-accounting).
+[Fixed-header readers](./buffer-containers.mdx#nested-admission)
 settle the incomplete remainder after processing ready frames.
 
 A receiver's limits cannot protect bytes still held upstream. Enforce the
 hard limit locally even while paused. The default does not constrain a
-direct Payload, define a Pause threshold or measure process memory. Parsers,
+direct Payload, define a pause threshold or measure process memory. Parsers,
 protocol frames, ciphertext shaping, transport queues and Mux use their own
 limits. A pool tier or pipe size never defines a maximum callback size.
 
@@ -52,7 +54,7 @@ limits. A pool tier or pipe size never defines a maximum callback size.
 Decode and transfer complete frames in FIFO order. Follow
 [the producer's flow role](../part2-lines-and-callbacks.mdx#flow-control-roles-and-admission)
 for the current input and any future work. In a synchronous decoder that
-finishes its admitted batch, Pause can stop the next input while complete
+finishes its admitted batch, a hold can stop the next input while complete
 frames from this one continue. Stop on malformed data, local close,
 or loss of the required receiver. At Finish, hand off the required
 suffix or defer through its exact wake. A missing required stream segment
@@ -60,6 +62,34 @@ suffix or defer through its exact wake. A missing required stream segment
 can forward the current batch without checking its slot after every send.
 Respect the receiver's hard limits. Retain the incomplete suffix or
 genuinely blocked input.
+
+### A stream reader leaves with a write pending {#session-reader-departure}
+
+In `tunnels/Internals/session_output.h`, ENet, GNS and KCP wait for the
+previous stream handoff before delivering another reply or resuming
+carrier reads. A TCP adapter can report read EOF while its last write
+remains parked. Waiting for that write after
+[reader departure](../part2-lines-and-callbacks.mdx#departed-reader)
+can stall the ACKs needed for the final upload.
+
+Use one `tunnelNotifyReaderGone()` request for both jobs. The
+[protocol progress callback](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+checks each pending job. A carrier read release waits for runnable work
+on the carrier and for delivery on the application. A private reply
+waits for the previous reply and the current reader level. Keep the
+reader watch until neither job needs it.
+
+When the reader leaves, keep the earlier write in WW, discard
+obsolete private replies in protocol order and let ACKs reach the open
+carrier. A new hold can cancel the read release without canceling the
+receive pump.
+
+An adapter can also be draining a write it already accepted, with both
+WW queues empty. In ENet and GNS, if the carrier still has a read hold,
+keep track of it until the application Finish handler releases it on
+detach. Forgetting the hold at EOF can strand the ACKs needed for
+the final upload. See `caseParkedService` in the shared reliable pair fixture
+and `caseParkedReaderEOF` in the KCP session fixture.
 
 ### A carrier finishes before its reader {#carrier-receive-drain}
 
@@ -72,17 +102,20 @@ block new uploads. Defer Finish on the carrier under its existing
 The protocol owns the remaining bytes and the dispatcher owns earlier
 handoffs.
 
-Use `sessionAwaitReceive()` to wait for the previous handoff and its
-feedback on both lines. A receiver gate can reopen without Resume.
-An explicit Pause needs Resume even when the gate has opened. A Resume
-already waiting to restart carrier reads still releases the application
-hold when the carrier closes. Never restart reads on a sealed carrier.
+Use `sessionAwaitReceive()` for a pending receive. If the application
+is paused, wait for a [change of level](../part2-lines-and-callbacks.mdx#waiting-for-feedback).
+Otherwise request a delivery notification on the application if WW
+still owns a previous handoff. The application's notification requests
+a protected carrier turn with drain permission. A receiver gate can
+reopen while pressure remains. Recheck both on that carrier turn
+before advancing the cursor.
+Never restart reads on a sealed carrier.
 Submit one buffer per eligible turn. This also lets a reply larger than
 the application line's budget pass in smaller handoffs.
 
 Watch [reader departure](../part2-lines-and-callbacks.mdx#departed-reader)
 independently. The reader can seal its edge behind an earlier write
-without sending Resume. Discard its private remainder and leave earlier
+while paused. Discard its private remainder and leave earlier
 WW deliveries in order. Complete carrier Finish as soon as the last
 required buffer belongs to WW. A refused handoff or expiry with required
 data outstanding aborts the live application. Forced cleanup skips the

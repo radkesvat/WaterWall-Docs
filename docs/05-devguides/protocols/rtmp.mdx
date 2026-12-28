@@ -14,8 +14,8 @@ Both endpoints borrow one normal line. The client starts the carrier in Init and
 
 Directional callbacks identify the application or carrier. `rtmpSend()`
 submits wire output upstream on a client and downstream on a server.
-The opposite direction carries decoded bytes. Each node's
-`common/output.c` maps pressure to its neighbors.
+The opposite direction carries decoded bytes. The session pump combines
+consumer pressure with its [control input needs](#terminal-output).
 
 ## RTMP sessions and carrier handoff {#rtmp-sessions-and-carrier-handoff}
 
@@ -23,7 +23,7 @@ The opposite direction carries decoded bytes. Each node's
 The client submits carrier Init and the first handshake bytes in order.
 An Est from Init reverses direction and can arrive after those bytes.
 The server validates the live publication and submits backend Init once.
-If the neighbor has yet to attach, `kTunnelDecisionInit` wakes the pump
+If the neighbor has yet to attach, `tunnelNotifyInit()` wakes the pump
 after queued setup. Recheck the send edge and the neighbor's attachment
 before accepting. A backend can close during Init. The setup timer
 continues until acceptance. A backend can use the first application bytes
@@ -41,8 +41,8 @@ Relay every downstream Est, including repeats. Negotiation and the
 setup deadline advance independently of Est.
 
 The pump gets 64 steps per turn. Protect each entry with the flow
-callback, a [WW decision](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
-or a retained owner-loop wake. Same-slot refills from Resume wait for
+callback, a [protocol notification](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+or a retained owner-loop wake. Same-slot refills from a retry wait for
 the pump to return. Continue with the remaining steps across a queued
 refill. The next owner-loop turn renews the allowance.
 
@@ -74,14 +74,15 @@ budgets independently. Each budget also limits the combined queues to 1,024 entr
 
 Plaintext admission leaves 8 KiB and 17 entries in the transmit budget
 for startup and encoded chunks. This space is separate from the peer's
-wire-credit reserve. Input submitted to an active session waits as a
+wire-credit reserve. Handshake messages and ACKs are Payload when
+queued in WW. Input submitted to an active session waits as a
 complete buffer in the [receiving input queue](../part2-lines-and-callbacks.mdx#busy-input-admission).
 On delivery the session applies the corresponding queue limits,
 including prefix storage. See `testClientStartupLimits()` in
 `tests/unittests/tunnels/rtmp/rtmp_lifecycle_test.c` and `testQueuedInput()`
 in `tests/unittests/tunnels/rtmp/rtmp_pair_test.c`.
 
-The receive queue requests Pause at 512 KiB and releases that hold at 256 KiB.
+The receive queue holds carrier reads at 512 KiB and releases that hold at 256 KiB.
 The extra receive capacity leaves room for data ahead of a reverse ACK when
 reads reopen for credit. A single carrier submission is limited to 1 MiB.
 The codec can reuse logical bytes as it consumes input, but the queue retains
@@ -91,34 +92,45 @@ reuse space in the consumed prefix of the same entry.
 
 ### Producer pressure and terminal output {#terminal-output}
 
-Block the application input before sending Pause while retaining bytes
-for transmission or while the carrier holds the writer. Apply this to
-upstream input at the client and downstream input at the server. Keep
-the opposite input eligible for negotiation, incoming data and ACKs.
+RTMP samples `tunnelConsumerPaused()` in each data direction. A carrier
+hold stops application chunks, but the peer can still need handshake
+or ACK output to make progress. When unsent bytes or a local input
+hold depend on that carrier level, request a one-shot
+`tunnelNotifyPressure()` and recheck it in the pump.
+
+Hold application input while retaining a transmit tail. This is the
+upstream input on the client and downstream input on the server.
+For the opposite input, `rtmpPublishCarrierPressure()` uses
+`tunnelRequireControlInput()` during negotiation, application Finish
+and a send stall waiting for ACKs. It also releases the local receive
+hold during those phases. Carrier reads can then supply the controls
+that unblock the writer even when the application is slow.
 A single oversized delivery can still exceed the session's admission limits.
 
 Each direction has a separate outstanding handoff. `rtmpSend()` commits
 wire credit as it takes a complete chunk and submits a delivery grant.
 Settlement clears only that handoff. The grant can outlive the session,
 so cleanup disconnects it from the slot before clearing state.
-`kTunnelDecisionWritable` waits for entry at the next receiver, an open
-gate and return pressure. Waiting for all Payloads in that direction
-could include the next application write parked at RTMP itself.
+For wire output, `tunnelNotifyGateOpen()` waits for the previous handoff
+and the receiver's gate. The pump samples pressure separately to keep
+necessary controls eligible. Decoded output uses `tunnelNotifyWritable()`
+because it must also wait for pressure to clear. Waiting for all
+Payloads in either direction could include a write parked at RTMP itself.
 
-A Pause during the last wire write can still hold the application producer.
-Recheck readiness after feedback. When writable, unblock to replay earlier
-input under the original hold. A separate input-drained decision permits
-a final Resume on an open edge. A fresh Pause can reblock during replay.
+A hold during the last wire write can still stop the application producer.
+Recheck readiness after feedback. When writable, release the input so WW
+can replay earlier writes under the hold. A new tail can renew it during
+replay.
 See `testBlockedWire` for both roles, `testLastWireWritePressure` and
 `testQueuedFailureDuringPump` in `rtmp_lifecycle_test.c`.
 
-A consumer Pause holds decoded output in the receive budget. Check delivery
+A consumer hold holds decoded output in the receive budget. Check delivery
 and pressure after each handoff. Continue accounting for incoming data during
 the wait. When the writer first needs credit, reopen carrier reads even if
 the consumer remains paused. Start the send-stall deadline, including on
 the last step before a yield. Only application wire progress refreshes it.
 Once the stalled tail and any already parked uploads empty, clear the deadline
-and reapply a live consumer's Pause. A later refill starts with its own
+and restore the live consumer's hold. A later refill starts with its own
 credit state. See `testCarrierPressureAcrossReverseWrites`,
 `testCarrierPauseDuringRefill` and `testSendDeadlineDuringReceive`.
 
@@ -133,13 +145,18 @@ When application Finish reaches RTMP with an upload in progress, defer on
 the original line. Continue the handshake or wait for receiver permission
 and peer credit. Complete Finish after the upload and its last handoff
 settle. While the carrier remains open, both RTMP deadlines still apply,
-including during a temporary Pause or after application EOF. See
+including during a temporary hold or after application EOF. See
 `testDeferredStartup`, `testApplicationFinishBeforePump` and
 `testDeferredSendCredit`.
 
 A [carrier read EOF](./adapters.mdx#adapters-flush-on-their-own) can
 seal the wire while an earlier handshake or data write is still queued in
 WW or draining at the adapter. The carrier's Finish reaches RTMP later.
+The [gate notification](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+can run on that seal. Leave the application producer stopped and let
+the adapter finish its write, even if a transparent relay keeps RTMP's
+own edge open. Requesting the same wake again would poll a closed
+edge. See `testLastWireWriteEOF` for both roles and a relayed carrier.
 Neither RTMP timeout may abort that write. Keep the original
 [line deadline](../part2-lines-and-callbacks.mdx#deadline-admission)
 and the adapter's own failure handling. Bytes still private to RTMP
@@ -154,9 +171,9 @@ when either the timer callback or the pump observes expiry. See
 `testSetupDeadlineAfterCarrierEOF` and `testSendDeadlineAfterCarrierEOF`
 in `rtmp_lifecycle_test.c`.
 
-When both edges have sealed, a [withdrawn Pause](../part2-lines-and-callbacks.mdx#managed-close)
-can still reach the pump as Resume. An earlier ACK or a last handoff
-can also reach this point. Skip new RTMP decisions, continuations and
+When both edges have [sealed](../part2-lines-and-callbacks.mdx#managed-close),
+WW cancels the drain notifications. An earlier ACK or a final handoff
+can still reach the pump. Skip new RTMP notifications, continuations and
 send timers. The adapter can still drain an earlier wire write after
 read EOF. Aborting on a canceled RTMP wait would discard that write.
 See `testCompetingClose` for both roles.
@@ -165,7 +182,7 @@ On carrier Finish, close input admission and cancel the pump before handing
 the finite accepted receive batch to the surviving application. Parse
 remaining input without encoding uploads or sending protocol replies.
 An RTMP StreamEOF takes this same path immediately, even at the last
-pump step. Complete records can cross advisory Pause in this terminal
+pump step. Complete records can cross an advisory hold in this terminal
 batch. At a clean end, WW preserves their order at a closed receiver gate
 and forwards Finish after them. A local failure that loses required stream
 bytes aborts the line and cancels any delivery still waiting behind the

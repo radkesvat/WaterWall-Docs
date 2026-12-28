@@ -12,10 +12,10 @@ The application and every member transport have distinct lifetimes. Preserve ord
 
 **Focused tests** [`tests/unittests/tunnels/connection_stripe/`](https://github.com/radkesvat/WaterWall/tree/main/tests/unittests/tunnels/connection_stripe/)
 
-`ConnectionStripeClient` and `ConnectionStripeServer` keep directional
-callbacks in their node directories. Each callback selects the shared
-application or transport operation explicitly. Their immutable `common/output.c`
-bindings select payload, pressure, Init and Est dispatch and declare which
+`ConnectionStripeClient` and `ConnectionStripeServer` select the shared
+application or transport operation in their directional callbacks.
+Their immutable `common/output.c`
+bindings select Payload, Init and Est dispatch and declare which
 line role the node owns. `Internals/ConnectionStripeCommon` retains framing,
 reordering, credit, the owner pump, deadlines, session inventory and line
 cleanup. Its endpoint-role enum distinguishes protocol rules such as READY and
@@ -30,8 +30,8 @@ transport lines and owns exactly one reconstructed normal application line per
 complete group. All members are full duplex. The server chooses one processing
 worker using a keyed hash of the complete random session ID and uses PipeTunnel
 for arrivals on other workers. Submit the saved JOIN through that pipe's
-upstream replay helper. PipeTunnel carries any outstanding transport Pause
-to the new worker before delivering the JOIN. Leave the local inlet attached
+upstream replay helper. PipeTunnel initializes the companion
+with the transport hold before submitting the child Init. Leave the local inlet attached
 for the original wrapper's Finish, outside the pending JOIN table. Return
 traffic follows each member's actual transport line.
 Before application Init, use `lineCopyIngressContext()` for member zero's
@@ -47,10 +47,9 @@ continue a closed session.
 
 Prepare every member on the client and set its source and destination
 protocols to TCP before submitting the first Init. Each member sends one
-JOIN on the owner loop once its transport Init runs and queued pressure
-on that path clears. No application data or transport Est is required.
-A paused member waits for Resume under
-the original setup deadline. Other writable members send their JOINs.
+JOIN on the owner loop once its transport Init runs and the consumer
+on that path is writable. No application data or transport Est is required.
+A held member waits under the original setup deadline. Other writable members send their JOINs.
 The server submits one service Init when all distinct members are present.
 It admits the final JOIN suffix into the member's reader first. This preserves
 the order of a partial DATA frame completed by later input during service Init
@@ -65,12 +64,16 @@ delivery until READY; independent streams provide no cross-member order.
 
 ### Send and receive pressure {#pressure}
 
-The sender keeps per-member output pressure and selects available members for
+Each live member has one output direction. `stripeMemberPaused()` uses
+`sessionOutputLevel()` to sample upstream for the owned role and downstream
+for the borrowed role. A one-shot `tunnelNotifyPressure()`
+wakes the pump to check again. A transport can already be held before
+JOIN. A hold can also clear before a scheduled check. The sender selects available members for
 bounded DATA records. A paused member does not hold the entire application when
 other members and peer credit remain available. Aggregate byte credit and the
 fixed outstanding-record limit constrain transmission independently. The local
-pending-application FIFO combines its own high/low pressure with those reasons;
-one Resume must not clear another reason's hold. Its high and low watermarks are
+pending-application FIFO combines its own high/low pressure with those reasons.
+Release the source only when they all clear. Its high and low watermarks are
 75% and 50% of the configured bound. The FIFO has independent logical-byte and
 canonical queue-charge admission checks.
 
@@ -84,21 +87,23 @@ After application detachment the session keeps its [own drain deadline](#group-c
 See `caseApplicationDeadline()` in `connectionstripe_session_test.c`.
 
 The wake checks each output it is about to use. Each member keeps
-one wait in its line slot for Init, a submitted handoff or queued pressure
-on its own path. Cancel that wait before detaching the member.
+its Init or delivery notification separate from its pressure notification.
+`stripeMemberReady()` schedules the pump only for a live member of an open
+group. WW cancels remaining notifications when the slot retires.
 While one lane waits, another can send DATA. Before
 releasing the producer, check credit, charge and whether any lane can
 accept a record. Exhausting the work budget schedules another owner turn.
-A producer replying to Resume with Payload and Finish can detach before
+A producer retry submitting Payload and Finish can detach before
 the next wake. The surviving control lane continues the session's drain
 without another incoming wire event. See `caseIndependentTransportPressure`
 and `caseDelayedTransportPressure` in `connectionstripe_session_test.c`.
 
-At three quarters of the local transmit allocation limit, block application
-input even if the producer is already paused. Reopen it after usage falls to
-one half or less and the group has a writable lane and credit. Let earlier
-input replay before Resume. Use `kTunnelDecisionInputDrained` on the
-application slot so even an empty replay wakes the producer check. Keep
+At three quarters of the local transmit allocation limit, use
+`tunnelHoldInput()` even if lane or credit pressure already paused the
+producer. Keep that gate closed until usage falls to one half or less
+and the group has a writable lane and credit. Then call
+`tunnelReleaseInput()` on the application slot. WW retains the hold
+through earlier input replay. Keep
 all lane readers eligible for WINDOW, JOIN and missing DATA.
 
 An empty worker ready list can still leave a handoff blocked. Each affected
@@ -106,9 +111,14 @@ member registers one [directional delivery wait](../part2-lines-and-callbacks.md
 Skip that lane for later DATA while other members remain available. If no
 writable lane remains, hold the application producer. READY, WINDOW and
 terminal controls can advance during advisory DATA pressure. They stay
-behind the previous handoff on member zero.
+behind the previous handoff on member zero. These frames and JOIN are
+wire bytes. A queued handoff needs
+[Payload capacity](../part2-lines-and-callbacks.mdx#busy-input-admission)
+on the specific member. Its control reserve covers only queued WW events
+such as Init, Est and Finish. A pressure change uses no control record. A writable sibling cannot settle
+that member's earlier handoff or supply its queue capacity.
 
-Each receiver owns the ordered delivery backlog. An application Pause or a
+Each receiver owns the ordered delivery backlog. An application hold or a
 blocked delivery stops that direction's DATA and WINDOW updates. Check the
 last delivery before acknowledging CLOSE too. Opposite-direction writes
 and all transport readers remain eligible. The missing earlier DATA and
@@ -165,8 +175,8 @@ submitted and every attached slot has settled. This prevents a late JOIN
 from reusing the key during cleanup. `max-sessions` limits retained groups
 per worker. The server's `max-pending-connections` separately bounds lines
 waiting for a complete JOIN. Quiesce closes admission and cancels the pump,
-the application input wait, member output waits, deferred notifications
-and the local idle timer.
+deferred notifications and the local idle timer. WW stops dispatching
+member pressure and delivery notifications.
 Stop settles remaining members, including a refused wake, while wrappers, chains and pools still
 exist. See `connectionstripe_session_test.c` for pressure across a worker
 yield, timer refusal, close order and a sibling Finish during retirement.
@@ -240,7 +250,7 @@ WINDOW sent. The ordering cursor can already include a record parked at the
 application. Advancing that cursor alone grants the peer no credit.
 
 These limits reserve space for earlier missing data even when later records
-arrive first. Withholding new WINDOW credit after application Pause bounds
+arrive first. Withholding new WINDOW credit while the application is held bounds
 reordering without stopping every transport's control or gap-filling traffic.
 Consume and release received storage in order, then advertise cumulative credit.
 CLOSE may overtake DATA on another member. Verify and consume its complete

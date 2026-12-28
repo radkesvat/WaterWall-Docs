@@ -23,18 +23,19 @@ before next Init. The line role determines the VLESS command: direct lines use
 TCP, while UDP application lines route requests through their UDP carrier role.
 Keep the configured protocol selection in tunnel state; per-line state need not
 store a second copy of the role's protocol. Its first-payload batching, idle
-deadline, signal mapping and
+deadline, pressure mapping and
 opaque TCP paths follow the same ownership/admission rules as TrojanClient.
 Every direct TCP Est is forwarded, including repeats; UDP carrier Est maps once
 to its application.
 
-The UDP application receives upstream payload and flow control from its
-previous tunnel. Submit carrier Init before its first request. The carrier
+The UDP application receives upstream payload from its previous tunnel.
+Submit carrier Init before its first request. The carrier
 owns the target copy, timer and response parser. The application owns the
 UDP routing context. Crossing to the other line queues each event on this
-same worker. During a timer callback an idle UDP header waits for queued
-carrier pressure to settle. Resume can send the due header once. A submitted
-first payload still completes in order.
+same worker. An idle UDP header due while the carrier is paused
+requests a [one-shot check](./proxy-startup.mdx#first-payload-window).
+An admitted first payload can still commit the combined request and
+cancel that check.
 
 On either side's cleanup, detach both links before requesting managed
 close on the other line or propagating Abort. A detached member can receive earlier queued work or
@@ -53,10 +54,10 @@ Preserve the incomplete framing suffix while yielding a large batch.
 
 Record request admission before the first outward callback. Later data
 follows the same request, including after a timer opens the connection.
-Ready TCP data can proceed during Pause or before Est. Direct TCP
-Pause/Resume is transparent, including duplicates, and its first-payload timer
-sends when due without waiting for Resume. The owned UDP carrier retains its
-output-pressure gate and exact-line signal mapping as described for TrojanClient.
+Ready TCP data can proceed under advisory pressure or before Est.
+Direct TCP uses ordinary pressure propagation. Its first-payload timer
+sends when due. The UDP application and carrier use the same paired
+pressure mapping as TrojanClient.
 Each registered cleanup cancels its own wake and timer and clears
 parser and ordering storage. WW forwards orderly Finish on open edges.
 
@@ -66,7 +67,7 @@ once the client has submitted the request, consumed all response metadata
 and submitted any coalesced body. Queued and future input can then
 use the defaults. Either direction may complete first. The cleanup callback must
 cancel the first-payload timer. UDP application and carrier lines remain
-active for framing, signal mapping and owned-line cleanup.
+active for framing, pressure mapping and owned-line cleanup.
 
 ## VlessClient response transition and UDP framing {#vlessclient-response-transition-and-udp-framing}
 
@@ -92,7 +93,7 @@ nonempty addons are accepted/skipped with the warning. TCP then stops
 interpreting headers; preserve a coalesced body in its representation without
 waiting for Est or building a separate ready-output queue. UDP gathers its exact
 length header and extracts one complete body at a time, including every complete
-frame in the accepted input after Pause. Keep any unread suffix in order
+frame in the accepted input under pressure. Keep any unread suffix in order
 across worker turns.
 
 During TCP response handoff, [line dispatch](../part2-lines-and-callbacks.mdx#directional-dispatch)
@@ -112,57 +113,55 @@ input and queued sources remain charged once until consumed.
 VlessServer borrows the client line and owns one UDP backend for the
 request's fixed destination. Before submitting backend Init, copy ingress
 identity, credentials and destination, link both members and acquire the
-backend's reference to the client. Submit current receiver pressure, then
-the first datagrams. That backend line preserves the order across a yield.
+backend's reference to the client. After submitting Init, establish the
+[paired pressure mapping](./proxy-startup.mdx) before submitting the first
+datagrams. That backend line preserves the order across a yield.
 
 Client cleanup detaches the remote and releases its link reference.
 Orderly client Finish closes the remote behind its assigned datagrams.
 Protocol rejection or Abort cancels them. If the backend retires first,
-remove its exact link and pressure contribution. Schedule a client turn
-to reconcile the source hold and any retained input, then release the
-link reference. Map backend Est only once across replacements.
+cancel both pressure checks, remove its exact link and release its
+upload hold on a live client. Recheck retained input on the client
+worker. Map backend Est only once across replacements.
 
 This fixed destination has one ordered stream of datagrams. While the
 old backend edge is sealed but its final reply and Finish still await
 delivery, leave the next frame unassigned in the
-[wire reader](./proxy-startup.mdx#coalesced-udp-input). Cleanup wakes
-that reader. Recheck the surviving association before creating a
-replacement and replay the latest receiver pressure. Assigned deliveries
+[wire reader](./proxy-startup.mdx#coalesced-udp-input). Set
+`waiting_for_remote` while waiting for capacity or retirement.
+Either a capacity notification on the backend or its cleanup requests
+a turn on the client. Recheck the surviving association before creating a
+replacement and sample current receiver pressure. Assigned deliveries
 stay on their original backend. See `vlessserver_est_ordering_test.c`
 for a final reply, retirement and new input across a yield, and
 `vlessserver_splice_test.c` for empty datagrams.
 
-Publish the current backend's contribution and the emitted source hold
-before submitting notifications. Duplicate signals do not add holds or
-releases. Client teardown and effective owner-loop quiescence suppress
-source Resume. A pending shutdown request alone leaves that permission
-release available during the admitted final turn.
+A replacement UDP backend samples the borrowed client slot with
+`tunnelConsumerPaused(t, client, false)`. The paired checks follow the
+new association only. They apply advisory holds so accepted frames can
+finish even when new input should stop.
 
-TCP relays every Pause and Resume, including repeats. A due fallback
-batch combines its local hold with branch pressure. Follow the
-[startup pressure rule](../part2-lines-and-callbacks.mdx#pressure-before-init)
-on all three branches. A Resume before selection clears a saved Pause.
-Keep current receiver pressure separately so a recreated UDP backend still
-receives any outstanding Pause.
+On TCP and fallback, the selected edge
+[inherits current pressure](../part2-lines-and-callbacks.mdx#pressure-before-init).
+A hold released before selection leaves no history. A due fallback
+batch combines its local hold with the branch's current pressure.
+See `testFallbackReceiverPressure()` in `vlessserver_splice_test.c`.
 
 Forward every same-line TCP and fallback Est promptly, including repeats.
 Map transport readiness from an owned UDP backend to its application once.
 The [first response header](#response-header) travels with the first eligible
-reply, even before Est. TCP replies drain through advisory Pause.
+reply, even before Est. TCP replies drain under advisory pressure.
 A TCP reply submitted to VlessServer during downstream Est waits until
 the Est handler returns. Check the first reply's size and queue charge
-when it reaches the server. Further Est or Resume notifications cannot
-send the header again.
-A UDP backend reply crosses to the client line. An application callback
-that submits more backend replies and then Pause leaves the backend
-responsible for ordering its own events. Earlier admitted replies can
-still arrive. A later
-Resume must not send a second copy.
+when it reaches the server. Neither repeated Est nor a pressure change
+can send the header again. A UDP backend reply crosses to the client
+line. A client that holds its input after submitting further backend
+replies may still receive earlier admitted datagrams. Each is sent once.
 See `tests/unittests/tunnels/vless/vlessserver_est_ordering_test.c`.
 
 Validate the TCP request and publish the identity and destination
 before service Init. Secure the retained tail before calling out.
-After Init, submit any current receiver Pause and the original body
+After Init, submit the original body
 before later input. A Router can require that body to select its branch.
 Fallback restores inspected metadata before its untouched tail. Submit the
 resolved entry through `tunnelSelectUpstreamInit`. This preserves the
@@ -176,9 +175,8 @@ no inventory of borrowed lines.
 On accepted TCP through the normal next branch, VlessServer can request
 transparent forwarding after the first response header/body handoff, once
 branch initialization and the request body handoff have completed.
-Est alone or an empty reply does not complete this transition. Transparent
-TCP Resume forwarding does not
-start a reply drain or require a later permission-reconciliation step.
+Est alone or an empty reply does not complete this transition.
+Transparent forwarding preserves the line's pressure state.
 Credentials already published on the line remain available to later nodes. UDP
 and fallback remain active for framing, owned-backend cleanup, branch selection
 and delayed replay.
@@ -224,16 +222,16 @@ Attach populated parser storage transactionally only when it becomes output. Par
 active head and queued sources exactly once, without an output-entry limit on incomplete UDP fragments.
 
 Restore all inspected bytes before the untouched tails and submit fallback
-Init. At zero delay, submit this transcript as one batch after Init and any
-remembered Pause. The worker delivers input submitted during these calls
+Init. At zero delay, submit this transcript as one batch after Init.
+The worker delivers input submitted during these calls
 separately afterward. Forward each delivery in order when no older local
 batch or scheduled drain remains. Follow the [shared fallback rules](./fallback.mdx#shared-fallback-replay)
 for an active independent send or a scheduled batch.
 Sole suitable buffers transfer directly; mixed batches use exact range movement with complete ordinary fallback.
 UDP gathers exactly two length bytes and extracts 0..65,535 body bytes with full onward padding. Zero delivers exactly
 one empty datagram and leaves the association open; continue with the next frame. Body extraction leaves
-following frames untouched. Complete accepted frames continue after Pause. UDP replies prepend a two-byte length prefix;
-insufficient headroom uses shared movement, preserving any resident prefix and private body. Empty replies emit `00 00`;
+following frames untouched. Complete accepted frames continue under pressure. UDP replies prepend a two-byte length prefix.
+Insufficient headroom uses shared movement, preserving any resident prefix and private body. Empty replies emit `00 00`;
 oversized local replies drop without closing the backend.
 
 ### First response header {#response-header}
@@ -244,6 +242,6 @@ the complete first nonempty TCP reply or first framed UDP reply in one ordinary 
 length prefix on the first datagram. Reuse ordinary input in place when its remaining headroom fits the response header.
 Otherwise allocate a best-fit ordinary buffer with full onward pool padding and copy through shared range helpers,
 materializing any private-pipe body. For UDP the combined buffer also contains the datagram length prefix. Later replies retain their
-normal representation. Est, Resume and empty TCP input must not generate a standalone response header; no timeout or Finish
+normal representation. Est, a pressure change and empty TCP input must not generate a standalone response header. No timeout or Finish
 flush emits one. There is no header-only timer. Publish the response-sent latch before the combined handoff.
-Est remains prompt and independent of reply availability and output Pause.
+Est remains prompt and independent of reply availability and output pressure.

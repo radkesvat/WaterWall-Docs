@@ -23,10 +23,10 @@ input on the same line behind the original identity bytes. Established
 and passthrough payloads in both directions are opaque. Temporary inspection
 leaves ordinary-read preferences unchanged.
 
-Both admitted and passthrough startup replay an outstanding early upstream
-Pause after next Init and before the initial bytes. A Resume delivered before
-opening clears the latch. A Resume submitted during Init follows the tail.
-Pause does not gate the identity bytes or their coalesced tail.
+The [next Init gate](../part2-lines-and-callbacks.mdx#shared-deferred-next-init-gate)
+opens both admitted and passthrough paths. Submit Init before the initial
+bytes. The selected successor [inherits current download pressure](../part2-lines-and-callbacks.mdx#pressure-before-init)
+at attachment. This does not gate identity bytes or their coalesced tail.
 WW propagates Finish only along the admitted path. The registered
 cleanup releases the active identity and parser storage on normal
 retirement or Abort. Failure of an established stream's required
@@ -74,42 +74,63 @@ bucket can receive a refund after the sending slot retires.
 `speedlimit_shared_credit_test.c` checks simultaneous workers and a parked
 grant alongside both directions of another live transfer.
 
-On a normal stream, retaining a suffix blocks that receiver's input
-before sending Pause. This gate still applies if external pressure has
-already paused the producer. New in-flight input waits in WW. The private
-FIFO and the two directions of producer pressure remain independent.
-A consumer Pause suspends timer output. Resume rearms queued work for
-a live reader before any outward notification.
+On a borrowed normal stream, the shared shaper in
+`ww/net/traffic_shaper.c` accepts **one logical input per direction**
+at a time. Before returning with private work it arranges a refill or a
+[writer wake](../part2-lines-and-callbacks.mdx#producer-and-writer-turns)
+and calls `tunnelHoldInput()`. Later input waits in WW, including
+in-flight data delivered while the producer was already paused.
+The gate also covers a prepared grant that must retry. A smaller grant
+can split a prepared prefix again, leaving several pieces of the same
+delivery. The common FIFO lets the shaper reuse its extraction, charging
+and final drain logic for those pieces. Packets and datagrams can retain
+several separate deliveries and their routes.
 
-For both SpeedLimit and UserController, a timer or loop continuation
-checks the [closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission)
-on the shaper's own line before previewing credit. With no available
-credit, the wake could otherwise rearm without sending anything to WW.
-The dispatcher checks a writer or input-drained decision when it runs.
+SpeedLimit and UserController each include `net/traffic_shaper.h` in
+their structure header. Both register `uploadWritable` on
+`onRetryUpstream` and `downloadWritable` on `onRetryDownstream`.
+Each calls `trafficshaperWritable()` for its own queue. On normal
+lines the shaper checks current consumer pressure. Worker packet
+lines use packet Pause and Resume handlers. Each normal slot passes both
+directions to `trafficshaperProgress()` from `onProtocolProgress`.
+If reader loss and a pressure change coincide, process that direction
+once. A drain can close the line before the opposite direction runs.
+
+On a normal line, a timer or loop deferral enters
+through a [retained callback](../part2-lines-and-callbacks.mdx#deferred-completion)
+on the shaper's own line. WW checks the
+[closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission)
+before any credit preview, even if the wake could only rearm the timer.
 See `testExpiredTimer` in `speedlimit_splice_test.c`.
 
-Before a private write or producer release, check the selected next
-receiver and [return pressure](../part2-lines-and-callbacks.mdx#waiting-for-feedback).
-A silent block can outlast all runnable work. Register one
-`kTunnelDecisionWritable` wake on that direction. Recheck on entry. Once
-the private suffix has drained, unblock and wait for this slot's input
-to drain. A new retained suffix can block it again under the same Pause.
-Resume only the live producer after both holds and final feedback clear.
-Waiting on every queued upload could include an earlier hop that needs
-this Resume to proceed.
+Before taking a private piece or spending credit, check
+`tunnelWrite(t, line, upstream)`. If the first consumer closes
+its gate, preserve the cursor. On the writer's retry turn, check
+the handoff again even while the shaper holds its own input. The timer
+handles rate credit and pacing without polling for a handoff or a source
+release. When `tunnelRetryPending()` reports a
+[retry](../part2-lines-and-callbacks.mdx#resume-operation) in this direction,
+new credit cannot advance that cursor. Keep the opposite shaper eligible.
 
-For a normal stream, arm `kTunnelDecisionStreamReaderGone` while a local
+After the final handoff, check the first consumer again. Even a replayed
+immediate grant can close its gate. Keep or renew the hold in that case.
+Otherwise `tunnelReleaseInput()` lets WW [replay and release](../part2-lines-and-callbacks.mdx#release-and-admission)
+while honoring any pressure from the last write. Waiting for all uploads
+could include an earlier hop that needs this release. See `testBlockedFinalWrite`,
+`testReplayReblocks` and `testReleaseAcrossYield` in `speedlimit_splice_test.c`.
+
+For a normal stream, arm `tunnelNotifyReaderGone()` while a local
 hold can block the opposite write. A
 [departed reader](../part2-lines-and-callbacks.mdx#departed-reader)
 can leave Finish parked behind that write, with the next rate refill
-later than the closing deadline. Cancel the obsolete writer's timer and
-delivery wait, discard its candidate and FIFO, and release its reservations
-and fair turn. Consume later replies without taking credit. Use the usual
+later than the closing deadline. Cancel the obsolete writer's retry,
+timer and delivery wait, discard its candidate and FIFO, and release its
+reservations and fair turn. Consume later replies without taking credit. Use the usual
 input release so a separate hold still applies. An already submitted grant
 keeps its own settlement. This rule applies to SpeedLimit and managed
 UserController streams. Packet and datagram scheduling stays independent.
-After a worker yield the close wake can run before the last Pause
-withdrawal. Clear the received hold without restarting the writer.
+WW clears inherited pressure as soon as the edge seals. An already
+scheduled wake must leave the obsolete writer stopped.
 See `testSealedReply` and `testSealedReplyAtYield` in `speedlimit_splice_test.c` and
 `controllerSealedReply` in `authentication_sync_controller.c`.
 
@@ -143,21 +164,33 @@ Worker quiescence stops the timers and cleanup releases retained buffers.
 
 ## UserController shared user shaping {#usercontroller-shared-user-shaping}
 
-Bandwidth-enabled UserController explicitly controls its producers. For streams,
-its local queue hold and external consumer Pause are independent reasons: neither releases the other. Datagram backlog
-does not create a producer hold or send Pause/Resume solely for local shaping: UDP producers may otherwise discard
-arrivals before the controller's bounded queue fills. Datagram queue overflow drops the newly refused input; explicit
-external consumer Pause/Resume still applies and is propagated. The direction carrying queued
-upstream bytes controls the producer toward prev. Downstream bytes control the producer toward next.
-A consumer Pause suspends that direction's drain and removes its eligible
-fair turn. Resume establishes progress before notifying the producer.
-An independent notification can deliver queued feedback before returning.
-Anonymous traffic passes through unchanged. Unlimited managed traffic still
-requires [delivery accounting](#shared-credit). A retained FIFO has priority
-after a finite-to-unlimited transition. The controller borrows the line
-and records the payload mode at upstream Init. On a normal line, upstream
-payload counts as upload and downstream payload counts as download. The
-worker packet fixture exercises reverse startup separately.
+UserController borrows the line and selects the pressure policy at Init.
+On a normal line, upstream payload counts as upload and controls the
+producer toward prev. Downstream payload counts as download and controls
+the producer toward next. Worker packet lines use explicit callbacks.
+The packet fixture exercises reverse startup separately.
+
+On a normal stream, WW combines the shaper's local hold with current
+consumer pressure. Releasing either hold leaves the other intact.
+Anonymous, limited and unlimited streams all follow this rule.
+See `controllerRelayPressure` in `authentication_sync_controller.c`.
+
+Datagram backlog alone never pauses the producer. Otherwise UDP
+adapters could discard arrivals before the bounded FIFO fills.
+Overflow drops the newly refused input. Leave the existing FIFO's fair
+turn and wake unchanged. Publishing a transient hold on a failed append
+can mark the ticket ineligible without arranging a writer retry. If
+the hold clears in the same worker batch, the credit timer can then
+wait forever. Check consumer pressure before taking a pending datagram.
+While datagrams wait, watch the immediate
+output with `tunnelNotifyOutputSealed()`. A seal can precede Finish
+while opposite input waits. Drop private datagrams and release their
+costs and fair turn even if the credit timer has not fired.
+See `controllerDatagramPressureCases` and `controllerSealedDatagram`
+in `authentication_sync_controller.c`.
+
+Unlimited managed traffic still requires [delivery accounting](#shared-credit).
+A retained FIFO has priority after a finite-to-unlimited transition.
 
 Pass the actual participant and physical forwarding direction to
 `trafficshaperInit()` in `ww/net/traffic_shaper.c`. The user accounting
@@ -165,13 +198,17 @@ direction can differ on a reverse-started packet line. A positive delay
 arms a timer. A zero delay schedules one
 [owner-local continuation](../runtime/line-tasks.mdx#owner-local-deferral).
 The shaper owns the stable record and cancels it at cleanup.
+A parked writer relinquishes its fair turn. While a scheduled shaper
+owns an outstanding ticket, `tunnelNotifyPressure()` requests a
+[one-shot notification](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+to update eligibility before the next timer tick.
+`trafficshaperWritable()` restores fair eligibility on the writer's retry
+before the next credit preview.
 
 Apply the same [delivery and feedback checks](#speedlimit-independent-drains)
 before taking a queued item and before releasing the final local hold.
-A late consumer Pause can still be waiting behind the last burst.
-A blocked receiver keeps its queued data and yields its fair turn to
-other eligible lines. On unblock, rejoin the eligible queue before
-previewing credit. See `controllerBlockedOutput` in
+A handoff can change consumer pressure before the burst ends.
+See `controllerBlockedOutput` in
 `tests/unittests/tunnels/authentication/authentication_sync_controller.c`.
 
 ### Orderly close {#orderly-close}
@@ -185,7 +222,7 @@ suffix while the controller sees no pending input.
 1. Cancel scheduled work and discard output to the finished sender.
    The two directions share a budget. A final split can need this space.
 2. On the borrowed stream, submit the prepared prefix and then queued bytes
-   in FIFO order. Waive rate pacing, fair-turn waits and consumer Pause for
+   in FIFO order. Waive rate pacing, fair-turn waits and advisory pressure for
    this drain. Each slice carries at most 16 KiB and still needs the
    original user's [delivery grant](#shared-credit).
 3. Stop on receiver loss. A refused required slice or a quota crossing

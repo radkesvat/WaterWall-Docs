@@ -54,9 +54,9 @@ upstream `Init`. Each node initializes its own state before calling out.
 - **Data.** Application bytes can arrive before `Est`. `ObfuscatorClient`
   transforms the bytes and `TlsClient` encrypts them before `TcpConnector`
   sends them. On the way back, the same instances decode in reverse order.
-- **Pressure.** If the connector needs the listener to stop producing bytes,
-  it sends `Pause` downstream. A blocked writer at the opposite end sends
-  `Pause` upstream. Each receiver still needs bounds for work in progress.
+- **Pressure.** When the connector holds its upload input, the listener
+  can immediately see the hold, even through the two middle tunnels.
+  Downloads remain independent. Bound data already in flight.
 
 The first and last nodes in this example are **adapters**. The **middle
 tunnels** must work with any neighbors allowed by their topology contracts.
@@ -169,9 +169,61 @@ the corresponding fields.
 | Initialize | `fnInitU` | `fnInitD` (packet only) |
 | Transport established | `fnEstU` (packet only) | `fnEstD` |
 | Deliver bytes | `fnPayloadU` | `fnPayloadD` |
-| Request a pause | `fnPauseU` | `fnPauseD` |
-| Release pressure | `fnResumeU` | `fnResumeD` |
+| Request a pause (packet only) | `fnPacketPauseU` | `fnPacketPauseD` |
+| Release pressure (packet only) | `fnPacketResumeU` | `fnPacketResumeD` |
 | Close | `fnFinishU` | `fnFinishD` |
+
+### One read, two frames and a partial header {#one-read}
+
+Follow the bytes to choose [what the handler needs](./part2-lines-and-callbacks.mdx#flow-control-roles-and-admission).
+A transform forwards the input it just decoded. A generator checks
+`tunnelProduce()` before making new data. A writer checks `tunnelWrite()`
+before taking the next piece from its queue. WaterWall (WW) gives each
+tunnel on a normal line [one pending retry per data direction](./part2-lines-and-callbacks.mdx#resume-operation).
+Input release is independent.
+
+**Pressure is state on a normal line.** A receiver can stop fresh input
+and still write bytes it already owns. The worker updates the state toward
+the source without sending an event. Use the data direction for each
+[check and retry](./part2-lines-and-callbacks.mdx#producer-and-writer-turns).
+
+```text
+                  upstream data →
+TcpListener → Bgp4Server → SpeedLimit → DomainResolver → TcpConnector
+               ← upload pressure
+```
+
+TcpListener creates the normal line in `tunnels/TcpListener/common/helpers.c`.
+The other four instances borrow it. The connector's
+[private resolver](./runtime/topology.mdx#inserting-an-internal-helper-before-a-tunnel)
+has become transparent. Bgp4Server decodes uploads and frames replies.
+
+1. **One read delivers A, B and part of C's header.**
+   [Bgp4Server](./reference/buffer-containers.mdx#bgp-framing) forwards
+   both complete frames and keeps the partial header. It needs no progress
+   hook. [SpeedLimit](./protocols/limits.mdx#speedlimit-independent-drains)
+   lacks credit for A, so it keeps A, arms a refill timer and holds its
+   upload input. WW queues B there. The listener sees the hold after
+   handing off this read and requests a retry. Replies can still pass.
+2. **Credit returns while the next receiver is blocked.**
+   Suppose the connector holds its upload input, as in the endpoint
+   probe in `bgp4_flow_test.c`. SpeedLimit's timer starts the writer.
+   The shaper's `tunnelWrite(t, line, true)` sees the gate through the
+   resolver and returns Waiting. Another timer attempt would leave that
+   retry in charge. When the gate opens, WW calls the limiter's
+   `onRetryUpstream` once. The writer checks again and sends A
+   while its own input is still held.
+3. **Reopening the limiter's input lets B replay.** B can renew the hold
+   without restarting the listener. When B drains and no hold remains,
+   the listener's own retry rechecks the handoff and can restore
+   [read interest](./protocols/adapters.mdx#transport-pressure).
+   The next read completes C.
+
+Waiting for all queued uploads before writing A would strand B.
+Waiting for the decoder to empty before resuming the listener would
+strand C. If EOF arrives first, the decoder
+[fails a truncated frame](./part2-lines-and-callbacks.mdx#managed-close).
+See [the BGP trace and socket tests](./reference/specialized-validation.mdx#framing-and-pressure).
 
 ### Which forwarding function do I call? {#which-forwarding-function-do-i-call}
 
@@ -216,8 +268,8 @@ the destination worker can run Init before the source callback returns.
 
 On a normal line, the dispatcher protects the current handler's slot
 while it forwards. A receiver can [block Payload](./part2-lines-and-callbacks.mdx#blocking-payload)
-until it is ready. By default runnable and held events in both directions
-share [one 8 MiB storage budget](./part2-lines-and-callbacks.mdx#busy-input-admission).
+until it is ready. Both directions share the line's
+[separate Payload and control allowances](./part2-lines-and-callbacks.mdx#busy-input-admission).
 A tunnel accounts separately for storage it retains after entry.
 Queued work waits for the [whole event callback](./part2-lines-and-callbacks.mdx#callback-boundary).
 A direct caller outside a protected operation can see the line close
@@ -276,10 +328,9 @@ ordering, cancellation and rollback.
 
 - Submit [valid startup bytes](./part2-lines-and-callbacks.mdx#startup-without-est)
   after a live next `Init` as flow control permits. A route may depend on them.
-- Forward repeated `Pause` and `Resume` transparently unless you originate a
-  hold. Combine local and received pressure per line and producer direction.
-  Preserve FIFO, protocol readiness and the
-  [limits of each role](./part2-lines-and-callbacks.mdx#flow-control-roles-and-admission).
+- Let WW propagate pressure. Choose [input holds, producer
+  checks or writer checks](./part2-lines-and-callbacks.mdx#flow-control-roles-and-admission)
+  per operation. Keep protocol credit, ordering and private storage bounded.
 - Respect `required_padding_left` and check actual headroom before prepending.
   A splice body can live in a private pipe. Use [Part 3](./part3-buffers-and-padding.mdx)
   to distinguish logical length from accessible bytes.
@@ -339,7 +390,9 @@ body bytes. Downstream `Finish` uses the default handler. The
 clean `Finish` in the incoming direction. On normal close or Abort, it calls
 `onLineCleanup` once to release the frame reader and clear the slot.
 
-The constructor leaves `Pause` and `Resume` at their forwarding defaults.
+A plain transform needs no retry registration. The worker maintains
+[pressure state](./part2-lines-and-callbacks.mdx#flow-control-roles-and-admission)
+along the selected path.
 `packettunnelCreate()` also forwards packet lifecycle events both ways
 and requires payload overrides. Adapter constructors reject disabled edge
 callbacks. See [Part 5](./part5-tunnel-anatomy.mdx#callback-overrides) for
@@ -354,6 +407,7 @@ applicable contract. Paths are relative to the WaterWall source repository.
 | --- | --- |
 | Topology and chain membership | `ww/managers/node_manager.c`, `ww/net/topology.h`, `ww/net/topology.c` |
 | Dispatch and lifetime | `ww/net/tunnel.h`, `ww/net/tunnel_dispatch.c`, `ww/net/tunnel.c`, `ww/net/line.h`, `ww/net/line.c` |
+| Input holds and progress | `ww/net/tunnel_flow.h`, `ww/net/tunnel_flow.c` and the [optional headers](./part5-tunnel-anatomy.mdx#flow-headers) |
 | Chain finalization and packet defaults | `ww/net/chain.h`, `ww/net/chain.c`, `ww/net/packet_tunnel.h`, `ww/net/packet_tunnel.c` |
 | Buffer geometry and pools | `ww/bufio/shiftbuffer.h`, `ww/bufio/shiftbuffer.c`, `ww/bufio/buffer_pool.h`, `ww/bufio/buffer_pool.c` |
 | Node metadata | `ww/objects/node.h` |
@@ -383,9 +437,10 @@ For a normal line, start with what the handler needs to do after a send.
 | What the node does | Where to start |
 | --- | --- |
 | Forward a payload and return | Use the [directional helpers](./part2-lines-and-callbacks.mdx#dispatch-through-helpers) in `ww/net/tunnel.h`. The receiver can run inline or later. |
-| Decode one input into many outputs | Count work in the decoder. Check the [destination backlog](./part2-lines-and-callbacks.mdx#busy-input-admission) with `ww/net/tunnel_admission.h`. |
-| Wait for a handshake or slow a producer | Use `ww/net/tunnel_startup.h` for [upstream startup waits](./part2-lines-and-callbacks.mdx#blocking-payload). Send [pressure notifications](./part2-lines-and-callbacks.mdx#flow-control-roles-and-admission) with `ww/net/tunnel_pressure.h`. |
-| Continue after delivery on another line | Identify [both owners](./part2-lines-and-callbacks.mdx#who-may-destroy-a-line). Use a [linked wait](./part2-lines-and-callbacks.mdx#waiting-for-feedback) in `ww/net/tunnel_feedback.h` and recheck the association when it runs. |
+| Decode one input into many outputs | Finish the [admitted batch](./part2-lines-and-callbacks.mdx#completing-an-admitted-input-batch). A parser feeding another line can need a [destination capacity check](./part2-lines-and-callbacks.mdx#busy-input-admission). |
+| Wait for a handshake or slow a producer | Use `ww/net/tunnel_startup.h` for startup and [hold the input](./part2-lines-and-callbacks.mdx#release-and-admission) for ordinary backpressure. |
+| Produce more data or drain a private suffix | Check [producer or writer permission](./part2-lines-and-callbacks.mdx#producer-and-writer-turns) before taking the next piece. |
+| Continue after delivery on another line | Identify [both owners](./part2-lines-and-callbacks.mdx#who-may-destroy-a-line). Request [progress on the destination](./part2-lines-and-callbacks.mdx#waiting-for-feedback) through `ww/net/tunnel_progress.h` and recheck the association before continuing. |
 
 | Task | Contract and entry points |
 | --- | --- |

@@ -92,9 +92,9 @@ handler takes ownership of the buffer, including on refusal.
 | Attach endpoint operations and configure Credit Mux | Each node's `common/line_state.c` |
 | Manage line state, index CIDs and track local producer holds | `MuxCommon/src/mux_line.c` |
 | Decode carrier input, bind Reactive receive budgets and observe pressure | `MuxCommon/src/reactive/receive.c` and `retention.c` |
-| Park and replay ordered deliveries on a normal line | `tunnel_queue.c`, `tunnel_dispatch.c` and `tunnel_decision.c` in `ww/net/` |
+| Park and replay ordered deliveries on a normal line | `tunnel_queue.c`, `tunnel_dispatch.c` and `tunnel_progress.c` in `ww/net/` |
 | Check Reactive writer readiness and schedule turns | `MuxCommon/src/reactive/writer.c` and `encode.c` |
-| Submit Reactive Mux Data and controls, drain parent output | `MuxCommon/src/reactive/output.c` |
+| Bind carrier output, submit Reactive Mux Data and controls, and release writers | `MuxCommon/src/reactive/output.c` |
 | Manage associations, detached queues and teardown | Each node's `common/helpers.c`, `common/line_state.c` and `instance/stop.c` |
 | Schedule probes and reply deadlines | `tunnels/MuxClient/downstream/est.c` and `tunnels/MuxClient/common/keepalive.c` |
 
@@ -153,10 +153,9 @@ map. A borrowed line can already have charged work. Use
 all its work intact. Unwind provisional ownership and abort an unstarted
 stream if required bytes would be lost. Never displace a sibling.
 
-Install any inherited [writer gate](#producer-holds) on the opposite
-direction before sending downstream Est. Submit any inherited Pause
-immediately after Est. An optimistic read can arrive before Pause, so
-keep the gate while throttled. The first client Data commits Open on
+Apply any inherited [writer hold](#producer-holds) on upstream input
+before submitting downstream Est. This gates a write from Est and any
+already-read bytes from the source. The first client Data commits Open on
 its first frame. See
 `caseInitClosesInventoriedParent` in `muxclient_capacity_dispatch_test.c`
 for carrier loss during startup.
@@ -167,10 +166,10 @@ up to its local slot limit during startup. When the peer offers fewer
 slots, reject excess unopened children from the tail. Abort any whose
 accepted stream data cannot be sent.
 
-Pause pending producers during Credit Mux startup. A child with an observed UDP
+Hold pending producers during Credit Mux startup. A child with an observed UDP
 source gets one bounded staging opportunity first. UdpListener creates the
-line while processing its first datagram and drops that datagram if Pause
-arrives during Init. UdpOverTcpClient preserves the ingress observation and
+line while processing its first datagram and drops that datagram if it
+observes a hold after Init. UdpOverTcpClient preserves the ingress observation and
 supplies a framed stream, including two bytes for an empty datagram. Apply
 the startup hold as soon as the first payload enters staging. The carrier
 still waits for the preface. Both splice modes of the UDP boundary probe
@@ -222,15 +221,15 @@ Payload and Finish in that order at the service.
 
 | Service action | Reactive Mux result |
 | --- | --- |
-| Pause during Init | Data and Finish can both enter. Pause asks the producer to slow down. |
+| Advisory hold during Init | Data and Finish can both enter. Only the producer sees the hold. |
 | Block during Init | WW parks Data and the following Finish until the service unblocks its own input. |
 | Block after taking the last byte | An empty gate admits Finish. A service still flushing output can defer Finish under the same deadline. |
 | Abort, lost required input or expiry | Cancel the remaining work, settle charges and clean up without reporting successful Finish. |
 
 Credit Mux uses its own [packed storage](#packed-receive-queues) and
-[terminal decisions](#session-close). A Pause during Init can hold the
-first handoff until Resume. A second Pause during the last handoff can
-require a second Resume before Finish. Keep both cases in
+[terminal decisions](#session-close). An active hold during Init can delay
+the first handoff until release. A new hold during the last handoff can
+delay Finish until the destination becomes writable again. Keep both cases in
 `caseOpenDataClose` in `muxserver_admission_reentrancy_test.c`.
 
 ## Wire format {#wire-format}
@@ -261,9 +260,9 @@ An empty datagram then travels as two bytes (`00 00`) in the child stream.
 
 With `"flow-control": "credit"` at both ends, the client sends a 24-byte
 preface behind carrier Init as soon as the carrier is writable. Waiting for Est
-or the first child payload could stall startup. A Pause from Init can reach
-the client after it submits the preface. Keep staged Data behind that Pause
-until Resume, as in `nestedStartupAndClose` in `mux_credit_pair_test.c`.
+or the first child payload could stall startup. Init can hold the carrier
+after the client submits the preface. Keep staged Data behind that hold
+until the carrier becomes writable, as in `nestedStartupAndClose` in `mux_credit_pair_test.c`.
 The server validates the preface and replies with its own before any other
 output. The decoder accepts a fragmented preface and preserves any
 following frames. Keep probes and
@@ -329,24 +328,28 @@ Charge the full declared body once when the header completes. Keep
 `published <= released <= arrived <= declared`. A partial decode or a queued
 byte cannot advance the released prefix. Publish parser state before calling
 out. Track the handed-off byte count separately until that child's earlier
-dispatch and pressure have settled. A quiet worker can still have Payload
-blocked at a receiver. `tunnelAfterPayload()` waits for delivery toward the
+delivery has settled. A quiet worker can still have Payload
+blocked at a receiver. `tunnelNotifyDelivery()` waits for delivery toward the
 child and runnable feedback without delaying siblings or reverse traffic.
-The session cancels its wait before detaching. A delayed handoff cannot
-earn credit for a later queued suffix. If the sink departs, retire the discarded prefix
+`muxCreditChildProgress()` checks delivery, pressure and reader departure
+independently when they arrive together. The session cancels those notifications
+before detaching. A delayed handoff cannot earn credit for a later queued suffix.
+If the sink departs, retire the discarded prefix
 once. Publish Release before submitting it on the carrier. Hold progress
-while the destination is paused. Resume must flush earned
+while the destination is paused. A return to writable must flush earned
 progress even if the application never writes again. FlowResume restores
 permission only. Release restores credit only.
 
 An [ordered read EOF](../part2-lines-and-callbacks.mdx#departed-reader)
-can seal the child edge while a previously accepted byte is still parked
-at the endpoint. Send a matching FlowResume so the peer can read the ACK
-needed for the last write. Keep the parked byte charged until its own
-handoff settles. If a local Resume already ran while delivery was blocked,
-the dispatcher has no Pause left to withdraw at EOF. In that case
-`canResume()` in `credit/parent.c` also waits for the child edge to seal.
-See `orderedReaderClose()` in `mux_credit_pair_test.c` for both roles.
+can leave a previously accepted byte parked at the endpoint. Send a matching
+FlowResume so the peer can read the ACK needed for the last write. Keep the
+parked byte charged until its own handoff settles. A transparent hop or
+declared stream relay can keep Mux's edge open after the reader leaves.
+The relay may still hold its input, or pressure may have cleared before EOF.
+Neither case gives Mux a new pressure change. While a FlowPause is outstanding,
+use `tunnelNotifyReaderGone()` and check `tunnelStreamReaderGone()` in `canResume()`
+in `credit/parent.c`. See `orderedReaderClose()` in `mux_credit_pair_test.c`
+for both roles, directly and through a relay.
 
 The bound assumes cooperating peers and independently bounded destinations,
 such as the [WIO write queue on each TCP socket](./adapters.mdx#tcp-adapter-write-accounting).
@@ -372,7 +375,7 @@ Measure progress against one cumulative offset per session.
    at least half that window.
 2. Require evidence of demand. The sender must fill W. At the matching
    Release it must either have data still staged or have admitted more Data
-   since filling W. A late payload queued after a local producer Pause counts.
+   since filling W. A late payload queued after a local producer hold counts.
    An exact fit at the end of a burst cannot trigger growth alone.
 3. When an advancing Release reaches or passes the checkpoint within
    1,000 ms, double W up to H if demand was present. Clear the checkpoint
@@ -382,7 +385,7 @@ Measure progress against one cumulative offset per session.
 4. Each transition to peer FlowPause cancels the sample. Every second such
    transition halves W, down to its initial value. A timely round meeting
    the growth criteria clears the stall count even at H. Ignore repeated
-   Pause while already paused and exclude transport pressure from this count.
+   FlowPause while already paused and exclude transport pressure from this count.
 5. Once Release covers all committed bytes, start measuring idle time.
    On the next nonempty child payload with no staged bytes and no debt,
    reset W and its sample state if at least 30 seconds have passed.
@@ -404,8 +407,12 @@ outstanding debt and queue charge separately when evaluating stalls.
 ### Sending and feedback {#sending-and-feedback}
 
 `muxCreditPump()` orders carrier handoffs. Check W before each Data admission and
-keep bulk work unencoded during transport Pause. Pending bytes stay on the CID so a
+keep bulk work unencoded while the carrier is held. Pending bytes stay on the CID so a
 credit-starved stream cannot block siblings in a common output queue.
+Both wire modes read the carrier's current consumer level with
+`tunnelConsumerPaused()`, upstream on MuxClient and downstream on
+MuxServer. Keep the pending writer's identity and the wire credit ledger
+on the parent. A change to the carrier level alone cannot settle either.
 
 1. Keep Open lazy. The client must be able to send the entire first nonempty
    frame, up to 1 MiB, with Open. Otherwise the server's initial idle timer
@@ -422,8 +429,8 @@ credit-starved stream cannot block siblings in a common output queue.
    terminal state are independent reasons to hold production.
 4. Coalesce each CID's released offset. Schedule feedback at 256 KiB or
    after 1 ms, whichever comes first. One deadline timer per node and worker
-   covers the next release, startup or close deadline. Transport Pause can
-   delay handoff. On Resume, serve pending controls before new bulk data.
+   covers the next release, startup or close deadline. A carrier hold can
+   delay handoff. When it clears, serve pending controls before new bulk data.
    Control frames use no Data credit.
 
 In `MuxCommon/src/credit/clock.c`, the worker keeps parents ordered by
@@ -441,15 +448,22 @@ control can pause a child whose last Data already went through. On a
 carrier stall, revisit that writer and the children waiting to send on
 `kTransport`. A writer with a runnable handoff can accept more data
 within its limits. A due Release can therefore go first without stopping
-a fresh producer. Wait for delivery and return pressure before the next
-carrier write. Continue processing incoming frames.
+a fresh producer. Wait for delivery and recheck carrier pressure before the next
+write. Continue processing incoming frames.
 
 Credit Mux uses `muxWaitForOutput()` with
-[`kTunnelDecisionDeliveryOrParked`](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
-to notice a silent block after submission. Once parked, wait for delivery
-to avoid polling a closed gate. A writer can arrive after Unblock and
-before the old wake runs. Refresh the wait then so a second block is
-observable. If only a return pressure signal is pending, wait for it.
+[`tunnelNotifyDeliveryOrParked()`](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+to notice a block after its one carrier handoff. Once parked, switch to
+`tunnelNotifyDelivery()` to avoid polling a closed gate. A writer can
+arrive after the gate opens and before the old wake runs. Refresh the
+wait then so a second block is observable. With no handoff pending,
+`tunnelNotifyWritable()` waits for the next receiver to accept output
+and consumer pressure to clear.
+Check the remaining work at the end of each pump. An incoming frame
+can run the pump before a scheduled writer. If that pump sends the
+last Done, cancel the obsolete wait even if the carrier takes a new
+hold. Otherwise an empty parent can miss its idle retirement check.
+See `testFinalWriteBeforeWake()` in `muxcommon_credit_parent_test.c`.
 
 Each nonempty child callback must fit the staging budget. Bound staging by
 charge at 8 MiB per CID and 64 MiB per parent, further limited by the write
@@ -463,18 +477,18 @@ For a writer with unsent data, `writerHeld()` applies staging pressure
 when the child's charge reaches 4 MiB or the shared charge reaches half
 the effective parent staging limit. A small queued write alone leaves
 production open. Keep an existing hold through the writer's final handoff.
-An idle sibling can still use its own credit. The encoded FIFO
+An idle sibling can still use its own credit. The outgoing queue
 [watermarks](#output-watermarks) apply to Reactive Mux only.
 
 The pump alternates input and ready work. A CID waiting for shared credit,
-its own Release, peer Resume or transport Resume runs again when its
+its own Release, peer FlowResume or carrier availability runs again when its
 condition changes. Reentrant carrier input joins the stream. After 256
 steps or 2 MiB of handoffs, `wloopDefer()` schedules another turn on the
 same worker. Keep the session map and pending work in the parent inventory
 until destruction.
 
 Check the carrier at pump entry and each attached child when the pump
-visits its CID. A carrier Resume can run before that child's queued Finish
+visits its CID. A carrier wake can run before that child's queued Finish
 even after the [child deadline](../part2-lines-and-callbacks.mdx#deadline-admission).
 At expiry, cancel uncommitted Data and use the CID's existing
 [failure path](#session-close). Keep siblings running. After orderly
@@ -545,7 +559,7 @@ After a local Finish, a session still draining output must release any
 FlowPause it sent and report discarded input. Otherwise two paused peers
 can each wait for the other to resume before sending Close. On a peer Close,
 an empty queue alone is insufficient if the destination paused during the
-last handoff. Wait for Resume or the closing deadline before finishing it.
+last handoff. Wait for release or the closing deadline before finishing it.
 
 Keep a CID unique for this parent. Reusing capacity for a new Open must
 preserve the previous Done's position in ordered output. Selection and
@@ -568,7 +582,7 @@ the parser itself.
 
 **WW owns every queued Reactive Mux delivery.** Submit a decoded chunk
 once, even with Init pending, older delivery outstanding or a destination
-Pause in effect. Cross-line submissions queue. WW orders the new record
+hold in effect. Cross-line submissions queue. WW orders the new record
 and every subsequent forward on the child's exact line. A receiver blocks
 only its own input and reopens it without waiting for Mux or a wire
 FlowResume. A blocked child leaves sibling traffic, carrier controls and
@@ -596,10 +610,10 @@ flowchart TD
 | --- | --- |
 | Empty carrier buffer | Recycle it. |
 | Zero-length Data | Consume the header without a callback, idle refresh or first-frame transition. |
-| Missing, closing or failed CID, or a [sealed reader edge](#destination-flow) | Discard the remaining declared Data body in order before parsing the next frame. |
+| Missing, closing or failed CID, or a [departed reader](#destination-flow) | Discard the remaining declared Data body in order before parsing the next frame. |
 | First nonempty Data on MuxServer | Keep the entire body together. Submit one Payload so a credential-bearing first request reaches VlessServer or TrojanServer intact. |
 | Later service Data or MuxClient Data | A writable destination can receive available prefixes. Behind a gate, retain an incomplete remainder in assembly to avoid allocating a delivery per tiny read. |
-| Completed remainder | Submit once even if still blocked. A complete decoded frame cannot wait in assembly for Resume. |
+| Completed remainder | Submit once even if still blocked. A complete decoded frame cannot wait in assembly for a release. |
 
 When a gate opens first, revisit the available partial body without another
 socket read. The WW observer schedules the parser on its owner worker.
@@ -607,18 +621,25 @@ A wake while the parser runs leaves progress to that active turn. The
 first-frame rule still applies. Nonempty service input counts as idle
 activity even while waiting in assembly. Record how much of a retained
 prefix has already earned that refresh. Revisiting or delivering the same
-bytes after Unblock cannot extend the deadline. The two
+bytes after the gate opens cannot extend the deadline. The two
 `casePartialBodyIdle` paths in `muxserver_idle_lifecycle_test.c` cover
 both the first frame and a later streaming prefix. On service idle expiry,
 `muxReactiveHasPendingData()` also catches a declared Data body awaiting
 a suffix with zero queued bytes. Abort that service and discard the suffix
-in order. Carrier loss uses the same check before detaching the bindings.
+in order. On forced carrier loss, check whether the [reader has left](#destination-flow)
+before treating an incomplete frame as lost data. For example, the reader
+can close after the next header arrives and before any of its body arrives.
+The missing body is now obsolete. Aborting that child would cancel the
+earlier write still draining at the endpoint. See `caseSerialReaderEOF()`
+in `mux_multihop_cases.h`.
 
 A Reactive parser turn finishes the operation that reaches **64 operations
 or 4 MiB of buffer charge**. Count controls, discards and empty frames.
-Keep immediately decodable work on a worker continuation, with a short
-local input gate so later carrier reads cannot overtake the suffix.
-Incomplete input waits for more bytes or a relevant gate change.
+When decodable work remains, schedule a worker continuation and hold carrier
+input with `tunnelHoldInput()` until the parser catches up. The continuation
+runs independently of carrier reads. A blocked child or an incomplete frame
+must leave carrier input open so that the next read can complete this frame
+or deliver another CID's traffic.
 Enforce the logical incomplete-input limit after consuming ready bytes
 and complete controls. A coalesced read can exceed one maximum frame.
 
@@ -650,9 +671,10 @@ Consider an eight-byte header split after its first three bytes.
 
 | Resource | Lifetime |
 | --- | --- |
-| Parent stream, eight-byte cache, child index and outgoing FIFO | Parent initialization through cleanup |
+| Parent stream, eight-byte cache and child index | Parent initialization through cleanup |
+| Reactive carrier output binding | One binding on the carrier's outgoing direction. WW owns queued frames and releases the binding after the last participant leaves. |
 | Reactive receive group and directional bindings | One group per carrier. A binding can survive its CID, Mux slot and carrier. Keep its owner and accounting until WW releases it. |
-| Reactive capacity waiter | One entry per measured batch waiting for room or a direct turn, including a deferred empty pair. WW keeps any original Payload. A high-water hold alone needs no capacity entry. |
+| Reactive capacity waiter | One entry per measured batch waiting for room or an earlier writer, including a deferred empty pair. WW keeps any original Payload. A high-water hold alone needs no capacity entry. |
 | Credit receive blocks and wire session | See [packed storage](#packed-receive-queues) and [session close](#session-close). |
 | Ordinary buffer or splice wrapper | Worker pool checkout through transfer, recycle or physical destruction by pool policy |
 | Private pipe pair | Leased exclusively with a wrapper under shared inventory ceilings. Recycle returns the lease. Healthy pipes close at inventory teardown. |
@@ -675,8 +697,9 @@ with the final padding. An explicit setting can make a combination infeasible.
 Reject that combination at startup. The profile does not change the 16 KiB
 allowance, the frame limit or the wire format.
 
-Mux uses `sbufGetQueueCharge()` for each retained buffer. For a queued Reactive child event, WW adds `tunnelQueuedEventSize()`
-and any route metadata. Controls also cost one event. Use
+Mux uses `sbufGetQueueCharge()` for each retained buffer. For a queued
+Reactive child or carrier Payload, WW adds `tunnelQueuedEventSize()` and
+any saved route, including owned names. Even an empty Payload has a charge. Use
 `sbufTryComputeQueueCharge()` for a proposed packed block capacity.
 Check for overflow when adding the carrier stream charge to the total
 for attached child queues, even with no receive limit.
@@ -698,12 +721,12 @@ that buffer waits in WW.
 | Frame payload | 1 MiB | Inclusive wire maximum, independent of pool and pipe geometry. |
 | Retained incomplete input | 1 MiB + 8 bytes | Received logical bytes including the cached header. A larger remainder closes the parent after ready input drains. |
 | `max-children` | 128–10,000 slots | Per parent. Closing Credit Mux sessions occupy slots until both Done obligations complete. |
-| `child-buffer-limit` | 4–128 MiB charge | Inclusive ceiling for one Reactive receive direction across all hops. Credit Mux uses strict packed limits. |
+| `child-buffer-limit` | 4–128 MiB charge | Inclusive Payload ceiling for one Reactive receive direction across all hops. Credit Mux uses strict packed limits. |
 | `child-buffer-resume-threshold` | 512 KiB payload | Use [wire pressure](#destination-flow) on queued logical bytes. Zero in Reactive Mux disables the byte trigger and requires no queued Payload for release. |
-| `parent-buffer-limit` | 8–512 MiB charge | Assembly plus bound directions on one parent. See [Reactive admission](#receive-pressure) and [Credit Mux sizing](#packed-receive-queues). |
+| `parent-buffer-limit` | 8–512 MiB charge | Assembly plus bound Payload charges on one parent. See [Reactive admission](#receive-pressure) and [Credit Mux sizing](#packed-receive-queues). |
 | `parent-write-buffer-pause-threshold` | 1–4 MiB charge | Close Reactive Mux Data admission and [hold participating producers](#producer-holds). |
-| `parent-write-buffer-resume-threshold` | 256 KiB–2 MiB charge | Release Reactive Mux FIFO holds at or below it while transport is writable. |
-| `parent-write-buffer-limit` | 4–512 MiB charge | Reactive Mux accepts exact fits and parks temporary shortages. See [required controls and impossible batches](#batch-publication). Credit Mux uses this limit for [staging and encoding](#sending-and-feedback). |
+| `parent-write-buffer-resume-threshold` | 256 KiB–2 MiB charge | Release Reactive Mux producer holds at or below it while transport is writable. |
+| `parent-write-buffer-limit` | 4–512 MiB charge | One ceiling across all queued hops in the outgoing Reactive carrier direction. Exact fits pass. Temporary shortages park the child input. See [required controls and impossible batches](#batch-publication). Credit Mux uses this limit for [staging and encoding](#sending-and-feedback). |
 | [`memory-budget`](#node-memory-budget) | Disabled | Total reserved buffer capacity across all workers of one node. An exact fit admits the parent. |
 | `detached-buffer-limit` | 2–256 MiB charge | Per instance and worker. Reaching it rejects the newly blocked detached child. L2 defaults to 256 MiB. |
 | `detached-child-limit` | 4,096–12,000 children | Same scope and rejection rule for blocked children. L2 defaults to 12,000. |
@@ -729,9 +752,18 @@ When `memory-budget` is set, each MuxClient or MuxServer instance uses
 one [atomic counter](../runtime/workers.mdx#shared-atomic-state) across its workers.
 `MuxCommon/src/mux_memory.c` handles reservations and detached queue charges.
 Keep the queues and their [buffer budgets](../reference/buffer-budgets.mdx#shared-limits)
-on their owner workers. The counter tracks reserved buffer capacity. It excludes
-transient callback and encoding work, pool caches and other nodes. WW event
-metadata already included in a bound direction remains charged.
+on their owner workers. The counter tracks reserved buffer capacity. Size
+process memory separately for transient callback and encoding work, pool
+caches, socket queues, other nodes and WW queues outside the bound direction.
+
+Each child or carrier line has **one [64 KiB control allowance](../part2-lines-and-callbacks.mdx#busy-input-admission)**
+shared across both directions. Queued Init, Est, Finish and
+slot transitions draw on that allowance alone, outside the Reactive child,
+parent, detached and node budgets. At 10,000 simultaneously saturated child
+lines, allow up to **625 MiB** of additional control storage. WW allocates
+these records on demand. A Mux wire frame, including Open, Close, FlowPause,
+FlowResume or a Credit Mux Release, still uses the protocol output budget
+and counts as Payload when queued on a carrier.
 
 Reserve the effective `parent-buffer-limit + parent-write-buffer-limit` in
 one operation before opening or accepting a parent. Reject settings that
@@ -739,7 +771,11 @@ cannot cover one complete reservation. Reserve capacity before advertising
 the [Credit Mux offer](#credit-controlled-parent) so that concurrent parent
 starts cannot promise the same bytes twice. Allocate buffers on demand.
 Child queues share the receive allowance. Credit staging and encoding share
-the write allowance.
+the write allowance. Reactive Mux assigns the whole write reservation to
+the [carrier output binding](#mux-outgoing-parent-queues). It remains in
+force even if the Mux slot leaves first or that direction temporarily
+empties. A later hop can still queue output. Only `releaseOutput()` returns
+this capacity, when WW calls `dispatchReleaseBindings()` on the carrier.
 
 - If reservation fails, MuxClient skips that fixed slot and can select an
   eligible parent on the same worker. In any mode, finish the incoming
@@ -749,9 +785,9 @@ the write allowance.
   callback destroys its parent during `muxCreditPump()`, the independent
   credit record still owns staged output until the pump unwinds.
 - On [parent loss](#parent-loss), transfer the charge of each surviving
-  direction or packed queue out of the reservation. Release unused receive
-  capacity after discarding assembly and before scheduling new charged
-  close records. Keep output covered until its owner releases it.
+  child receive direction or packed queue out of the reservation. Release unused receive
+  capacity once after discarding assembly. Keep output covered until
+  its owner releases it.
   Moving bindings alone frees no node capacity. Charge writable and blocked
   work even when [detached limits](#detached-queues) are disabled. Return
   each charge once on cancellation or before entry.
@@ -764,15 +800,17 @@ to [drain](#shutdown).
 
 A Reactive binding replaces the child's ordinary allowance in one direction.
 MuxClient binds downstream toward the application. MuxServer binds upstream
-toward the service. The opposite direction retains its own binding. Carrier
-WW queues also keep theirs. At L2 a 128 MiB child ceiling shares a 512 MiB
-receive budget with siblings and assembly. A smaller override can be below
-the normal line's 8 MiB default. The ceiling applies to all queued hops in
-that direction, including controls and deliveries produced by another tunnel.
+toward the service. The opposite direction retains its own binding. The
+carrier has a separate [write budget](#mux-outgoing-parent-queues).
+At L2 a 128 MiB child ceiling shares a 512 MiB
+receive budget with siblings and assembly. Apply the configured ceiling
+as supplied. It replaces the line's default Payload limit for that direction
+and can raise the total above 8 MiB. Count Payloads at all queued hops in
+that direction, including those produced by another tunnel.
 
 ```text
 parent receive usage = retained assembly charge
-                     + sum of all still-bound direction charges
+                     + sum of all still-bound directional Payload charges
 ```
 
 Maintain this identity whenever the parser yields or waits. At the start of
@@ -785,18 +823,20 @@ charge. Missing bytes cost nothing. Before leaving the parser, settle
 strict saving. A partial body and ready bytes deferred to another turn
 both contribute.
 
-WW admits each event against the directional ceiling and parent budget
-together. An **exact fit succeeds**. One more charged event, including
-Finish, can fail. Refusal aborts the stream **receiving this event**.
+WW admits each Payload against the directional ceiling and parent budget
+together. An **exact fit succeeds**. The next queued Payload can fail while
+an ordered Finish still fits in the line's control allowance. Exhausting
+either allowance aborts the stream **receiving this event**.
 Ignore subsequent Data for the failed CID immediately. Keep earlier records
 charged until WW cancels them. A sibling can fail its own later admission
 while those records still consume space. Never evict another child, retry
 a refused buffer or scan the CID list to find room.
 
 For example, two blocked children hold 6 MiB and 1 MiB against an 8 MiB
-parent budget, with no assembly. A third child can accept a record costing
-exactly 1 MiB. A record one byte larger aborts that third child, even if
-it previously held nothing. In both cases the 6 MiB sibling keeps its data.
+parent budget, with no assembly. A third child with sufficient headroom can
+accept a Payload costing exactly 1 MiB. Two queued Est records leave usage at 8 MiB.
+A local pressure change consumes no control storage. A Payload one byte larger would instead abort that third
+child, even if it previously held nothing. The 6 MiB sibling keeps its data.
 
 If a known child's incomplete Data cannot fit after compaction, abort that
 child and skip the remaining body to recover frame alignment. Invalid
@@ -811,14 +851,31 @@ space as described in [packed receive sizing](#packed-receive-queues).
 
 ## Outgoing parent queues {#mux-outgoing-parent-queues}
 
-The client advertises 16 bytes of left padding for Open and Data. The server
+Reactive Mux uses WW's [ordered delivery](../part2-lines-and-callbacks.mdx#directional-dispatch)
+for all queued carrier output. `muxReactiveBindOutput()` sets the
+`parent-write-buffer-limit` on the **upstream** direction of MuxClient's
+owned parent or the **downstream** direction of MuxServer's borrowed carrier.
+It replaces that direction's ordinary 8 MiB Payload allowance, even for
+smaller limits. The other direction retains its own allowance. Refuse to
+start the parent if another owner already bound this direction or if its
+existing charge cannot transfer. Credit Mux uses [staging and a single
+carrier handoff](#sending-and-feedback).
+
+Every queued hop in the bound direction shares this ceiling, including
+output from other tunnels. For example, a queued Data record leaves WW
+before the next tunnel processes it. If that tunnel queues an expanded
+buffer, WW charges the new record against the same ceiling. A later
+enqueue that exceeds the limit aborts the carrier even when the original
+Mux batch fit. A socket's [private output](./adapters.mdx#tcp-adapter-write-accounting)
+has separate accounting.
+
+MuxClient advertises 16 bytes of left padding for Open and Data. MuxServer
 advertises eight for Data. Both support ordinary and splice input. The
-following batch rules apply to Reactive Mux. Credit Mux checks
-[credit for each Data admission](#credit-before-data).
+following batch rules apply to Reactive Mux.
 
 | Child input | Encoder behavior |
 | --- | --- |
-| Zero through 1 MiB inclusive | Check the advertised header allowance and actual headroom. Restore short headroom before prepending. Zero emits one empty Data frame. A fitting buffer can go directly to a writable carrier when ordering permits. |
+| Zero through 1 MiB inclusive | Check the advertised header allowance and actual headroom. Restore short headroom before prepending. Zero emits one empty Data frame. Measure the whole allocation even on an idle carrier. |
 | Larger ordinary or splice delivery | Admit an ordered batch with one independently owned buffer per Data frame. Include the resident prefix in the length. A full 1 MiB pipe plus a prefix requires splitting. |
 
 ### Publish a complete batch {#batch-publication}
@@ -834,52 +891,60 @@ Honor independent pressure first. In `reactive/encode.c`,
 `muxMeasureEncoding()` borrows the original input. Use the same geometry
 for readiness and encoding.
 
-- Include every header, Open once if owed, padding, the last partial
-  buffer, total storage charge and required FIFO slots. Check the
-  encoded length against `uint32_t`.
-- A single frame with sufficient headroom retains its original charge.
-  For short headroom measure the replacement, including ordinary
-  fallback. A writable, idle carrier with no older handoff or queued
-  output can take a single frame directly even if its allocation
-  exceeds the FIFO limit.
-- A split batch must fit as a unit even on an idle carrier. Cover the
-  ordinary cost of the remaining pieces when choosing a pipe. Never
-  consume a prefix to test capacity.
+- Include every header, Open once if owed, padding and the final partial
+  buffer. Check the encoded length against `uint32_t`. For each queued
+  buffer add `tunnelPayloadRecordCharge()` for its record and any saved
+  route. Open can share the first buffer with Data.
+- A single frame with sufficient headroom retains its original allocation
+  charge. For short headroom measure the replacement, including ordinary
+  fallback. Even one frame must fit the empty direction.
+- A split batch must fit as a unit. Cover the ordinary cost of the
+  remaining pieces when choosing a pipe. Never consume a prefix to
+  test capacity.
 
 | Result | Next step |
 | --- | --- |
-| Ready | Prepare reusable deque storage without consuming the source or publishing entries. Recheck authorization and the deadline before entry. Commit the entire batch once. |
-| Blocked | If draining or a direct handoff can make the delivery fit, park the original WW record and any later Finish. Leave the parent charge and Open state unchanged. |
-| Impossible | WW marks the child aborting. Unrepresentable length fails that child. A split batch too large for an empty FIFO also fails the parent if the CID was already open. Close parent admission before grant settlement. |
+| Ready | Check the complete batch against remaining room, including an exact fit. Recheck authorization and the deadline before entry. Commit the entire batch once. |
+| Blocked | If earlier output or another writer can make room, park the original WW record and any later Finish. Leave the parent charge and Open state unchanged. |
+| Impossible | WW aborts the child. Unrepresentable length fails that child. A batch too large for the empty direction also fails the parent if the CID was already open. Close parent admission before grant settlement. |
 
 A client abort before Open publishes no Open, Data or Close. An orderly
 Finish with no preceding Payload instead owes Open and Close together.
 If the pair must wait, defer Finish under the existing closing deadline.
-Keep one drain wake and the CID until the pair enters, the parent is lost
-or the operation is canceled. An empty Payload is a Data event and follows
+Keep the CID and request a drain turn with `tunnelRequestTurn()` when
+the pair fits. Parent loss or cancellation ends this obligation. An empty Payload is a Data event and follows
 the usual rules. A Finish behind parked bytes cannot turn into an empty pair.
 
 Keep one FIFO of capacity waiters for Data and empty pairs in
 `reactive/writer.c`. An older eligible request gets the next turn. Skip
 a peer-held writer until that hold clears. Register the wait and recheck
-capacity before sleeping. Reconsider after each pop, transport Resume,
-carrier handoff settlement and pump exit. Keep the turn across a yield,
-then check again. An essential control may have consumed the space.
-Admission, grant denial or cancellation passes the turn even without a pop.
+capacity before sleeping. When the carrier's charge changes,
+`outputChanged()` can request one turn to reconsider waiting writers.
+Keep the selected writer across a yield, then check again. An essential
+control may have consumed the space. Admission, grant denial or
+cancellation passes the turn even without a change in charge.
 Neither a low-water transition nor a new socket read is required.
 
-For example, with 6 MiB queued against an 8 MiB limit, a 3 MiB batch can
-wait even below a 7 MiB Pause threshold. At 5 MiB it fits exactly. If
+For example, with 6 MiB charged against an 8 MiB limit, a batch costing
+3 MiB including the records can wait even below a 7 MiB high watermark.
+At 5 MiB it fits exactly. If
 Finish follows, Close still needs its own space. An independently required
 control such as Close or server Pong that cannot enter fails the carrier.
 [Client Ping](#keepalive) waits for an idle writer.
 
-Once admitted, the parent owns every frame. Publish wire state before
-pressure notifications or Payload callbacks. Parent transport Pause stops
-all carrier writes, including controls. A Pause during the first handoff
-leaves the remaining batch ahead of any nested Data or child Close.
-Child retirement preserves committed output. Parent loss discards unsent
-frames. A later WW enqueue refusal on the carrier aborts that carrier.
+`stage()` submits each encoded buffer as a Payload **to the Mux slot on
+the carrier**. Child sends cross lines. Carrier replies reverse direction.
+Both paths queue the entire batch before its first frame can enter that
+slot. Publish the CID's wire state before returning. A nested child Close
+or Data therefore follows all committed frames.
+
+At the carrier's Mux slot, `muxReactiveAdmission` leaves the encoded head
+in WW while the consumer is paused or the next receiver is blocked.
+`muxReactiveDrain()` checks `tunnelWrite()` and wakes the parked head
+with `tunnelWakePayload()` once writable. `muxReactiveDeliver()` forwards
+it to the actual neighbor. Child retirement preserves committed output.
+Parent loss can cancel unsent frames. Earlier output already forwarded
+to another slot can survive Mux cleanup.
 
 ### Apply the watermarks {#output-watermarks}
 
@@ -888,47 +953,34 @@ Pause and hard settings accept integers in `[1, INT_MAX]`. Resume accepts
 
 | Mode | Default Pause | Default Resume | Use |
 | --- | --- | --- | --- |
-| Reactive | `min(W / 4, 4 MiB)` | `min(W / 16, 2 MiB)` | Gate Data on the encoded FIFO. |
+| Reactive | `min(W / 4, 4 MiB)` | `min(W / 16, 2 MiB)` | Gate Data on all outgoing carrier Payload charges. |
 | Credit | `W / 4` | `min(W / 16, 4 MiB)` | Validate settings. [Credit and staging](#sending-and-feedback) govern writers. |
 
 Overriding one field leaves the others unchanged. Require
 `0 <= resume < pause < hard` without clamping. Report all three effective
-values on failure. Zero Resume requires an empty writable FIFO.
+values on failure. Zero Resume requires an empty writable direction.
 
 For example, on L2, a child can add Data while its parent transport is
-paused. The batch that takes the shared FIFO to 4 MiB or more is accepted
+paused. The batch that takes the shared charge to 4 MiB or more is accepted
 whole if it fits. Further Data waits on the respective child lines.
-Required controls can still enter the FIFO. The parent can reopen Data
+Required controls can still queue. The parent can reopen Data
 admission at 2 MiB or less once the transport is writable. The 512 MiB
 hard limit still bounds retained batches and controls and counts toward
 a configured [node reservation](#node-memory-budget).
 
-Count only retained encoded buffers with `bufferqueueGetCharge()`. A pop
-releases its charge before handoff. The carrier's ordinary WW queue
-(default 8 MiB), child input queues and any private socket output have
-their own accounting. A single handoff can be pending on the carrier.
-Keep accepting bounded input while it waits. Even a brief premature
-Pause can cause a [UDP listener](./adapters.mdx#udp-dispatch) to discard
-datagrams it already holds.
+Use `lineQueuedCost().charge` and `lineQueuedPayloadCount()` on the
+bound carrier direction. A transform that queues an expanded frame or
+extra output can also cross high water. The budget observer closes Data
+admission immediately and asks WW for a protected turn to do any work.
+The observer itself never calls into child producers.
 
-A transport Pause stops transmission immediately. A known closed receiver
-gate also stops direct handoffs and FIFO pops. If a submission is pending,
-wait for [delivery](../part2-lines-and-callbacks.mdx#waiting-for-feedback),
-including any time spent parked. Recheck the gate and return pressure
-before popping again or releasing a producer. Use `kTunnelDecisionWritable`
-for a silent gate even if the last pop emptied the FIFO. If the last writer
-of an exhausted client parent disappears without leaving a frame or
-handoff, cancel the otherwise idle wait. `muxHandoff()` can compact an
-unusually large ordinary allocation to fit the empty carrier direction.
-
-A writer Resume can refill the queue or close the child. If it leaves
-runnable work, give the pump a fresh worker turn before releasing another
-writer or popping the next frame. Leave an empty pump idle so a single
-new frame can still go directly to the carrier. Recheck the carrier and
-capacity on entry. The child may still be waiting for its own turn, so
-apply the usual admission checks to any later write. While the pump is
-active, new output joins the tail. Crossing low water and peer FlowPause
-preserve all data already admitted.
+A transport stall alone stops the next transmission. Keep accepting
+bounded input until high water. A [UDP listener](./adapters.mdx#udp-dispatch)
+that observes a premature hold discards its privately queued datagrams.
+Once the charge reaches low water, `muxReactiveDrain()` rechecks
+`tunnelWrite()` before reopening Data. WW drains the encoded frames.
+Mux chooses the next writer and releases at most one local hold per turn
+so a released child can write or close before another is selected.
 
 ### Ownership of pending work {#pending-work}
 
@@ -938,16 +990,16 @@ depend on that very operation to make progress.
 
 | Owner and unfinished work | What permits the next decision | Cancellation |
 | --- | --- | --- |
-| Reactive carrier output in `muxReactiveDrain()` | A writable carrier after the previous handoff and its pressure reactions permits another pop or a low-water release. | `muxParentOutputDestroy()` cancels the wake and bounded pump continuation. Unlink removes the child's local hold. Committed frames stay in order. |
-| Reactive child writer | Capacity, an idle pump or a released independent hold permits the oldest eligible turn. After entry, only this Mux input must drain before the child can invite more production. | WW cancels a parked head. Unlink removes the turn, including a deferred empty pair, and cancels the input-drained decision. |
-| Reactive receive direction | A coalesced wire decision samples current backlog, gates and local pressure. An eligible partial body can restart the parser. | Unlink cancels the CID observation. Parent cleanup cancels the parser's worker continuation and drain token. |
-| Credit session | A settled carrier handoff permits another write. Child delivery earns Release. A [sealed child edge](#credit-before-data) can permit FlowResume before that delivery. | Detach cancels the delivery and reader waits. Parent destruction cancels the carrier wake, pump and timer. |
-| Detached Credit child | The preceding packed handoff leaves WW and the destination has cleared Pause. A worker turn can now submit the next packed bytes or Finish. | Child retirement removes the deferred close and delivery wait. Worker shutdown drains the remaining inventory. |
+| Reactive carrier output | WW retries the parked head when the carrier is writable. Budget changes can wake `muxReactiveDrain()` for capacity and low-water checks. | WW cancels this slot's retries and turns at cleanup. Clear the binding's parent pointer and leave its reservation with WW. |
+| Reactive child writer | Capacity or a released independent hold permits the oldest eligible turn. WW rechecks the head before entry. | WW cancels a parked head. Unlink removes the turn, including a deferred empty pair. |
+| Reactive receive direction | A coalesced turn samples current backlog, gates and local pressure. An eligible partial body can restart the parser. | Unlink cancels the CID observation. Parent cleanup cancels the parser's worker continuation and drain token. |
+| Credit session | A settled carrier handoff permits another write. Child delivery earns Release. A [departed reader](#credit-before-data) can permit FlowResume before that delivery. | Detach cancels the delivery and reader waits. Parent destruction cancels the carrier wake, pump and timer. |
+| Detached Credit child | The preceding packed handoff leaves WW and the destination has cleared its hold. A worker turn can now submit the next packed bytes or Finish. | Child retirement removes the deferred close and delivery wait. Worker shutdown drains the remaining inventory. |
 
 ## Child pressure {#child-pressure}
 
 Separate the direction in which the child **produces** bytes from the
-direction in which it **receives** decoded bytes. The local FIFO rules here
+direction in which it **receives** decoded bytes. The local queue rules here
 apply to Reactive Mux. See [sending and feedback](#sending-and-feedback)
 for the staging and credit holds in Credit Mux.
 
@@ -960,28 +1012,28 @@ tracking. Peer FlowPause and an individual batch waiting for capacity
 can independently stop a child.
 
 1. In `reactive/output.c`, publish the high-water state as soon as the
-   FIFO charge reaches the threshold. For Data, Block the crossing child
-   and send it Pause. A control can close admission without pausing any
+   outgoing direction's charge reaches the threshold. For Data, hold the crossing child
+   with `tunnelHoldInput()`. A control can close admission without pausing any
    producer. Leave idle siblings alone.
 2. In `reactive/writer.c`, check that state before measuring or committing
    each Data delivery. When another child tries to write, WW parks its
-   original Payload on its own line. Block that input and notify its
-   producer. A selected capacity waiter keeps its measured batch and
+   original Payload on its own line. `tunnelHoldInput()` gates that input
+   and holds its producer. A selected capacity waiter keeps its measured batch and
    position across a new high-water episode.
-3. For a joining child, Block upstream at MuxClient before Est or
-   downstream at MuxServer before [service Init](#queued-startup).
-   Submit the inherited Pause behind Est or Init. A write during startup
-   must respect the gate even before the producer sees Pause.
+3. For a joining child, apply the inherited hold upstream at MuxClient
+   before Est or downstream at MuxServer before
+   [service Init](#queued-startup). A startup write must respect the gate
+   even if it carries bytes read earlier.
 4. Once writable at or below low water, clear the shared gate and release
-   the local hold FIFO in order. Remove the head before calling out and
-   retain only that child's line during release. Wake a Payload parked
+   the local hold FIFO in order. Remove the head before updating that
+   child's input. Wake a Payload parked
    solely on high water with `tunnelWakePayload()`. An independent
    [capacity waiter](#batch-publication) still needs its own turn.
 
-After a callback take a fresh head. A released child can refill the FIFO,
-close a sibling or retire the parent. Check parent admission, transport,
-pending delivery and charge again before each release. Above low water
-the pump can still pop earlier output. A writer held again joins the tail.
+Take a fresh head on each turn. A released child can refill the queue,
+close a sibling or retire the parent. Check parent admission, transport
+and charge again before each release. Above low water WW can still
+deliver earlier output. A writer held again joins the tail.
 An empty writable parent must release eligible waiters without new input.
 See `caseNewChildInheritsOutputGate`, `caseParentGateDuringInit` and
 `casePauseDuringCarrierHandoff`.
@@ -990,15 +1042,15 @@ See `caseNewChildInheritsOutputGate`, `caseParentGateDuringInit` and
 
 `MuxCommon/mux_child_flow.h` defines the embedded `mux_child_flow_t` and
 parent-only `mux_hold_list_t`. A child entry contains two borrowed links, peer
-pressure, local membership, a capacity wait, a wire hold and the last
-emitted notification.
+pressure, local membership, a capacity wait and a wire hold.
+The producer sees their combined level on its own line.
 `releaseWriter()` uses `offsetof` to recover the containing child and its
 existing line pointer. The list needs no additional line pointer, persistent
 reference or second cursor. Keep the independent all-children list in order.
 
 `muxHoldAdd()` appends once. `muxHoldRemove()` unlinks once and clears membership
 and links. Both operations require the correct parent list, allocate nothing,
-invoke no callbacks and preserve peer pressure and the notification latch.
+invoke no callbacks and preserve peer pressure.
 The count measures held children independently of buffer budgets. Remove local
 membership before clearing the association. Repeated removal must return before
 trying to obtain a list through a detached parent.
@@ -1010,29 +1062,48 @@ source_paused = peer_flow_paused || parent_write_paused || capacity_paused || wi
 ```
 
 In Reactive Mux, `muxReactivePeerPressure()` records peer FlowPause.
-`muxReactiveSyncSource()` combines it with the local writer hold into
-one explicit gate. A delayed release must recheck the parent's gate. The WW capacity wait is independent. Clear only the
-reason that has ended. After Unblock, drain this receiver's pending input
-before sending a matching Resume toward a still-open source. A source
-Finish behind blocked data leaves the capacity wake eligible.
+`muxReactiveSyncSource()` rechecks the parent's high-water state before
+applying one of three actions.
+
+| Current reasons | Mux input action |
+| --- | --- |
+| Peer FlowPause or a local high-water hold, including during a capacity wait | `tunnelHoldInput()` gates the writer and holds the producer. |
+| A capacity wait alone | `tunnelHoldPressure()` holds the producer. WW's capacity wait already gates that handoff. |
+| None | `tunnelReleaseInput()` opens the gate and keeps the producer held while WW replays parked input. |
+
+A source Finish behind blocked data leaves the capacity wake eligible.
 
 [Credit Mux](#sending-and-feedback) derives `wire_paused` from its session
-state, including negotiation of the peer preface. Worker quiescence suppresses
-notifications. Otherwise publish each transition before dispatching one
-Pause or Resume as the helper's final action. The helper does not
-access the child again. A caller that continues independent work must
-retain its own reference and check membership after dispatch. Local unlink and terminal cleanup never emit Resume.
-
-MuxClient uses `kMuxChildrenTowardPrev` and `tunnelPrevDownstreamPause/Resume`.
-MuxServer uses `kMuxChildrenTowardNext` and `tunnelNextUpstreamPause/Resume`.
-Orientation selects direction only. Each pump retains its carrier across
-callbacks until its turn ends.
+state, including negotiation of the peer preface. Outside worker quiescence,
+`muxChildFlowSync()` applies `tunnelHoldPressure()` or `tunnelReleaseInput()`
+on the child's **data direction toward the carrier**. That is upstream
+for MuxClient (`kMuxChildrenTowardPrev`) and downstream for MuxServer
+(`kMuxChildrenTowardNext`). A producer waiting for permission retries
+its own work. Each pump retains its carrier across callbacks until its
+turn ends.
 
 ### Signal a blocked destination {#destination-flow}
 
 Keep destination pressure separate from the last control admitted to
-parent output and from the reverse writer gate. For a live Reactive CID
-sample the **whole decoded direction** on that child line. Let Q be
+parent output and from the reverse writer gate. Sample `tunnelConsumerPaused()`
+downstream for a MuxClient application and upstream for a MuxServer
+service. Credit Mux checks the current level at admission and delivery.
+A live CID can owe its peer a wire update even at zero bytes.
+`muxWatchChild()` and Credit Mux's `observeConsumer()` request a one-shot
+`tunnelNotifyPressure()` for that direction. Recheck the level in
+`muxProtocolProgress()` and renew the request only while the output is open. An
+output loss can require a final FlowResume. A hold that clears before
+observation requires no wire record.
+
+The queue threshold can trigger a wire update before the child's pressure
+notification runs. `muxReactiveWireProgress()` refreshes that request
+through `muxWaitForConsumer()` using the level it just observed. If a reader
+releases a hold after Mux sends FlowPause, the pending notification must
+notice that release even if no more Data arrives. See
+`caseReleaseAfterWirePause()` in `mux_delivery_cases.h`.
+
+For a live Reactive CID, sample the **whole decoded direction** on that
+child line. Let Q be
 `lineQueuedCost().bytes`, N be `lineQueuedPayloadCount()` and T be the
 effective `child-buffer-resume-threshold`. Count the current lengths after
 any split, merge or expansion. Exclude controls, carrier assembly, siblings,
@@ -1040,10 +1111,10 @@ the opposite direction and private output such as WIO.
 
 | Condition | Wire decision |
 | --- | --- |
-| Local destination Pause reaches Mux | Request FlowPause even at zero bytes for every T. |
-| No destination Pause, positive T | Sustained `Q >= T` requests FlowPause. A matching FlowResume can run at `Q < T`. |
-| No destination Pause, T is zero | Queue growth alone never requests FlowPause. A matching FlowResume requires `N == 0`, including empty Payloads. |
-| Destination edge sealed while the CID still has a writer | Release an admitted FlowPause once on the parent. Keep the writer's own gates. |
+| Destination is held | Request FlowPause even at zero bytes for every T. |
+| Destination is writable, positive T | Sustained `Q >= T` requests FlowPause. A matching FlowResume can run at `Q < T`. |
+| Destination is writable, T is zero | Queue growth alone never requests FlowPause. A matching FlowResume requires `N == 0`, including empty Payloads. |
+| Reader gone while the CID still has a writer | Release an admitted FlowPause once on the parent. Keep the writer's own gates. |
 | Peer Close, local retirement, Abort or detachment | Cancel further wire decisions for this association. |
 
 Coalesce observations in the direction's stable binding. A new cross-line
@@ -1053,33 +1124,38 @@ counter once so further arrivals cannot postpone the check. Revisit after
 the attempt even if Q remains unchanged at a later hop. This avoids
 signaling for a single healthy 1 MiB delivery.
 
-Send only transitions. MuxClient remembers a Pause before Open. Recheck
-after the **whole opening batch** is committed, since an intervening Resume
+Send only transitions. A hold before Open stays on the child's slot. Recheck
+after the **whole opening batch** is committed, since an intervening release
 can remove the need for FlowPause. Credit Mux can send its control after the
 first frame while a longer suffix remains staged.
 
 For a live destination, FlowResume requires a matching admitted FlowPause, an open association,
-cleared destination pressure, no queued pressure reaction
-on the selected path and no Payload parked at any receiver or capacity wait
+cleared destination pressure and no Payload parked at any receiver or capacity wait
 in the direction. At positive T a runnable suffix below T may remain.
 For example, 100 KiB runnable under the default 512 KiB threshold can
 permit release. The same bytes parked at a later hop cannot. A TCP receiver
-still owing Resume also prevents wire release after its gate opens.
+replaying its own input also holds the producer after its gate opens.
 
-Recheck after forwarding and on changes to pressure, readiness
-and the last queued Payload. A temporary zero between a pop and a forward
-cannot release the peer. A Pause during FlowResume may require another
-FlowPause. Only a receiver Block can stop the next local entry.
+The receive binding's `update` callback accounts for Payload charge and
+parked state. Its `changed` callback schedules observation after a forward,
+cancellation, gate change or seal, even
+at zero charge. Recheck before acting. A temporary zero between a pop
+and a forward cannot release the peer. A new hold during FlowResume may
+require another FlowPause. Only a receiver gate stops the next local entry.
 
 An application or service may close while its last write waits for the
 peer's FlowResume. Its Finish then waits behind that write. If the reader
-had also paused the peer, each side could wait for the other. On the
-sealed child edge, release the reader's wire hold even when it came from
-queue growth alone. Discard new Data for that reader, including any prefix
+had also paused the peer, each side could wait for the other. Check for a
+[departed reader](../part2-lines-and-callbacks.mdx#departed-reader) with
+`tunnelStreamReaderGone()`, including beyond transparent and declared stream
+relays. Release the reader's wire hold even when it came from queue growth
+alone. Preserve earlier writes already accepted by the endpoint. Discard
+new Data for that reader, including any prefix
 still in carrier assembly. Consume the declared remainder as it arrives
 so the peer's controls can still release the writer. Keep the original
 deadline and send Close behind the accepted write. See `caseDepartedReader`
-in `mux_writer_cases.h` for both orientations.
+in `mux_writer_cases.h` and `caseSerialReaderEOF` in `mux_multihop_cases.h`
+for both orientations.
 
 ## Parent loss and sibling delivery {#parent-loss}
 
@@ -1090,7 +1166,7 @@ Ignore later Data and controls for that closed CID. Never echo Close.
 Submit one ordered local close on the child. WW starts its closing deadline,
 preserves any queued Init and orders Finish after earlier input at each
 receiver. The Mux slot can retire while an endpoint still has a blocked
-Payload or a deferred flush. A late Resume cannot reopen the sealed edge.
+Payload or a deferred flush. A late release cannot reopen the sealed edge.
 
 On local child Finish keep the [writer obligations](#batch-publication)
 on the live parent. Credit Mux instead keeps independent [session
@@ -1116,7 +1192,7 @@ actual cleanup.
 3. In `muxReactiveDetachParent()`, visit every receive binding, including
    empty directions and retired CIDs. Transfer each to the worker's stable
    detached budget under its child ceiling. A 40 MiB backlog cannot
-   simply return to an 8 MiB line default. If transfer fails, keep the old
+   simply return to the default line budget. If transfer fails, keep the old
    budget alive and charged while WW aborts that child and cancels its work.
 4. After the whole group is detached, abort any child that lost required
    bytes. Give each other live child one ordered close after its data.
@@ -1131,31 +1207,42 @@ carrier loss that skips it. For example, if only three of ten declared
 bytes arrived, the first server-bound frame still holds those bytes
 in assembly. A later frame or a client reply may already have delivered
 them. Either way, the recipient cannot see the missing length once Mux
-removes the header. Discard that child's packed queue and its charge
-and mark it for Abort. A sibling with complete data keeps its own
-queue and can finish after its receiver unblocks. See
-`carrierLossDuringData()` in `tests/unittests/tunnels/mux/mux_credit_pair_test.c`.
+removes the header. For a live reader, discard that child's packed
+queue and its charge and mark it for Abort. A sibling with complete
+data keeps its own queue and can finish after its receiver unblocks.
+
+If the [reader has already left](#credit-before-data), discard the private
+suffix and close the child in order. An earlier write accepted by the
+endpoint still has to drain. Recheck the reader in `muxBeginCreditDrain()`
+because it can leave between sibling detachment and a deferred close.
+See `carrierLossDuringData()` and `checkDepartedReaderLoss()` in
+`tests/unittests/tunnels/mux/mux_credit_pair_test.c`.
 
 ### Detached queues {#detached-queues}
 
 Keep a Reactive binding alive independently of both Mux slots until
 WW releases it. The observer accounts for further forwards even after
-the original parent has gone. Unblock at the actual receiver can drain
+the original parent has gone. Reopening the actual receiver can drain
 the accepted bytes and ordered Finish with no live Mux association.
 
-- Charge all outstanding records to their binding and the [node
+- Charge all outstanding Payloads to their binding and the [node
   reservation](#node-memory-budget), including writable children awaiting
   a turn. Check node capacity before detached charge grows.
 - Apply worker quotas only when a receiver gate or capacity wait actually
-  holds undelivered Payload. An advisory Pause, an empty gate or a private
+  holds undelivered Payload. An advisory hold, an empty gate or a private
   flush alone consumes no blocked quota. Count a blocked child once and
   include the entire direction's charge.
 - Check quotas at transfer, on growth and on every transition to blocked.
   Reaching either enabled quota aborts the responsible child. Remove
   blocked quota as soon as the last held Payload becomes eligible or
-  is canceled. Continue charging any queued records.
+  is canceled. Continue charging any queued Payloads. With only a queued
+  Finish, retain the binding at zero charge until WW calls `release`.
 
-Credit Mux transfers its independent packed queues. Only detached children
+Credit Mux transfers its independent packed queues. Read the child's
+current consumer level when transferring a packed queue. Its
+`detached_blocked` bit records whether the worker has charged a blocked
+quota entry, until the next level check. A detached packed queue keeps its own
+pressure notification until it drains or the destination retires. Only detached children
 enter the deferred close inventory in `mux_deferred_close.c`. For multiple
 children, queue their notifications together so every sibling leaves the
 parent and transfers its charge before the first notification runs. A single
@@ -1174,7 +1261,7 @@ MuxClient enables keepalive by default in every mode. `ping-interval` defaults
 to 15,000 ms and `tolerance-ms` to 45,000 ms. Both accept integers in
 `1..INT_MAX`. MuxServer's `keepalive` defaults to true and controls replies
 only. A disabled endpoint consumes the controls without responding or
-acknowledging. MuxServer sends Pong under the parent Pause gate and creates
+acknowledging. MuxServer sends Pong subject to carrier pressure and creates
 no child or health timer for Ping. Credit Mux waits for preface completion
 before allowing probes.
 
@@ -1186,14 +1273,14 @@ has approximately one-second wakeup precision even with shorter settings.
 | --- | --- |
 | First downstream transport Est | Record the notification in the parent's private state and schedule the first probe one full interval later. Repeated Est leaves the due time unchanged. Child work continues. |
 | First eligible Est on the worker | Try to create the local table. Timer refusal skips optional probe registration and retains the established parent in its inventory. |
-| Ping due while paused, pumping, backlogged or awaiting Pong | Both modes include deferred pump turns in `muxParentOutputBusy()`. Reactive Mux also checks for a silently blocked receiver. Keep the due time. Retry after 1,000 ms without allocating a frame, starting a reply deadline or accumulating missed probes. |
-| Direct Ping handoff | Publish the token, send time and independent deadline before the callback. The timer can receive a matching Pong or Finish before the send returns. Downstream queueing and transfer consume tolerance. |
+| Ping due while paused, pumping, backlogged or awaiting Pong | Check `muxParentOutputBusy()`, pending carrier Payloads and permission to start a batch. Reactive Mux also checks whether the next receiver is blocked. Keep the due time. Retry after 1,000 ms without allocating a frame, starting a reply deadline or accumulating missed probes. |
+| Direct Ping handoff | Only an idle output can submit Ping directly. If a later hop queues it, the Reactive carrier's outgoing budget still applies. Publish the token, send time and independent deadline before the callback. The timer can receive a matching Pong or Finish before the send returns. Downstream queueing and transfer consume tolerance. |
 | Matching complete Pong on that parent | Confirm peer support and cancel the outstanding reply deadline only. The recurring ping schedule stays intact. Traffic, partial frames and wrong tokens cannot acknowledge a probe. |
 | Discovery expires without a matching Pong | Clear the outstanding obligation and allow another due Ping. Unconfirmed peers incur no suspicion or health retirement. |
 | Confirmed peer leaves a Ping unanswered for a quarter of tolerance, minimum 1 ms | Lower its priority in fixed selection. A late matching Pong can restore a still-selectable parent. |
-| Full tolerance elapses | Deadline expiry or new-child selection can retire an occupied parent in any mode. Close an idle unresponsive parent without waiting for Resume. |
+| Full tolerance elapses | Deadline expiry or new-child selection can retire an occupied parent in any mode. Close an idle unresponsive parent without waiting for a writable carrier. |
 
-Neither parent Pause nor child FlowPause suspends deadlines. A confirmed
+Neither carrier pressure nor child FlowPause suspends deadlines. A confirmed
 peer's reply alone suffices on quiet connections and one-way uploads.
 Clear the expiring Ping handle before calling out. A write can seal the
 carrier while cleanup is still queued. Republish the handle only on a
@@ -1215,9 +1302,22 @@ handle clear so later cleanup cannot remove the same item. See
 `muxclient_health_cases.h` for both outcomes.
 
 Only new-child selection creates a replacement. In Reactive Mux a parent
-retired by the watchdog closes when its last child leaves, discarding blocked
-final output. Ordinary timer or counter rotation waits for final queued frames
-to leave, even after the charge drops below low water. Credit Mux counts outstanding
+retired by the watchdog closes when its last child leaves. An idle watchdog
+expiry or worker Stop cannot wait for the output to drain. In
+`muxclientHandleParentLoss()` compare the queued Payload count at Mux
+with the count across the outgoing direction. If all queued frames still
+await Mux entry, discard these whole frames and send Finish. If any Payload
+has queued at a later hop, abort the carrier. That hop may have transformed
+or split a frame, so discarding its suffix could truncate the wire stream.
+
+Ordinary timer or counter rotation waits for all final queued frames to
+leave, even after the charge drops below low water. When MuxClient retires
+an idle Reactive parent locally, discard incoming Payloads still waiting
+at Mux. No child can receive them. A close requested during another child's
+Init would otherwise wait behind a read held by the retiring parser.
+See `caseIdleParentParserRetirement` in `muxclient_capacity_dispatch_test.c`.
+
+Credit Mux counts outstanding
 [session close obligations](#session-close) as occupied slots in every mode.
 A received parent Finish detaches siblings during [parent cleanup](#parent-loss).
 Their independent delivery can outlast that callback.
@@ -1226,13 +1326,13 @@ Their independent delivery can outlast that callback.
 
 At effective quiescence stop ordinary admission and cancel ordinary wakes.
 Quiesce local idle tables, parser and output continuations, the Credit
-worker timer and pending session wakes. No Release, Resume, Done or line
+worker timer and pending session wakes. No Release, FlowResume, Done or line
 deadline can delay shutdown. A late Open cannot recreate an inventory.
 Keep worker accounting, chains and pools available until dispatch and all
 autonomous owners finish draining.
 
 **MuxClient** closes every owned parent, including retired and zero-child
-parents. Discard unsent output, remove each probe handle and destroy the
+parents. Apply the [idle output rules](#keepalive), remove each probe handle and destroy the
 empty keepalive table. A borrowed application can still have an independent
 binding after this hook. Its source owner and WW settle the line. Keep the
 worker's budget alive until then.
@@ -1280,20 +1380,21 @@ affected roles in both directions.
 | Profile defaults | `caseProfileConfiguration` in `mux_parent_output_cases.h` checks both constructors and protocols across all six profiles, independent overrides and infeasible Credit Mux slot counts. The wire probe checks the actual M1 offers. |
 | Node memory budget | `mux_selector_cases.h` checks exact JSON input. `muxclient_capacity_dispatch_test.c` exercises partial fixed pools and rotation. `muxserver_admission_concurrency_test.c` races workers for one reservation and checks reuse after release. Check detached charges and reentrant teardown in `mux_credit_pair_test.c`. |
 | Credit and storage | `muxcommon_credit_test.c` checks boundaries and a reference sum. `mux_packed_cases.h` and `mux_credit_wire_cases.h` cover fragmented input, queue charges and the wire codec. |
-| Sender window | `muxcommon_credit_test.c` checks feedback timing, growth caps and debt after shrink. In `muxcommon_credit_parent_test.c`, check late payloads, duplicate Pause, idle restart and sibling progress. `independentSenderWindows` in `mux_credit_pair_test.c` pairs a fixed client with an adaptive server. |
+| Sender window | `muxcommon_credit_test.c` checks feedback timing, growth caps and debt after shrink. In `muxcommon_credit_parent_test.c`, check late payloads, duplicate FlowPause, idle restart and sibling progress. `independentSenderWindows` in `mux_credit_pair_test.c` pairs a fixed client with an adaptive server. |
 | Credit and line lifetime | `muxcommon_credit_parent_test.c` checks residual credit, closing slots and sparse progress. `mux_credit_pair_test.c` drives both nodes through managed dispatch, including `freshProducerAfterReply`, `queuedFinalDataBeforeCarrierFinish`, `finalReplyInsidePump` and `crossedResetDuringDelivery`. Check both TLS close fixtures with blocked output. |
-| Queued startup and selective pressure | `caseOpenDataClose` in `muxserver_admission_reentrancy_test.c` checks both modes at 63, 64 and 65 feedback events. In `mux_parent_output_cases.h`, `caseSparseWriters` checks active and idle siblings, `caseSilentWriterGate` checks release after a silent block and `caseCoalescedDataAcrossTurns` covers 4,097 frames. |
-| Framing and retention | The client and server frame encoding suites share `mux_parent_output_cases.h`. Check first-frame delivery, paused split frames and nested Resume with `caseFirstDataFrame` (server), `casePausedSplitFramesRetainWholeEntries` and `caseNestedResumeKeptFrame`. `caseFlowResumeAcrossYield` distinguishes a new advisory Pause from a real Block with one byte left. |
-| Slow destination and blocked handoffs | In `mux_parent_output_cases.h`, `caseSlowChildWithHealthySibling` drains 64 MiB with a partial sixth write and checks sibling progress. On Linux with TCP enabled, `mux_tcp_drain.h` exercises both adapter orientations through WIO. Check 58 MiB in WW and a 512 KiB socket suffix under one Pause. `caseFullFramesAtChildLimit`, `caseParkedChild` and `caseParkedCarrier` exercise exact admission, unblock and parent loss. `testBlockedChildHandoff` and `testBlockedCarrierHandoff` in `muxcommon_credit_parent_test.c` check credit and writer permission. |
-| Splice batches and budgets | `mux_splice_batch_cases.h` and `mux_receive_limits_cases.h` cover atomic publication, Pause during handoff, nested input, Close, parent death, hard-limit equality and refusal. Verify zero body-materialization reads on feasible pipe split and merge paths. |
-| Charge ownership | `mux_delivery_cases.h` checks exact limits, one-byte excess, a queued grant, an older larger sibling, a 40 MiB transfer and a lost Data suffix. `mux_receive_limits_cases.h` combines assembly, compaction and continued parsing. |
+| Queued startup and selective pressure | `caseOpenDataClose` in `muxserver_admission_reentrancy_test.c` checks both modes with 63, 64 and 65 queued Est events. In `mux_parent_output_cases.h`, `caseSparseWriters` checks active and idle siblings, `caseWriterRehold` checks a relay that pauses again after forwarding the last frame and `caseCoalescedDataAcrossTurns` covers 4,097 frames. `caseParserYieldBeforeFinish` queues a later read and Finish while a child remains parked. |
+| Framing and retention | The client and server frame encoding suites share `mux_parent_output_cases.h`. Check first-frame delivery, paused split frames and release during delivery with `caseFirstDataFrame` (server), `casePausedSplitFramesRetainWholeEntries` and `caseNestedResumeKeptFrame`. `caseFlowResumeAcrossYield` distinguishes a new advisory hold from a real Block with one byte left. |
+| Slow destination and blocked handoffs | In `mux_parent_output_cases.h`, `caseSlowChildWithHealthySibling` drains 64 MiB with a partial sixth write and checks sibling progress. On Linux with TCP enabled, `mux_tcp_drain.h` exercises both adapter orientations through WIO. Check 58 MiB in WW and a 512 KiB socket suffix under one continuous hold. `caseFullFramesAtChildLimit`, `caseParkedChild` and `caseParkedCarrier` exercise exact admission, unblock and parent loss. `testBlockedChildHandoff` and `testBlockedCarrierHandoff` in `muxcommon_credit_parent_test.c` check credit and writer permission. |
+| Splice batches and budgets | `mux_splice_batch_cases.h` and `mux_receive_limits_cases.h` cover atomic publication, pressure during handoff, nested input, Close, parent death, hard-limit equality and refusal. Verify zero body-materialization reads on feasible pipe split and merge paths. |
+| Charge ownership | `mux_delivery_cases.h` checks exact limits with queued Est and Finish, one-byte excess, a queued grant, an older larger sibling, a 40 MiB transfer and a lost Data suffix. `caseChildControlLimit` isolates control overflow to one CID. `caseDetachedFinishOnly` checks the last binding at zero charge. `mux_receive_limits_cases.h` combines assembly, compaction and continued parsing. |
 | Serial gates and wire pressure | `mux_multihop_cases.h` checks forwarding through three relays in each direction, a reblock under a pending Finish, a borrowed line with existing charge and the difference between a runnable byte suffix and a queued empty Payload. `caseFreshHandoffAfterYield` in `mux_delivery_cases.h` repeats a healthy 1 MiB delivery across worker yields. |
-| Writer admission | `mux_writer_cases.h` checks fair turns, direct-only output, a denied grant, temporary slot and byte shortages and a source Finish parked behind Data. It also checks deferred Open and Close, expiry and cancellation. `caseLastWriterCanceledAtSilentGate` in `muxclient_capacity_dispatch_test.c` checks retirement without another wake. Keep controls at capacity and optimistic startup in the parent and adapter suites. |
+| Carrier budget | `caseBorrowedCarrierBudget` in `owned_line_finish_muxserver_test.c` checks a conflicting owner and the transfer of earlier output. `caseCarrierExpansion` in `mux_parent_output_cases.h` checks exact fit and a one-byte shortage after a transform, including the reservation after Mux retires. `caseIdleParentTimeoutWhilePaused` in `muxclient_health_cases.h` distinguishes a local backlog from a frame already parked at the transport. |
+| Writer admission | `mux_writer_cases.h` checks fair turns, an oversized single frame, a denied grant, temporary capacity shortages and a source Finish parked behind Data. `caseCapacityAfterControl` checks that draining a control at high water wakes a writer waiting only for space. The suite also checks deferred Open and Close, expiry and cancellation. `caseFirstWriterTooLarge` in `muxclient_capacity_dispatch_test.c` checks refusal before Open. Keep controls at capacity and optimistic startup in the parent and adapter suites. |
 | Sibling notification | `caseDetachedLimitBeforeDeferredResume` checks that a rejected backlog aborts its child while a writable sibling finishes once. `caseOverlappingParentLossQuota` tracks growth and release against the node reservation. `owned_line_finish_muxserver_test.c` covers the server's own child destruction and worker Stop. |
-| Source holds and admission | `muxcommon_child_flow_test.c` checks pressure composition. The server admission, concurrency and idle lifecycle fixtures cover slot settlement, refusal and reentry. `caseCreditIdleReset` in `muxserver_credit_admission_cases.h` checks Reset after empty Data and slot reuse after Done. |
-| Bursts and carrier pressure | `batchedProducerWrites` in `mux_credit_pair_test.c` checks both directions, late pressure, a repeated silent block and a control after Data. `creditStagingPressure` covers child and parent charge thresholds. Run the UDP boundary probes for both protocols with splice on and off. |
-| Keepalive | `muxclient_health_cases.h` runs in `muxclient_capacity_dispatch_test.c`. Check the full first interval even with repeated Est, uninterrupted child work, no premature reply timeout, no catch-up burst, and deadline-driven retirement or idle closure without Resume or another child request. |
-| Parent controls | Check Ping/Pong output gating, shared FIFO order, whole-frame reentry, a timer entering an active output callback, and terminal queue settlement. |
+| Source holds and admission | `muxcommon_child_flow_test.c` checks pressure composition. `caseChildPauseWithoutQueuedData` checks a transient hold followed by one lasting wire pressure cycle. The server admission, concurrency and idle lifecycle fixtures cover slot settlement, refusal and reentry. `caseCreditIdleReset` in `muxserver_credit_admission_cases.h` checks Reset after empty Data and slot reuse after Done. |
+| Bursts and carrier pressure | `batchedProducerWrites` in `mux_credit_pair_test.c` checks both directions, late pressure, a repeated admission stall and a control after Data. `creditStagingPressure` covers child and parent charge thresholds. Run the UDP boundary probes for both protocols with splice on and off. |
+| Keepalive | `muxclient_health_cases.h` runs in `muxclient_capacity_dispatch_test.c`. Check the full first interval even with repeated Est, uninterrupted child work, no premature reply timeout, no catch-up burst, and deadline-driven retirement or idle closure without carrier recovery or another child request. |
+| Parent controls | Check Ping/Pong output gating, shared carrier order, whole-frame reentry, a timer entering an active output callback, and terminal queue settlement. |
 
 The frame suites are registered as `waterwall.muxclient_frame_encoding_test_unit`
 and `waterwall.muxserver_frame_encoding_test_unit` in
@@ -1312,7 +1413,7 @@ healthy siblings. Match the same carrier, direction, CID and pause ordinal.
 Subtract the receiver's decoded byte offset at pause from the sender's
 committed byte offset at peer pause. That difference already includes bytes
 in flight. A negative result indicates mismatched observations. Record later
-admissions before Resume separately. A short correctness run cannot establish
+admissions before FlowResume separately. A short correctness run cannot establish
 high-rate throughput, tail latency or CPU cost. Compare Credit Mux against
 Reactive Mux with the same workload and socket settings. Evaluate TCP
 receive autotuning separately. Apply the

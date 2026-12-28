@@ -57,7 +57,8 @@ posting Init. Only the destination worker registers the companion's creator.
 It can start as soon as the post succeeds.
 Keep the lock through admission and registry insertion so Stop sees only
 accepted pairs. The first post retains caller ownership on refusal. Restore
-the borrowed transport and its outstanding pressure. Call `lineReleaseUnregistered()`
+the borrowed transport. Its received pressure stays on the wrapper's WW
+slot through rollback. Call `lineReleaseUnregistered()`
 only on the unpublished companion. The final pair release drops its physical
 references to both lines.
 
@@ -73,16 +74,31 @@ inspect its slot or logical lifetime.
 
 ## Startup replay and pressure {#startup-replay}
 
-For a cross-worker pair, each receiving worker records its consumer's Pause
-before relaying it to the producer. PipeTunnel carries the borrowed transport's
-latest Pause or Resume into the handoff. If a Pause is outstanding, PipeTunnel
-notifies the companion before delivering replayed input. A notification
-triggered by a return write during Init satisfies that initial Pause.
-The new companion's consumer establishes pressure independently during or after Init.
-While submitting a payload, the sending
-worker can observe that pressure and pause its producer immediately. On the
-receiving worker, each later payload for that direction joins a FIFO, including
-payload posted before Pause. The FIFO owns each buffer until delivery or cleanup
+PipeTunnel has one flow per data direction. Only the receiving worker
+reads its wrapper's `tunnelConsumerPaused()` and replay queue. It publishes
+the combined hold in the flow's atomic `held` bit. The producer's worker
+reads that bit and applies an advisory hold to its own wrapper with
+`tunnelHoldPressure()`, or releases it with `tunnelReleaseInput()`.
+Payload already in flight can still cross the wrapper.
+
+Before posting Init, `pipeTo()` seeds the downstream bit from the borrowed
+transport. The companion applies that bit **before** calling its child's
+Init. The child can then check whether it may produce a reply. The
+companion samples its own upstream consumer after Init. Each side
+also samples the published hold when it forwards a payload.
+
+On each attached receiver, `pipeCheckConsumer()` samples the current
+level and calls `tunnelNotifyPressure()` while the output stays open.
+This live pair owes the other worker an update even while no data moves.
+A change to the published level posts a recheck to the producer worker.
+Further changes can share that wake. The worker clears `recheck_posted`
+before reading the current hold, so a concurrent change is either visible
+or schedules another recheck. A brief hold can disappear before the
+notification or recheck runs. Never infer a sequence of transitions from
+worker message order. Detaching cancels the outstanding notification.
+
+While the receiving worker sees pressure, it queues arriving payloads
+for that direction, including data posted before the hold. The FIFO owns each buffer until delivery or cleanup
 and preserves its ordinary or splice-backed representation. Each UDP-capable
 delivery carries an independent route snapshot through worker posting and
 any subsequent parking. This includes empty datagrams. Apply that snapshot
@@ -105,8 +121,9 @@ buffers locally. A stream prefix can span several 1 MiB posts. Even if
 a post fails halfway through the prefix, the helper releases the unsent
 suffix. The borrowed transport can remain alive after its pipe detaches.
 
-A direct initial replay outside an enclosing callback can settle
-an early Pause and close the source before the helper returns. Both
+A direct initial replay outside an enclosing callback can observe
+a published hold. A pressure callback can close the source before the
+helper returns. Both
 received Finish and local cleanup clear the wrapper's pair pointer. The
 pair reference holds both line allocations while replay checks that the
 same pair remains attached locally and the destination has not detached
@@ -128,35 +145,47 @@ allocation cannot fit a waiting delivery. A datagram stays whole, with
 its own route. `pipeReplay()` yields after 64 entries or after a handoff
 brings the turn to at least 1 MiB. A runnable suffix gets another turn.
 
-The [whole wake](../part2-lines-and-callbacks.mdx#callback-boundary)
-returns before reverse feedback can run. When messages share a wake,
-the first handoff can queue a Pause or Finish ahead of the next.
-`pipeScheduleReplay()` waits for queued pressure on the selected return
-path. An actual outstanding [handoff](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
-uses `tunnelAfterPayload()` even when its gate is silent. Otherwise a
-bounded replay can continue on its own turn. Each direction has its own
-queue, pressure, continuation record and wake.
+Messages in the same [wake](../part2-lines-and-callbacks.mdx#callback-boundary)
+can reach the receiver before the first handoff settles. Sample the
+consumer at replay entry and between pieces. For a pending
+[handoff](../part2-lines-and-callbacks.mdx#waiting-for-feedback),
+`pipeScheduleReplay()` calls `tunnelNotifyDelivery()` on the receiving
+line. `pipeProgress()` schedules the receiver's next bounded replay turn
+and processes any simultaneous change in consumer pressure. Each
+direction has its own queue, hold and wake. No notification reads the
+other worker's slot.
 
-A parked handoff holds the producer even if the consumer never sent Pause.
+A parked handoff holds the producer even when receiver admission stalls
+without applying consumer pressure.
 A queue waiting for a replay turn also requests pressure at 64 entries or
-1 MiB. A small introduction can wait behind Init without pausing
-the source. A consumer Pause independently stops replay. Resume reaches
-the producer only after both holds clear, the FIFO empties and the last
-delivery settles. Later messages join behind older work. On the sending
-worker the wrapper relays pressure from that receiver. Its own input
-can still accept in-flight payloads and transfer them to the receiving
-worker in order. A Pause across the pipe does not gate the sending slot.
+1 MiB. Check both thresholds on each append even when a replay wake
+is already pending. Several posts can enter the same worker inbox batch
+before the wake runs. A small introduction can wait behind Init without pausing
+the source. A consumer hold independently stops replay. When it
+clears, keep the published hold until the FIFO empties and the last
+delivery settles. Later messages join behind older work.
+
+On the last replayed handoff, `pipeCheckConsumer()` samples the receiver
+again even if it is now paused. The receiver can queue a release and
+then hold input in the same callback. Waiting from the earlier writable
+level would miss that release and leave the producer idle with an empty
+FIFO. See `pipeRunReceiverReplay()` in `net/worker/pipe_tunnel_cases.c`.
 
 ## Retention and close {#retention-and-close}
 
 These handoff FIFOs have no configured per-pair or aggregate retention limit.
+The [normal line limits](../part2-lines-and-callbacks.mdx#busy-input-admission)
+apply separately to the borrowed line and companion. Their control reserves
+cover queued WW events on those lines. Worker messages and the receiving
+FIFO have separate lifetimes. Account for them even if both WW queues
+are empty.
 A slow receiving worker can accumulate a burst before the producer observes
-Pause. Already-admitted batches can continue to arrive during Pause. If
+the hold. Already-admitted batches can continue to arrive while held. If
 BufferQueue cannot represent an insertion, close the affected pair. An orderly
 Finish after queued or parked payload leaves that work on the surviving
 receiver under its own pressure. Even if the local FIFO is empty, the
 dispatcher can still hold the last write. Finish the survivor after replay
-and feedback settle. The surviving receiver owns a 30-second deadline.
+and the last handoff settle. The surviving receiver owns a 30-second deadline.
 A stalled replay that exceeds it aborts the receiver. If the receiver itself
 finishes or its worker stops, release the remaining buffers on that worker.
 PipeTunnel detaches a finishing side before posting to its peer. Queued work
@@ -169,8 +198,8 @@ A parked reply can hold the surviving producer's reads. That producer
 may need an ACK to accept the final upload. Before posting Finish, the
 departing reader clears its published hold so a late reply cannot pause
 the producer again. If the upload still needs replay or delivery, the
-surviving worker arms the drain and withdraws the reply Pause locally.
-Keep the upload consumer's own Pause and gate independent. With no
+surviving worker arms the drain and releases the local hold on replies.
+Keep the upload consumer's own hold and gate independent. With no
 pending upload, [managed close](../part2-lines-and-callbacks.mdx#managed-close)
 handles withdrawal. See `pipeRunDepartedReader()` for both directions.
 
@@ -204,8 +233,10 @@ before inspecting cleanup. Two messages captured in the same batch share
 one [callback boundary](../part2-lines-and-callbacks.mdx#callback-boundary).
 `pipeRunExpiredReceiver()` delivers a reply to an expired transport before
 the idle sweep and checks cancellation on both workers.
-`pipeRunBlockedReceiver()`
-covers a multi-piece burst in both directions. `pipeRunBlockedFinish()`
+`pipeRunReplayLimit()` checks a burst just below and exactly at each
+threshold behind a single pending wake. `pipeRunBlockedReceiver()`
+covers a multi-piece burst in both directions with independent receiver
+admission and consumer pressure. `pipeRunBlockedFinish()`
 checks delivery and expiry after source retirement. `pipeRunParkedDatagrams()`
 checks empty datagrams, mixed stream and datagram replay after ring growth,
 and cleanup of a second parked batch during worker Stop.

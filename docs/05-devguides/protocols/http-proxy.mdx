@@ -61,52 +61,50 @@ retains framing and response completion work.
 ### Combining source pressure {#client-pressure}
 
 CONNECT uses `tunnelStartupHold()` from `ww/net/tunnel_startup.h` during Init.
-It requests Pause toward the source and [blocks upstream Payload](../part2-lines-and-callbacks.mdx#blocking-payload)
-at the proxy slot. The request travels to the next tunnel. Replies and
-control events remain eligible. The first successful final response
-opens the gate with `tunnelStartupOpen()` after releasing the response
-parser. The timeout, rejection and retirement paths cancel waiting uploads
+The [managed hold](../part2-lines-and-callbacks.mdx#release-and-admission)
+closes just this slot's upload input and pauses the source. The request
+travels to the next tunnel. Replies and control events remain eligible.
+On the first successful final response, release the parser and open the
+gate with `tunnelStartupOpen()`. The timeout, rejection and retirement paths cancel waiting uploads
 without entering the upload handler. They cannot extend the idle deadline.
 
 | Event | Uploads | Source |
 | --- | --- | --- |
 | Waiting for CONNECT | Stay in the dispatcher | Paused |
-| Transport Resume arrives before acceptance | Still blocked | Paused |
-| Acceptance arrives during transport Pause | Wait for Resume | Paused |
-| Accepted and writable | Deliver oldest first | Paused through final-write feedback |
-| Both holds clear | Ordinary forwarding | Resume |
+| Transport becomes ready before acceptance | Still blocked | Paused |
+| Acceptance arrives while transport is paused | Wait for consumer readiness | Paused |
+| Accepted and writable | Deliver oldest first | Paused through replay |
+| Both holds clear | Ordinary forwarding | Ready |
 
-During replay `tunnelStartupPressure()` blocks subsequent inputs when a
-transport Pause reaches the proxy. Earlier uploads can already have run.
-New arrivals keep their FIFO position. Before sending Resume, the
-[feedback decision](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
-waits for this receiver's input and return pressure from the upload path.
-An earlier resolver may itself be waiting for this proxy's Resume. Waiting
-for all uploads on the line would deadlock that path. After startup,
-pressure passes through in both directions, including repeats.
+During replay WW stops later uploads when the transport is paused.
+Earlier uploads can already have run. New arrivals keep their FIFO position.
+Release waits for input at this receiver. An earlier resolver may itself
+be waiting for this proxy to open. Waiting for all uploads on the line
+would deadlock that path. Consumer pressure still propagates after startup.
+The proxy retains its idle deadline.
 
-The opposite hold controls downloads. During CONNECT, save the client's
-latest read permission locally so the transport can receive the reply that
-opens the upload gate. On acceptance, send Pause to the transport only if
-the hold still applies and the client edge remains open. Any banner in
-the same read queues at the blocked client. A client that closed during
-the wait receives neither the banner nor Resume.
+The opposite hold controls downloads. During CONNECT, call
+`tunnelRequireControlInput(t, line, false, true)` to keep transport reads
+available for the reply. Clear the requirement on acceptance. The live
+transport then sees the client's current read hold. A banner in the
+same read queues at a gated client. A retired client receives no banner.
 
 See `combinedPressure()`, `blockedUpload()` and `delayedUploadFeedback()`
 in [the client lifecycle fixture](https://github.com/radkesvat/WaterWall/blob/main/tests/unittests/tunnels/http_proxy/http_proxy_client_lifecycle_test.c).
-The DNS variant also checks two waiting receivers on one line.
+The DNS variant also checks both orders of CONNECT acceptance and transport
+readiness with two waiting receivers on one line.
 `connectReadPressure()` in `http_proxy_client_queue.h` covers the reverse hold.
 
 ### HttpProxyClient framing and retention {#httpproxyclient-framing-and-retention}
 
-Apply the [shared limit](../part2-lines-and-callbacks.mdx#busy-input-admission)
-to all queued deliveries on this normal line. By default both directions
-share 8 MiB including buffer capacity, event records and controls. At full
-charge a direct read can still deliver a CONNECT response inline when
-there is no older runnable work. A cross-line reply must queue. It needs
-room for its whole charge, including the record. A queued Pause, Resume or
-Finish also needs room. Overflow aborts the line and cancels outstanding
-grants. See `fullQueue()` in `http_proxy_client_queue.h`.
+When parked uploads fill the line's
+[Payload budget](../part2-lines-and-callbacks.mdx#busy-input-admission),
+a queued Finish can still use the separate control reserve. Pressure
+consumes no queue space. A direct read can deliver a CONNECT response inline if the proxy
+is eligible. A cross-line reply or a reply arriving behind a parked
+Finish at the proxy must queue. Even a header-only HTTP 200 needs room
+for its entire Payload charge. Overflow aborts the line and cancels
+outstanding grants. See `fullQueue()` in `http_proxy_client_queue.h`.
 
 Independently, the client limits each delivery to 2 MiB. A 2 MiB upload
 followed by one byte fits as two deliveries. A single delivery of the
@@ -241,8 +239,9 @@ authentication service produces 503.
 ### HTTP and CONNECT startup {#proxy-server-startup}
 
 In `startRoute()`, submit one `tunnelSelectUpstreamInit()` on the
-borrowed line. A client Pause can precede route selection. Forward
-that hold only after submitting Init, including for fallback. The first
+borrowed line. The selected branch, including fallback,
+[inherits the client's current read hold](../part2-lines-and-callbacks.mdx#pressure-before-init).
+The first
 genuine transport Est clears the connect deadline. Forward it once
 to the client independently of the HTTP reply. A Router can need
 request data to choose the path that eventually produces Est.
@@ -259,8 +258,8 @@ request data to choose the path that eventually produces Est.
   produces 504. After success the proxy relays opaque bytes. A later
   failure closes the stream without injecting an HTTP error.
 
-For CONNECT, use `kTunnelDecisionDeliveryOrParked` in the downstream
-direction. This [scoped decision](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+For CONNECT, use `tunnelNotifyDeliveryOrParked()` in the downstream
+direction. This [notification](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
 lets the proxy process runnable Init reactions without waiting for a
 parked banner or upload. For example, a client can wait for 200 before
 sending the header that an upstream protocol needs to proceed. Waiting
@@ -326,13 +325,15 @@ the [TCP close policy](./adapters.mdx#tcp-socket-close-lingering).
 The proxy holds two `hps_direction_state_t` objects in its line state.
 Each direction tracks its input, output, deferred and active incoming
 buffers, body parser, optional trailer owner and header deadline. Keep
-the state in place while the callback uses its buffers. `paused` records
-consumer pressure. `read_paused` records the signal sent to the producer.
+the state in place while the callback uses its buffers. `hpsCanWrite()`
+checks the selected output for each direction. When retained bytes
+need a later turn, `hpsProgress()` calls `hpsRun()` once to recheck both
+directions and continue from their cursors.
 
-| Direction | Data path | Pressure received through |
+| Direction | Data path | Consumer pressure |
 | --- | --- | --- |
-| `kHpsUpstream` | Client to selected branch | Downstream Pause/Resume |
-| `kHpsDownstream` | Selected branch to client | Upstream Pause/Resume |
+| `kHpsUpstream` | Client to selected branch | `tunnelConsumerPaused(t, line, true)` |
+| `kHpsDownstream` | Selected branch to client | `tunnelConsumerPaused(t, line, false)` |
 
 Use the [directional helpers](../part2-lines-and-callbacks.mdx#dispatch-through-helpers)
 on the borrowed line. A reverse callback cannot interrupt the current
@@ -340,25 +341,29 @@ proxy handler. A same-direction forward can enter the selected receiver
 immediately. Publish the parser position and ownership of the remaining
 bytes before calling out. Forward ready raw streams directly. For startup,
 framing, pressure or work left after a yield, `hpsRun()` advances retained
-bytes on scoped worker turns. Keep waits specific to the proxy's slot
+bytes on protected worker turns. Keep notifications specific to the proxy's slot
 and the affected direction. Queued input elsewhere on the line can depend
 on this very handler.
 
 A deferred remainder occupies that direction's only delivery slot.
-`updatePressure()` [blocks that input](../part2-lines-and-callbacks.mdx#blocking-payload)
-before requesting Pause. Let the opposite direction and control
-events progress. An early final response can release a stalled upload.
-When the slot becomes available, unblock it and account for earlier
-input before inviting the producer to send more. A local release must
-respect any remaining receiver hold. The high and low watermarks are
+`updatePressure()` calls `tunnelHoldInput()` to [park later input](../part2-lines-and-callbacks.mdx#blocking-payload)
+and pause the producer. Let the opposite direction and control events
+progress. An early final response can release a stalled upload.
+When the slot becomes available above low water, `tunnelHoldPressure()`
+opens delivery while keeping the producer paused. At low water release
+the local hold. WW accounts for queued input and any remaining consumer
+pressure before inviting the producer to send more. The high and low watermarks are
 three quarters and one half of `max-pending-bytes`. A partial header
 still consumes storage but cannot by itself pause the producer. The
 parser needs the next byte to finish or reject it.
 
 One chunked body can produce many small handoffs. If the next receiver
-blocks, `hpsCanWrite()` uses `kTunnelDecisionWritable` to resume the
-body parser when the receiver opens, even without a Resume signal.
-This keeps a single input from filling the line queue with chunk fragments.
+closes its gate, `hpsCanWrite()` uses `tunnelNotifyWritable()` to
+continue when the receiver is ready. This keeps a single input from
+filling the line queue with chunk fragments. Pressure alone uses
+`tunnelNotifyPressure()`. A terminal upload can cross an advisory
+hold but still waits on `tunnelNotifyGateOpen()` for a closed body
+receiver. An opening reply or rejection can enter WW behind that gate.
 
 Only an effective chunked body allocates a trailer owner before calling out.
 Parsed trailer names borrow its saved raw header, stored with length and parsed
@@ -429,8 +434,7 @@ header expiry produces 408. Response header expiry before a final
 reply produces 504. The connect deadline runs from branch Init to the
 first genuine Est, even when a banner arrives first. Repeated Est
 cannot extend the idle deadline. The timer checks
-`tunnelDispatchAdmitCallback(s->line, s->t)` at entry. Scoped decisions
-already check the [line close deadline](../part2-lines-and-callbacks.mdx#deadline-admission),
+`tunnelDispatchAdmitCallback(s->line, s->t)` at entry. WW checks the [line close deadline](../part2-lines-and-callbacks.mdx#deadline-admission),
 including when Finish is still behind blocked input.
 
 | Event | Obligation on the same line |
@@ -446,13 +450,14 @@ different lifetimes. If the handler still owes a private suffix to a
 live reader on return, [defer Finish](../part2-lines-and-callbacks.mdx#deferred-completion)
 and complete it once the final handoff succeeds. A
 [departed reader](../part2-lines-and-callbacks.mdx#departed-reader)
-can leave an admitted write waiting on the opposite path. Release the
-corresponding input gate and Pause so that the transport can receive
-ACKs or credit. Finish follows the selected route once, under the
+can leave an admitted write waiting on the opposite path. During a
+deferred drain, `updatePressure()` requires control input and releases
+local source pressure so the transport can receive ACKs or credit.
+A deferred remainder still owns its input gate. Finish follows the selected route once, under the
 [normal close contract](../part2-lines-and-callbacks.mdx#managed-close).
 
 During quiescence the worker detaches the proxy's timers and WW
-cancels scoped decisions. The timer list confers no ownership of lines.
+cancels protocol notifications. The timer list confers no ownership of lines.
 The original owner drains the borrowed line. WW calls `hpsCleanupLine()`
 once to release both directions' buffers and trailer storage.
 

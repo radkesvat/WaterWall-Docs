@@ -70,46 +70,59 @@ both sockets closing with earlier uploads and downloads still pending.
 
 ## Transport pressure {#transport-pressure}
 
-TcpConnector records upstream Pause and Resume while connecting. Resume
-clears `read_paused` immediately but may start a read only when
-`wioIsConnected()` is true. The connect callback installs `tcpAdapterOnRead` and
-starts the first read if pressure has cleared. An outstanding Pause still
-allows Est. NIO can process read readiness before connect completion in the
-same poll, so arming reads early can discard the peer's first bytes before
-the callback exists. See `runConnectorGreetingCase()` in the TCP fixture above.
+TcpListener reads upstream and TcpConnector reads downstream. A read
+delivers bytes already taken from the socket. Forward them once and
+decide whether to start another read. A hold that arrives between reads
+can allow **one more successful read** or an earlier EOF. A hold that
+clears before the next check leaves no work behind.
 
-TcpListener may arm reading as soon as it submits Init. Apply any
-synchronous read-mode and pressure changes first. A later Pause can
-stop a read that has already started. IOCP retains a completed receive
-until reading restarts. Reapply the current read preference on subsequent
-I/O. Neither Resume nor a local wake can reopen a sealed edge or restart
-a socket after read EOF.
+- TcpListener checks the current consumer level and read preference after
+  submitting Init. TcpConnector waits for connect completion and installs
+  `tcpAdapterOnRead` before starting reads. NIO can report read readiness
+  before connect completion in the same poll. Arming reads early risks
+  losing the greeting. A held read direction still permits Est. See
+  `runConnectorGreetingCase()` in the TCP fixture above.
+- After each handoff, recheck the line, adapter and socket. Stop further
+  reads if `tunnelConsumerPaused()` is true. Also stop if
+  `tunnelProducerShouldYield()` reports half capacity **and**
+  `tunnelNeighborPayloadBlocked()` reports a blocked or queued first
+  consumer. This follows the selected path through transparent relays.
+  A decoder can still need incoming credit updates while decoded data
+  waits farther along the line.
+- At either stop, pause the WIO read and check the
+  [next handoff](../part2-lines-and-callbacks.mdx#producer-and-writer-turns).
+  TcpConnector uses `tunnelWriteDownstream()`. TcpListener uses
+  `tunnelCheckListenerRead()`, which also handles a late EOF watch.
+  The adapter registers `tcpAdapterRetryRead` in `onRetryUpstream` for
+  TcpListener or `onRetryDownstream` for TcpConnector. On a requested
+  retry, check the socket and permission again before applying the
+  current read preference and restarting `wioRead()`. This also handles a
+  receiver reopening admission after a capacity stall. Socket writes stay available. Read EOF cancels the
+  retry in the read direction, `!write_upstream`, before ordering close.
 
-After handing off a TCP read, recheck the adapter and socket. When
-`tunnelProducerShouldYield()` reports half capacity in that direction,
-stop further reads if the first consumer is blocked or still has
-input queued. Follow the selected path through transparent relays,
-including a DomainResolver after stream selection. Use one [`kTunnelDecisionWritable` wake](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
-on the adapter for that handoff.
-Waiting for the whole direction to drain could starve a decoder of
-credit updates while decoded data waits farther along the line.
-Keep writes available. A received Pause and this local wait each
-hold the reader independently. See `runPacedRead()` in `tcp_ordered_eof.h`
-for both release orders, a transparent hop, pending EOF and socket loss.
+See `runPacedRead()` in `tcp_ordered_eof.h` for both release orders, a
+transparent hop, pending EOF and socket loss.
 
 While a [ReverseServer half waits for a peer](./paired-streams.mdx#reverse-activation-and-pairing),
-it sets `watch_eof_while_paused` on that exact line before Pause. TcpListener then
-uses `wioPauseTcpReadWatchingEOF()` even if the first read has yet to start.
+it calls `lineSetWatchEOFWhilePaused(line, true)` before taking the hold.
+TcpListener uses `wioPauseTcpReadWatchingEOF()` even if the first read has
+yet to start. For example, a limiter can stop the listener before it
+delivers the last handshake byte to ReverseServer. If the listener is
+already waiting, the request makes its existing retry eligible once. On
+entry it rechecks the handoff and arms the EOF watch if still held.
+Withdrawing the request before entry leaves an otherwise blocked retry parked.
 An idle peer can retire while paused. Reporting its EOF promptly removes the
 half from matching before a later user consumes a dead spare. Either side can
-retire in this way. Leaving the wait list clears the request for future pauses.
+retire in this way. Leaving the wait list clears the request for future pauses
+with `lineSetWatchEOFWhilePaused(line, false)`. See `runLateEOFWatch()`
+in `tcp_ordered_eof.h`.
 
 On readiness backends, peek one byte on read readiness. Clean EOF orders
 close and a fatal error aborts. A positive peek leaves the data in the socket and
-disarms read interest until Resume so the loop cannot spin. On IOCP, keep the
+disarms read interest until reads restart so the loop cannot spin. On IOCP, keep the
 first [completed receive](../runtime/event-dispatch.mdx#iocp-operations)
-with data until Resume. Neither backend may skip unread bytes to observe
-a later EOF. Resume uses `wioRead()` and restores normal delivery, including
+with data until reads restart. Neither backend may skip unread bytes to observe
+a later EOF. Restart uses `wioRead()` and restores normal delivery, including
 splice on eligible chains. See `tests/reverseserver_splice_integration.py`.
 
 A direct send that leaves any bytes unsent closes the adapter's input
@@ -119,12 +132,11 @@ threshold reached suffices. Register a retained write wake for **every**
 nonempty WIO queue. A small connecting write needs that wake even if it
 never causes pressure.
 
-| Receiver | Gate before Pause | Producer notification |
-| --- | --- | --- |
-| TcpListener | Block downstream Payload | Upstream Pause or Resume |
-| TcpConnector | Block upstream Payload | Downstream Pause or Resume |
+TcpListener holds downstream input with `tunnelHoldInput(t, line, false)`.
+TcpConnector holds upstream input with `tunnelHoldInput(t, line, true)`.
+The receiver gate blocks more delivery immediately. Producers in that
+data direction see the hold at their next check.
 
-The local gate and a delivered or pending Pause have separate lifetimes.
 A socket write can finish just as the [line deadline](../part2-lines-and-callbacks.mdx#deadline-admission)
 expires. In `tcpAdapterOnWriteComplete()`, `tunnelRunDrain()` checks the
 line before the adapter acts on that progress. For example, the peer
@@ -133,29 +145,31 @@ the wake leaves the gate closed and Abort cancels `B`. See
 `runWriteWakeDeadline()` in `tcp_ordered_eof.h`.
 
 If admitted, rearm the callback while WIO still has bytes.
-At zero pending bytes, Unblock even if the producer has closed. A replay
-can block again under the same Pause. On an open edge,
-`kTunnelDecisionInputDrained` waits for this adapter's queued writes,
-including empty records. Recheck the socket, gate, pressure and edge.
-Send one Resume only after both WIO and this input have drained.
-Earlier hops can remain blocked waiting for that Resume. A later
-reply from another hop can start a new pressure cycle.
+At zero pending bytes, complete a deferred Finish or call
+`tunnelReleaseInput()` even if the producer has closed.
+[Ordered replay](../part2-lines-and-callbacks.mdx#release-and-admission)
+includes empty records. The first nonempty replay can attempt a direct
+write because the socket is already connected or accepted. A short write
+renews the hold during replay. WW keeps producers held until the socket
+and this input have both drained. Independent holds farther along the
+path still apply.
 
 WIO starts pending writes before reporting connect success. A pending
 write permits Est. A terminal send suppresses it. Keep pressure through
-replay of an Est reply already queued at this adapter. Local withdrawal
-of a delivered Pause on a sealed edge sends no Resume across it. The
-opposite socket read direction keeps its own pressure. See
+replay of an Est reply already queued at this adapter. A sealed edge cannot
+restart its producer. The opposite socket read direction keeps its own pressure. See
 `runCompletionBeforeReply()`, `runEstReplyCase()` and `runFailureAfterEst()`.
 
 UdpConnector's private DomainResolver owns the initialization backlog.
 After startup, per-destination DNS queues share one line budget. At 1 KiB
-of retained bytes or charge, Block upstream before Pause. When all these
-queues empty, Unblock to replay accepted input. Wait for this input to
-drain and recheck the shared budget before resuming the producer.
+of retained bytes or charge, `tunnelHoldUpstreamInput()` gates datagrams
+and holds their producer. When all these queues empty, release that input for replay.
 A second lookup can renew the gate during replay, even across a worker
-yield. A datagram still at the resolver can reach the connector after
-Resume and trigger a new Pause. Each UDP socket attempt sends or drops
+yield. Below the threshold, use `tunnelHoldPressure()` during release
+to preserve the existing hold while continuing to admit datagrams.
+The lookup that empties the shared budget can release that pressure.
+A datagram still at the resolver can reach the connector after
+release and trigger a new hold. Each UDP socket attempt sends or drops
 one complete datagram.
 The [receive path](#udp-dispatch) owns datagrams waiting for Init or Est
 separately.
@@ -163,7 +177,7 @@ separately.
 ## TCP adapter write accounting {#tcp-adapter-write-accounting}
 
 The socket owns one FIFO in `ww/event/wevent.c`. The adapters own the
-[pressure signals](#transport-pressure). Writes while connecting, queued
+[input holds](#transport-pressure). Writes while connecting, queued
 writes and the active write share one fixed budget per socket. WIO admits
 the entire buffer before attempting a send. It accepts an exact fit at
 16 MiB of pending bytes and 16 MiB of [queue charge](../reference/buffer-budgets.mdx).
@@ -336,8 +350,8 @@ association, including time spent connecting.
 Only a positive read or actual positive send extends an attached socket's
 idle deadline. Count a partial direct send, a later readiness write and
 native IOCP progress. A flush counts only positive writes. Enqueue,
-empty stream input, readiness without progress, discarded input, Pause,
-Resume and Finish cannot refresh inactivity. Expiry aborts that line.
+empty stream input, readiness without progress, discarded input, pressure
+changes and Finish cannot refresh inactivity. Expiry aborts that line.
 The worker's separate closing deadline never moves with transport progress.
 
 Install the idle item before publishing a socket. Refuse setup when the
@@ -371,7 +385,7 @@ one whole message. Preserve it across the queue, the write and the reply.
   idle item and the creator slot before upstream Init. Verify the idle
   membership and socket after a direct Init. On later reads the idle entry identifies the attached
   listener. Local expiry unlinks it before close and received Finish removes
-  it during cleanup. Pause drops datagrams until Resume.
+  it during cleanup. An observed hold drops incoming datagrams.
 - UdpConnector borrows that line after its private DomainResolver. It
   establishes a binding during Init and reports Est downstream. Fixed or
   pinned lines keep their peer. An unpinned packet-balanced line can select
@@ -409,13 +423,19 @@ grant extra lifetime for time spent in the worker queue. See
 `testConnectorActivity()` in the UDP fixtures.
 
 Shared UDP sockets continue to serve other peers while one line waits for
-feedback. If listener Init, connector Est or earlier delivery can still
-produce a Pause or Finish, or an earlier datagram is parked in this
+feedback. After matching a peer, check [callback admission](../part2-lines-and-callbacks.mdx#deadline-admission)
+on its normal line before discarding a datagram under pressure. A receive can
+reach the closing deadline before the worker releases a hold or sweeps
+timers. Abort only that line. See `testPausedListenerReadAtDeadline()` and
+`testPausedConnectorReadAtDeadline()` in the UDP activity fixtures.
+
+If listener Init, connector Est or earlier delivery can still
+hold the producer or close the line, or an earlier datagram is parked in this
 direction, retain whole datagrams in arrival order with
 independent route snapshots.
 
-`ww/net/udp_ingress.h` stores the first held datagram beside the stable
-feedback record. Later arrivals enter a growable STC ring. The
+`ww/net/udp_ingress.h` stores the first held datagram directly in the
+queue. Later arrivals enter a growable STC ring. The
 [default backlog limits](../reference/protocol-buffers.mdx#default-backlog)
 cover 2 MiB of payload and 8 MiB of queue charge. Count each buffer,
 packet record, copied name and one pointer of queue overhead per datagram,
@@ -424,10 +444,16 @@ would be exceeded.
 
 Move the oldest record out before arming another wait or delivering it.
 The last pop releases the entire queue. A callback can discard the suffix
-or grow the ring. On each feedback decision deliver one datagram with its own
-route, then wait for its consequences before the next. The receiver's
-limits apply at delivery. Pause discards locally held input even if a
-Resume is already queued. Earlier datagrams admitted by the dispatcher
+or grow the ring. Use `tunnelNotifyDelivery()` on the receiving adapter's
+slot and direction. On each notification, arm the remaining suffix before
+delivering one datagram with its own route. WW checks that delivery has
+settled before the next notification. The receiver's limits apply at delivery.
+
+At socket ingress, during startup and before draining each private
+datagram, sample `tunnelConsumerPaused()` for the receive direction.
+UdpListener and UdpConnector discard the arrival and any privately
+held datagrams when they observe a hold. A hold that starts and ends
+between checks leaves the queue intact. Earlier datagrams admitted by the dispatcher
 stay in flight. Socket loss, Finish and owner drain cancel the wait and
 recycle every remaining buffer. See `testReceiveEstFeedback()` and
 `testPacketDnsPressureFeedback()` in the UdpConnector fixture.
@@ -536,11 +562,11 @@ endpoint fixture.
 
 A provider close invalidates the handle and detaches the WIO immediately.
 A stale or repeated close cannot reach another endpoint. A caller may be
-inside a flow handler or even a decision on the same line. Keep the retiring
-entry in the registry and request a [listener decision](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
-with `kTunnelDecisionReady`. This lets the listener close its own slot after
-the caller returns. The attached creator slot holds the line until that
-decision, a competing received Finish or worker drain. WIO loss on the owner
+inside a flow handler or a progress callback on the same line. Keep the retiring
+entry in the registry and request a [listener turn](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+with `tunnelRequestTurn()` in the downstream direction. This lets the listener
+close its own slot after the caller returns. The attached creator slot holds
+the line until that turn, a competing received Finish or worker drain. WIO loss on the owner
 can initiate close directly.
 The slot destructor clears the exact endpoint-to-line link, cancels any
 remaining wake and releases a retiring entry. If the neighbor finishes

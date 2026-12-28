@@ -33,6 +33,9 @@ server session and submit READY with `tunnelSubmitPayload()`. Local
 admission, including queueing behind a busy carrier, permits service Init.
 A construction or admission failure stops startup before Init. The service
 slot keeps its engine reference until cleanup even when Init was canceled.
+READY, ACKs and other KCP wire controls consume
+[Payload space](../part2-lines-and-callbacks.mdx#busy-input-admission)
+when queued. The line's control allowance covers WW events such as Est.
 
 READY precedes later output on the carrier. Service Init precedes service
 pressure and stream bytes. The two lines rotate independently, so a busy
@@ -69,18 +72,23 @@ Init never reached its neighbor. See `KcpClient/common/line_state.c` and
 
 ### Pressure and ACK timing {#ack-timing}
 
-Application-side Pause/Resume controls reads on the live carrier. Each server
-service owns one hold with idempotent accounting. Resume reaches a shared
-carrier only when every service hold is clear. Relay repeated notifications
-when the aggregate holds permit them. On detachment, set the closing state
+An application reader can hold its carrier's reads. Each server
+service contributes at most one hold to the shared carrier count.
+`checkService()` samples the live service's upstream consumer level and
+requests a pressure notification. After delivery settles,
+`sessionRecheckReads()` checks the current level again before
+`sessionProgress()` removes that service's share. Only the last release reopens carrier reads.
+On detachment, set the closing state
 and clear the application link before releasing its hold. A last hold
 release allows a live carrier under normal dispatch to receive
 ACKs during drain. Session-local terminal retirement also clears its hold when
 the shared carrier survives. Before the endpoint receives Finish, withdrawal
 of an application read hold can also let ACKs through so blocked writes
-ahead of that Finish can drain. Respect other services' holds in both cases.
+ahead of that Finish can drain. A
+[parked adapter write](../reference/protocol-buffers.mdx#session-reader-departure)
+must survive that release. Respect other services' holds in both cases.
 Carrier loss and worker shutdown abort the drain.
-The carrier's advisory Pause still permits protocol updates, acknowledgements,
+The carrier's advisory hold still permits protocol updates, acknowledgements,
 retransmissions, due pings and ready wire output. A parked handoff on the
 actual destination keeps the rest of the batch in the session.
 
@@ -209,41 +217,38 @@ records still fail the session. See `caseReplyBehindFinish` and
 in `receive_cases.h`.
 
 Count queued and unacknowledged KCP segments after admitting the whole
-source payload. Above the configured threshold, block that session's
-application input before publishing pressure. ACKs can clear the gate
-when the segment count falls below the threshold. Equality preserves the
+source payload. Above the configured threshold, `tunnelHoldInput()` pauses
+the producer and gates that session's application input. Once ACKs lower
+the segment count below the threshold, `tunnelHoldPressure()` allows
+already submitted writes through while the producer stays paused. Equality preserves the
 current state. The automatic threshold saturates at `INT_MAX`. A single
 admitted payload can exceed it. Later in-flight writes stay charged to WW.
 In `caseZeroWindowReopen` the first write reaches KCP and WW holds 63.
-All 64 drain under one producer Pause when the remote window reopens.
+All 64 drain under one producer hold when the remote window reopens.
 
-The application producer stays paused while either the local KCP hold or carrier
-pressure is active. The client combines these reasons for its borrowed application;
-the server combines each session's local hold with the shared carrier state for
-that session's owned service. Publish each reason before an outward callback.
-During ordinary operation, relay carrier Pause/Resume, including repeats, only
-when that session's local hold is absent. Local hold transitions notify the
-application only while the carrier is not paused. Neither reason's Resume may
-release the other's hold.
+The application producer sees a hold while either the local KCP limit
+or the carrier consumer holds it. `sessionCarrierPaused()` reads the
+[carrier data direction](../part2-lines-and-callbacks.mdx#flow-control-roles-and-admission).
+On the client this is upstream. Each server service samples the shared
+downstream level before submitting service Init. One carrier notification
+serves all live sessions. `kcpserverProtocolProgress()` retains the engines
+while visiting them because progress can retire a sibling. Recheck the
+shared level and each service's own send pressure. If another service
+samples a change first, request a carrier turn before refreshing that
+sample. Otherwise the siblings could miss the change. See
+`caseSharedCarrierAdmission` in `session_fixture.c`.
 
-Keep the last emitted Pause through the
-[linked feedback decision](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
-on that application and carrier, including outstanding Payload delivery
-in the direction being released. A release request within one owner batch
-can precede another write that restores local pressure. Recheck both
-reasons after delivery, coalesce pending release requests and cancel the
-decision on detach, termination or worker quiescence. Separate settled
-advisory notifications still relay, including repeats.
-See `casePressureDuringCarrierBatch`, `caseParkedCarrier` and `caseAdvisorySignals`.
-
-Record the last combined signal submitted for each service. Queue a
-missing Pause after service Init when either hold remains. If the
-service submits a Resume during Init, the earlier Pause arrives first.
-Pause fan-out runs in the carrier handler. Every service has its own
-line, so all siblings receive ordered Pause submissions before a service
-callback can change the carrier state. A later Resume must still respect
-any local KCP hold. See `KcpServer/common/flow.c` and the
-`caseDeferredCombinedPressure` and `caseSharedCarrierPressureReentry` cases.
+Keep the producer held until
+[feedback on both lines](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
+settles, including outstanding Payload delivery in the direction being
+released. Another write in the same owner batch
+can restore local pressure. Recheck both reasons after delivery and
+drop the service's pending work on detach, termination or worker
+quiescence. Detaching one service leaves the carrier notification
+available to its siblings.
+See `KcpServer/common/flow.c` and the `caseDeferredCombinedPressure`,
+`caseSharedCarrierPressureReentry`, `casePressureDuringCarrierBatch`,
+`caseParkedCarrier` and `caseAdvisorySignals` cases.
 
 Incomplete KCP messages wait. A complete message larger than the local receive
 buffer, a missing flag or an unknown flag is a session-local protocol failure.
@@ -305,7 +310,7 @@ decoding. The session's own input queue still needs the same aggregate
 budget without a buffer-count cap. A native drive can receive more work
 from an inline callback. See `caseCarrierInputLimits`.
 Entries still waiting in dispatch do not use that budget. An outer application
-call copies its complete input into KCP before any pressure callback.
+call copies its complete input into KCP before updating producer pressure.
 
 In a direct pair the opposite engine can emit an entire flight during a
 single handoff. Size the default send window for the outgoing packet budget
