@@ -106,34 +106,30 @@ Finish at the proxy must queue. Even a header-only HTTP 200 needs room
 for its entire Payload charge. Overflow aborts the line and cancels
 outstanding grants. See `fullQueue()` in `http_proxy_client_queue.h`.
 
-Independently, the client limits each delivery to 2 MiB. A 2 MiB upload
-followed by one byte fits as two deliveries. A single delivery of the
-same size fails the protocol check, including after CONNECT replay.
-A response requiring parsing must fit 2 MiB of
-[queue charge](../part3-buffers-and-padding.mdx#choosing-the-right-buffer-quantity)
-after conversion. The active flow frame owns that single input and recycles
-or transfers it before returning. Header and framing carry have independent
-fixed bounds.
+The client streams each body in handoffs of up to 1 MiB. Its
+[WW input](../part2-lines-and-callbacks.mdx#receiving-input) retains a
+partial header or chunk line until the next fragment. The parser
+takes a mutable copy of a complete header. Limit each pass to 64 steps
+or 1 MiB and resume a yielded suffix ahead of a later arrival.
 
-- **Request framing.** The node advertises ten bytes of left padding. Allocate
-  the opening header in a separate checked best-fit ordinary buffer with onward
-  padding. Check actual headroom before prepending a chunk-size prefix to the
-  body wrapper. Keep the two-byte CRLF suffix in the upload handler and
-  submit it immediately after the body. The running callback prevents
-  another upload, a reverse reply or Finish from interrupting this pair.
-- **Response storage.** On CONNECT acceptance clear borrowed parsed-header
-  pointers and release response carry and the final header copy before handing
-  off queued uploads or coalesced tunnel bytes. The idle timer stays live.
-  HTTP mode keeps its parser storage
-  through body framing and trailer validation until teardown.
-- **Splice input.** The client requests no ordinary reads by default. Accept
-  either representation in every phase. Ready CONNECT data, fixed uploads and
-  response buffers wholly within a known fixed, EOF or chunk-data range can
-  transfer intact. After checking delivery size, convert metadata and mixed
-  boundary input completely through `sbufEnsureOrdinary()`. Only ordinary
-  storage reaches the parser. Conversion can temporarily add a full 2 MiB
-  ordinary payload plus onward padding. The admission limits do not bound
-  physical memory or pipe capacity.
+- **Request framing.** Allocate the opening header in a separate best-fit
+  ordinary buffer with onward padding. The client advertises ten bytes of
+  [left padding](../part3-buffers-and-padding.mdx#the-padding-contract-required_padding_left).
+  Check the encoded chunk size against that allowance and the wrapper's
+  actual headroom. Reuse an exact fit. For short headroom or a split
+  delivery, use `streamTakeBytes()` so WW reserves the replacement before
+  advancing. Each nonempty delivery makes one chunk. Prepend the size to
+  its first piece and submit CRLF immediately after the last piece.
+- **Response storage.** Release parsed-header storage immediately after
+  accepting CONNECT. Keep a response copy through trailer validation only
+  for a chunked body. Each informational response resets header scanning.
+  The idle timer stays live after CONNECT.
+- **Splice input.** The client requests no ordinary reads by default.
+  `hpStreamHeader()` and `hpStreamBodyStep()` peek at bounded metadata.
+  Forward an untouched body directly. A delimiter search can pull part
+  of a CONNECT banner or body into the wrapper's headroom. Extract that
+  suffix with [full onward padding](../reference/splice-buffers.mdx#cursor-reads).
+  See `directBuffers()` in `http_proxy_client_lifecycle_test.c`.
 
 Client callbacks handle startup, upload framing, response decoding and
 registered cleanup. Use `common/settings.c` for strict settings,
@@ -162,10 +158,11 @@ A failed handshake with pending uploads, a missed deadline or loss of
 required bytes can abort the line. See `finishReadyUploads()` in the
 client lifecycle fixture.
 
-For chunked HTTP each accepted body slice has its CRLF suffix before
-Finish can run. When the response is incomplete and admission is open,
-orderly Finish submits one terminal zero chunk. A short fixed upload
-instead aborts. For example, with a three-byte quota and a six-byte
+For chunked HTTP an orderly Finish drains any remaining pieces of the
+current chunk and its CRLF suffix. When the response is incomplete and
+admission is open, it then submits one terminal zero chunk. See
+`submitChunkAndFinish()` in `http_proxy_client_lifecycle_test.c`. A short
+fixed upload aborts. For example, with a three-byte quota and a six-byte
 chunked upload, the proxy may receive and frame `abc`. Its charge still
 stands, but a rejected `def` must never produce a zero chunk. See the
 [controller settlement rules](./limits.mdx#shared-credit)
@@ -299,11 +296,12 @@ Only authentication denial or an unavailable authentication service
 can select `fallback-node-name`. Malformed HTTP, internal lookup errors, storage
 refusal and failures after successful authentication never select it.
 
-1. With fallback eligible, preserve the original header before parsing.
-   The immutable copy occupies at most `max-header-bytes + 1` bytes.
-   Wipe it before leaving the request handler, including on refusal.
-2. Charge the original header to the output budget before branch Init.
-   Preserve its exact bytes, **including rejected credentials**.
+1. Keep the original bytes at the WW input cursor while parsing a mutable
+   header copy of at most `max-header-bytes + 1` bytes. On fallback or
+   refusal, wipe the copy before leaving the request handler.
+2. Leave the cursor in place through fallback Init. Its unread bytes
+   share the [line budget](../part2-lines-and-callbacks.mdx#busy-input-admission)
+   and include **rejected credentials**.
    Reset the destination, select TCP and mark the borrowed line with
    `lineMarkFallback()`. Keep the source identity. The fallback branch
    supplies its own address and port and bypasses the private UserController.
@@ -323,9 +321,9 @@ the [TCP close policy](./adapters.mdx#tcp-socket-close-lingering).
 ## Server direction state and pressure {#proxy-server-pressure}
 
 The proxy holds two `hps_direction_state_t` objects in its line state.
-Each direction tracks its input, output, deferred and active incoming
-buffers, body parser, optional trailer owner and header deadline. Keep
-the state in place while the callback uses its buffers. `hpsCanWrite()`
+Each tracks a header scan offset and deadline, body parser, optional
+trailer owner and one generated header. Both directions borrow their
+delivered cursors from WW on protected turns. `hpsCanWrite()`
 checks the selected output for each direction. When retained bytes
 need a later turn, `hpsProgress()` calls `hpsRun()` once to recheck both
 directions and continue from their cursors.
@@ -345,25 +343,22 @@ bytes on protected worker turns. Keep notifications specific to the proxy's slot
 and the affected direction. Queued input elsewhere on the line can depend
 on this very handler.
 
-A deferred remainder occupies that direction's only delivery slot.
-`updatePressure()` calls `tunnelHoldInput()` to [park later input](../part2-lines-and-callbacks.mdx#blocking-payload)
-and pause the producer. Let the opposite direction and control events
-progress. An early final response can release a stalled upload.
-When the slot becomes available above low water, `tunnelHoldPressure()`
-opens delivery while keeping the producer paused. At low water release
-the local hold. WW accounts for queued input and any remaining consumer
-pressure before inviting the producer to send more. The high and low watermarks are
-three quarters and one half of `max-pending-bytes`. A partial header
-still consumes storage but cannot by itself pause the producer. The
-parser needs the next byte to finish or reject it.
+A blocked direction returns `kInputBlocked` and arms a writer or
+protocol notification. Let the opposite direction and control events
+progress. An early final response discards obsolete upload input.
+A turn that consumes the other cursor calls `tunnelResumeInput()` when
+that operation has settled. Keep this callback hold independent from
+the producer pressure thresholds. At three quarters of
+`max-pending-bytes`, hold producer pressure. At half or below release
+that pressure. Exclude an incomplete scanned prefix from the drainable
+backlog because finishing that prefix requires more bytes.
 
-One chunked body can produce many small handoffs. If the next receiver
-closes its gate, `hpsCanWrite()` uses `tunnelNotifyWritable()` to
-continue when the receiver is ready. This keeps a single input from
-filling the line queue with chunk fragments. Pressure alone uses
-`tunnelNotifyPressure()`. A terminal upload can cross an advisory
-hold but still waits on `tunnelNotifyGateOpen()` for a closed body
-receiver. An opening reply or rejection can enter WW behind that gate.
+One chunked body can produce many handoffs. `hpsCanWrite()` checks
+`tunnelWrite()` or `tunnelWriteDrain()` for body or relay data.
+An opening response can enter WW behind a closed gate. A terminal upload
+crosses advisory pressure but waits for a closed receiver through
+`tunnelNotifyGateOpen()`. Keep a generated header on the proxy until
+the corresponding receiver permits submission.
 
 Only an effective chunked body allocates a trailer owner before calling out.
 Parsed trailer names borrow its saved raw header, stored with length and parsed
@@ -374,32 +369,20 @@ deadline independent. Apply the [heap policy](../part5-tunnel-anatomy.mdx#heap-a
 
 ## HttpProxyServer admission limits {#proxy-server-budgets}
 
-Let `P` be the configured `max-pending-bytes` and `D` be **2 MiB** of delivery
-headroom per direction. These limits apply across platforms, RAM profiles and
-splice settings.
+The configured `max-pending-bytes` bounds the combined working window.
+Count both directions' partial metadata and generated headers. Limit a
+body slice to the remaining room and at most 1 MiB. Header rewriting
+can expand the parsed text, so check the resulting header before
+opening the branch. A working-window refusal produces 503 when a local
+error is still possible. The header deadline and maximum header length
+apply independently.
 
-| Scope | Limit |
-| --- | --- |
-| Four working buffers | `P` logical bytes combined and at most `4 * P` allocation bytes |
-| Already delivered remainder | Up to `D` logical bytes per direction, shared by the active suffix and deferred remainder |
-| Retained logical bytes | `P + 2 * D` for the whole session |
-| One delivery | `P + D`. Only the immediately drainable prefix may exceed the remainder allowance. |
-| Each remainder's payload capacity | `max(small_capacity, 2 * D)` plus cache-line rounding. Account separately for padding, sbuf header and aligned-allocation overhead. |
-
-These bounds apply to the proxy's private storage. The
-[dispatcher budget](../part2-lines-and-callbacks.mdx#busy-input-admission)
-covers both directions of the same line, including queued handoffs.
-A body can be larger than either limit because the proxy processes
-it in slices.
-
-Keep the active suffix visible until the parser consumes, retains or
-discards it. Admission may copy a remainder to ordinary best-fit storage
-to meet the allocation bound. Count a slice once when moving it from
-deferred to working storage. Include remainders in pressure, FIFO delivery,
-early final response, error, timeout and close handling. Raw relay can
-hand off retained ordinary buffers directly without borrowing capacity
-from the opposite direction. Take up to 1 MiB of retained stream data
-per handoff and keep the suffix in its original slot.
+WW retains each unprocessed suffix in order under the
+[line budget](../part2-lines-and-callbacks.mdx#busy-input-admission).
+The budget covers delivered and queued input in both directions. Keep
+the suffix visible to pressure, early final response, timeout and
+Finish. `hpsRun()` uses a protected continuation after 64 steps or 1 MiB
+of progress. A body can span any number of turns.
 
 ### Splice handoff {#proxy-server-splice}
 
@@ -407,20 +390,15 @@ For ordinary HTTP set both read preferences on the same line before
 branch Init. CONNECT and fallback leave existing preferences unchanged.
 Accept already submitted splice input regardless of the preference.
 
-Only a ready CONNECT or fallback relay can forward a complete splice
-wrapper directly. Require receiver permission, an initialized branch
-and no older bytes waiting in that direction. Limit the pipe body to
-1 MiB. CONNECT must have submitted its success reply. The dispatcher
-takes ownership on submission and charges the resident prefix too if
-the handoff queues.
-
-For parsing, transitions or blocked deliveries, materialize the complete
-input before retaining it. Check the temporary ordinary allocation against
-the remainder bound before reading the pipe and preserve onward padding.
-The temporary input fits `P + D` and grants no additional retention. All
-HTTP body and session slots stay ordinary. The
+Raw CONNECT and fallback streams can transfer a suitable whole wrapper
+directly. CONNECT must submit its success reply first. Use
+`streamTakeBytes()` for replay and known body ranges. It restores
+[padding consumed by a peek](../reference/splice-buffers.mdx#cursor-reads)
+and can preserve a private pipe. For HTTP, inspect bounded prefixes for
+headers and chunk metadata. WW also owns mixed and blocked input. Only generated
+headers and the mutable parser copy require ordinary storage. The
 [whole-chain splice rules](../reference/splice-eligibility.mdx#protocol-parsing)
-also apply.
+apply in both directions.
 
 ## Closing the proxy and stopping workers {#proxy-server-finish}
 
@@ -445,21 +423,19 @@ including when Finish is still behind blocked input.
 | Local reply or complete HTTP response | Submit the final bytes before requesting managed close. A queued handoff stays ahead of Finish, including at a blocked receiver. |
 | Abort | Cancel outstanding work and release storage once. Never send a second response or retry the request. |
 
-The proxy's private buffers and bytes already submitted to WW have
-different lifetimes. If the handler still owes a private suffix to a
-live reader on return, [defer Finish](../part2-lines-and-callbacks.mdx#deferred-completion)
-and complete it once the final handoff succeeds. A
-[departed reader](../part2-lines-and-callbacks.mdx#departed-reader)
-can leave an admitted write waiting on the opposite path. During a
-deferred drain, `updatePressure()` requires control input and releases
-local source pressure so the transport can receive ACKs or credit.
-A deferred remainder still owns its input gate. Finish follows the selected route once, under the
+If a handler still owes a delivered suffix or a generated header to a
+live reader, [defer Finish](../part2-lines-and-callbacks.mdx#deferred-completion)
+under the original deadline. Preserve earlier writes to the surviving
+side, discard work for the [departed reader](../part2-lines-and-callbacks.mdx#departed-reader)
+and authorize only the required drain. During the drain, `hpsRun()`
+keeps control input eligible for ACKs or credit. Finish follows the
+selected route once under the
 [normal close contract](../part2-lines-and-callbacks.mdx#managed-close).
 
 During quiescence the worker detaches the proxy's timers and WW
 cancels protocol notifications. The timer list confers no ownership of lines.
 The original owner drains the borrowed line. WW calls `hpsCleanupLine()`
-once to release both directions' buffers and trailer storage.
+once to release generated headers and trailer storage.
 
 ## Focused checks {#proxy-validation}
 
@@ -478,7 +454,7 @@ groups the following checks.
 | --- | --- |
 | `http_proxy_server_lifecycle_test.c` | `singleExchange()` checks the request boundary and terminal response. `httpStartupCases()` and `connectAdmissionCases()` cover early traffic and Init refusal. `blockedRelay()`, `blockedChunkStream()`, `finalServerUpload()` and `responseEof()` exercise pressure, framing and close order. |
 | `http_proxy_server_auth.h` | `localAuthentication()` and `trackedAuthentication()` verify identity on the borrowed line. `fallbackSelection()`, `fallbackPressure()` and `fallbackDeadlines()` cover the distinct fallback path. |
-| `http_proxy_server_buffers.h` | `inputAccumulatorCases()`, `splitHeaderAtHighWater()`, `largeDeliveries()`, `trailerOwnerCases()`, `readPreferenceCases()` and `spliceRelayCases()` cover storage limits and ownership. |
+| `http_proxy_server_buffers.h` | `inputCursorCases()`, `splitHeaderAtHighWater()`, `largeDeliveries()`, `trailerOwnerCases()`, `readPreferenceCases()` and `spliceRelayCases()` cover storage limits and ownership. |
 
 Use `waterwall.http_proxy_acceptance`, `waterwall.http_proxy_connect_trojan`
 and `waterwall.http_proxy_fallback_halfclose_probe` for real transport

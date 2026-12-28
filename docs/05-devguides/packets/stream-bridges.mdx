@@ -16,54 +16,43 @@ during preparation, before any device reader starts.
 ## Delivering a stream read {#delivering-a-stream-read}
 
 Each carrier has one [bounded IPv4 parser](../protocols/stream-codecs.mdx#ipv4-stream-codec-and-batch-admission).
-On the stream worker, `PacketsToStream` can submit the first decoded
-packet to the dispatcher immediately. `StreamToPackets` authorizes its
-first valid frame during the read and waits to recheck that source before
-publication. A large batch or queued input can pause the stream reader.
-Hold the input in the direction of the read. That hold is independent of
-pressure on writes toward the same carrier.
+`StreamToPackets` selects and publishes the exact carrier transport
+before registering a candidate. TCP wins a dual offer. Refuse an unusable
+offer through the previous side. See `caseCarrierTransportChoice()` in
+`streamtopackets_ownership_test.c`.
+On TCP, WW owns the unread stream and parks later reads under the same
+[line budget](../part2-lines-and-callbacks.mdx#busy-input-admission).
+A busy reader returns `kInputBlocked` after arming its wake. This pauses
+that direction independently of pressure on writes to the carrier.
+Check both lines before resuming with `tunnelResumeInput()`. A packet
+handoff can cause another read or close the stream. The reader releases
+its hold when ready for another arrival, including a fragment needed to
+complete a partial header.
 
-A closed reader gate parks subsequent deliveries under the
-[line's queue budget](../part2-lines-and-callbacks.mdx#busy-input-admission).
-Only reads that enter the busy parser consume its
-[private FIFO allowance](../protocols/stream-codecs.mdx#ipv4-stream-codec-and-batch-admission).
-The input direction and the parser's work determine when to close the gate.
-
-- `PacketsToStream` calls `tunnelHoldDownstreamInput()` whenever it
-  defers a batch that is still draining. A packet callback can submit a
-  new read. WW keeps it behind the gate.
-- `StreamToPackets` calls `tunnelHoldUpstreamInput()` when deferring a
-  batch with at least an IPv4 header left in the stream or with additional
-  reads pending. Waiting to recheck the first extracted packet can leave
-  the gate open. On the first additional read admitted to the parser,
-  close the gate unless the source is exact UDP.
+- `PacketsToStream` can submit the first packet directly from a read.
+  After observing feedback, a retry submits up to 64 packets and yields
+  before the next batch. A blocked downstream read leaves upstream writes
+  independent.
+- `StreamToPackets` validates and authorizes one packet on the upstream
+  read. It keeps that whole packet until an independent wake can recheck
+  the generation immediately before publication on an idle packet line.
+  WW keeps the remaining TCP bytes through this wait.
 - A paused [UDP listener](../protocols/adapters.mdx#udp-dispatch) drops
-  datagrams. To admit a short burst before the first ownership recheck,
-  `StreamToPackets` waits until its private FIFO reaches 64 KiB of data or
-  1 MiB of charge before closing the gate on an incoming UDP read. A large
-  active batch can still close it immediately. See `testDatagramReadBurst`
-  and the three `udp_*_packet_loss_multiworker` namespace cases.
+  datagrams. `StreamToPackets` uses input admission to park later datagrams
+  in WW during the ownership check. It can publish up to 64 inner packets
+  from one datagram per turn. It wakes parked delivery once the current
+  record is settled. A TCP retry and a parked UDP delivery cannot replay a
+  previously published packet.
 
-After draining, switch a closed gate to `tunnelHoldPressure()` while waiting
-for feedback. A partial frame still needs its next read. Replay can close
-the gate again under the same hold. Release the hold once both lines settle.
+Received Finish allows complete admitted packets to drain, including a
+pending source check. A truncated TCP tail fails the carrier. Keep an
+owner-local continuation or a retained drain permission for the final
+batch. Abort and cleanup cancel wakes and recycle any whole packet or
+datagram held outside WW. A replacement carrier starts with empty input.
 Use [packet bytes](../part4-packet-tunnels.mdx#packet-lines-are-shared-worker-state)
-for packet-specific addresses. Shared line metadata never determines
-reader admission. See `testReaderGate()`, `testDeferredPackets()` and
-`testNestedBudget()` in both builds of
-`tests/unittests/tunnels/packet_bridges/ipv4_stream_input_test.c`.
-
-Keep the deferred callback embedded in the parser slot. Check carrier
-admission and the selected stream at the start of each independent turn.
-Finish cancels the wake before clearing the slot. A reversal waits for the
-callback to return. A local close ends the parser immediately. Hand off
-at most 64 packets to idle destinations before yielding and stop earlier
-if a handoff leaves work on a required line. Before releasing the reader
-hold, check both lines again. The last packet can itself queue another read.
-Keep the parser wake for that decision but release the exhausted batch and
-its charge. A fresh read takes over the hold with its full input allowance.
-See `testLastPacketFeedback` in
-`tests/unittests/tunnels/packet_bridges/ipv4_stream_input_test.c`.
+for packet-specific addresses. See `testReaderGate()`, `testCombinedBudget()`,
+`testFinishDuringYield()`, `testLastPacketFeedback()` and `testRecordBoundaries()`
+in `tests/unittests/tunnels/packet_bridges/ipv4_stream_input_test.c`.
 
 ## StreamToPackets return carriers {#return-carriers}
 
@@ -126,12 +115,10 @@ the return edge, consume the Ping without waiting for earlier returns
 or sending a Pong. Those returns have no destination. Waiting for them
 would keep the reader blocked, with Finish behind the next input.
 Continue parsing the admitted packet batch and release the reader as
-usual. Finish or Abort unregisters this carrier, cancels notifications
-and releases staged packets. A final read can enter the parser before
-Finish while its packet still needs a deferred source check. Finish
-cancels that check. In `streamtopackets_ownership_test.c`,
-`casePingBehindReturn()` distinguishes the packet behind the Ping from
-the packet waiting for that final check. Both pass when the reader resumes.
+usual. Cleanup unregisters the carrier, cancels notifications and
+releases staged packets. In `streamtopackets_ownership_test.c`,
+`casePingBehindReturn()` covers both a live destination and an edge
+sealed while the reader still owes complete packets.
 
 The FIFO has the [default backlog limits](../reference/protocol-buffers.mdx#default-backlog).
 Refused packets are dropped. Sending a Pong under advisory pressure keeps

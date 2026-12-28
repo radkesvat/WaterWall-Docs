@@ -324,7 +324,11 @@ or idle expiry. See `tlsclient_close_lifecycle_test.c` and
 ## Reality handoff and ordering {#reality-handoff}
 
 The endpoints share record framing in `tunnels/Internals/RealityCommon/record.c`.
-The caller owns the record and advances its sequence only after success.
+RealityClient's downstream cursor and RealityServer's upstream cursor each
+gather a five-byte header and up to 18,432 body bytes in WW. Peek the header,
+then take one complete record. An incomplete required record at wire EOF
+fails the line. The caller owns a taken record and advances its sequence
+only after success.
 During TLS 1.3 handoff, check the expected control using separate plaintext
 storage so a failed trial leaves the original bytes available. During TLS 1.2
 visitor selection, keep the original while trying a mutable copy. After
@@ -339,8 +343,10 @@ An orderly Finish would make a partial write look complete. See
 `testClientRecordRefusal()` and `testServerRecordRefusal()` in the
 Reality lifecycle fixture.
 
-The client uses a private TlsClient on the borrowed normal line. Its
-one-shot handshake callback runs inside the TLS frame. The owner can capture
+The client uses a private TlsClient on the borrowed normal line. During
+takeover TlsClient takes one complete TLS record at a time from its own
+downstream WW cursor for BoringSSL. The one-shot handshake callback runs
+inside that TLS frame and can take the unread suffix exactly once. The owner can capture
 the binding, release TLS 1.2 state and open its own application gate,
 begin TLS 1.3 drain or report failure
 with `tlsclientTunnelRejectTakeover()`. TLS handles its own refusal after
@@ -353,7 +359,9 @@ one complete record on every result. It can submit TLS protocol output.
 Send those bytes and the owner's controls through the same private TLS
 slot so a queued KeyUpdate cannot be overtaken by CONFIRM. A Close or
 Fatal result tells the caller to retire its own slot. Keep the retained
-TLS state until the authenticated boundary or cleanup.
+TLS state until the authenticated boundary or cleanup. RealityClient
+continues on its existing cursor after the ACK, including any protected
+records that arrived with it.
 
 RealityClient requires control input downstream during negotiation.
 For TLS 1.3, the wire must remain readable after TLS completion so the
@@ -415,10 +423,14 @@ aborts surviving visitors while chains and pools still exist.
 RealityServer completes the current protected write before processing
 the next one. Input submitted during protected Init or output waits on
 [that line](../part2-lines-and-callbacks.mdx#directional-dispatch).
-On delivery, check that the incoming wire bytes and unread tail fit the
-read stream's 32-bit length before appending. A visitor callback submits
-to the frontend on a different line. That line can run after the callback
-returns. Its detached visitor can never deliver protected plaintext.
+The handshake trackers can span records already sent to the visitor.
+Feed each new arrival once while WW retains any incomplete record. When a
+visitor reply rules out takeover, publish visitor mode and request
+`kNotifyTurn` on the frontend if it has an unread prefix. Only the frontend
+can access its own cursor. Its next turn, arrival or Finish forwards the
+prefix once. Cancel the request on detach. See
+`testVisitorReplyReleasesFrontendPrefix()` in the Reality lifecycle fixture.
+A detached visitor can never deliver protected plaintext.
 
 See `testServerDelayedBoundary()` in
 `tests/unittests/tunnels/reality/reality_close_lifecycle_server.c` for
@@ -436,7 +448,7 @@ the sender. Abort invokes cleanup without generating a terminal record.
 An authenticated peer `close_notify` is consumed without a reply or a
 wait for TCP EOF. A locally detected authenticated record error may produce
 one fatal alert. A received fatal alert never gets an answer. WW cancels
-startup replay on retirement. Recycle retained records during cleanup. See
+startup replay and releases unread input on retirement. See
 `reality_close_lifecycle_client.c` for repeated pressure, oversized
 plaintext admission and competing close in the final alert callback.
 
@@ -452,24 +464,22 @@ stays on the TLS error path.
 
 The original transcript is bounded to 1 MiB, including record headers and coalesced
 trailing bytes, and the handshake deadline covers incomplete input.
-Retained snapshots use compact byte copies and coalescing; never retain a full
-receive allocation for each tiny fragment merely because the logical byte count
-is below the limit. Copies carry the line pool's left padding for later replay.
-ServerHello, including HelloRetryRequest, commits the TLS route. Start
-the protected backend only after successful negotiation. Later failure
-never selects fallback. See `tlsserver_sni_fallback_test.c` for both
-outcomes after a retry.
-Starting fallback releases TLS state and disarms the deadline before Init.
-Queue the entire transcript, including the triggering plaintext input, then
-publish the selected entry and submit Init. Retire on failure to initialize
-that entry. Only an attached branch can receive a final transcript. A
-refusal inside branch Init discards it. A source close caused by reverse Est
-can follow a successful Init and already submitted bytes.
+Leave the wire cursor in WW during the trial. A split prefix can start
+with a lone `0x16`. Feed the BIO only the newly arrived segment, using
+`streamArrival()` before mutation. The library owns its trial copy.
+Discard empty stream arrivals and allow compaction so a one-byte delivery
+cannot pin an entire receive allocation. Once the bytes look like TLS,
+only a configured SNI decision still needs the original transcript.
 
-Hold later input behind the startup FIFO. The fallback entry inherits
-the current client read hold on attachment. After branch Init, mark the
-branch initialized and release the startup barrier. A scheduled replay
-can add its own local hold while the branch is blocked.
+ServerHello, including HelloRetryRequest, commits the TLS route. Consume
+the retained trial input at that point. Start the protected backend only
+after successful negotiation. Later failure never selects fallback.
+See `tlsserver_sni_fallback_test.c` for both outcomes after a retry.
+
+Starting fallback releases TLS state and disarms the deadline before Init.
+Leave the triggering input behind the earlier transcript in WW. Only
+an initialized branch can receive the original bytes. An advisory hold
+inherited at Init and reverse Est follow the [shared rules](./fallback.mdx).
 The protected branch combines pressure as described under
 [handshake and plaintext pressure](#handshake-pressure).
 See `TlsServer/common/fallback.c` and

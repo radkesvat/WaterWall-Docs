@@ -80,10 +80,12 @@ for deployment guidance.
 ## Source map {#source-map}
 
 The node entry points in `upstream/payload.c` and `downstream/payload.c`
-check worker admission and line state before handing the buffer to one
-implementation. Follow child input upstream on MuxClient and downstream
-on MuxServer. Follow carrier input in the opposite direction. The selected
-handler takes ownership of the buffer, including on refusal.
+borrow [delivered input](../part2-lines-and-callbacks.mdx#receiving-input).
+MuxClient takes one child item upstream. MuxServer takes one downstream.
+The encoder owns that buffer on every outcome. In the opposite direction
+the carrier parser borrows the stream cursor. WW keeps its unread suffix.
+Every owned carrier publishes TCP before Init, so the receiver can borrow
+that stream even while reading the Credit Mux preface.
 
 | Responsibility | WaterWall source |
 | --- | --- |
@@ -92,7 +94,7 @@ handler takes ownership of the buffer, including on refusal.
 | Attach endpoint operations and configure Credit Mux | Each node's `common/line_state.c` |
 | Manage line state, index CIDs and track local producer holds | `MuxCommon/src/mux_line.c` |
 | Decode carrier input, bind Reactive receive budgets and observe pressure | `MuxCommon/src/reactive/receive.c` and `retention.c` |
-| Park and replay ordered deliveries on a normal line | `tunnel_queue.c`, `tunnel_dispatch.c` and `tunnel_progress.c` in `ww/net/` |
+| Park and replay ordered deliveries on a normal line | `tunnel_input.c`, `tunnel_queue.c`, `tunnel_dispatch.c` and `tunnel_progress.c` in `ww/net/` |
 | Check Reactive writer readiness and schedule turns | `MuxCommon/src/reactive/writer.c` and `encode.c` |
 | Bind carrier output, submit Reactive Mux Data and controls, and release writers | `MuxCommon/src/reactive/output.c` |
 | Manage associations, detached queues and teardown | Each node's `common/helpers.c`, `common/line_state.c` and `instance/stop.c` |
@@ -147,7 +149,7 @@ identity breaks a tied score. Existing children keep their associations.
 
 After choosing an active carrier, initialize the child and transfer its
 **downstream** receive direction before publishing the CID in the list or
-map. A borrowed line can already have charged work. Use
+map. A borrowed line can already have queued deliveries and retained decoder input. Use
 `lineTryRebindBudget()` with the parent's stable receive budget and
 `child-buffer-limit` as the ceiling. Refusal leaves the old binding and
 all its work intact. Unwind provisional ownership and abort an unstarted
@@ -484,8 +486,13 @@ The pump alternates input and ready work. A CID waiting for shared credit,
 its own Release, peer FlowResume or carrier availability runs again when its
 condition changes. Reentrant carrier input joins the stream. After 256
 steps or 2 MiB of handoffs, `wloopDefer()` schedules another turn on the
-same worker. Keep the session map and pending work in the parent inventory
-until destruction.
+same worker. Inspect the next frame before holding carrier input. A partial
+header, a split Release or a Data body waiting for its first byte must
+admit more input. A complete control or a deliverable body waits for the
+next turn. Commit a nonempty Data length once and keep the remaining
+count across the turn. See `testInputAtPumpLimit()` in
+`muxcommon_credit_parent_test.c`. Keep the session map and pending work in
+the parent inventory until destruction.
 
 Check the carrier at pump entry and each attached child when the pump
 visits its CID. A carrier wake can run before that child's queued Finish
@@ -532,8 +539,16 @@ If the service finishes during first-frame assembly, discard the observed
 prefix before releasing it. Keep the header and remaining length so later
 arrivals still align with the following frame.
 
-On each yield, charge the carrier stream against the space left by attached
-queues. A yielded turn can still contain complete frames. Once ready input
+Only the carrier's protected callback may advance its WW cursor. A writer
+or timer wake can run the pump without a cursor and request
+`tunnelResumeInput()` for an earlier blocked read. A closing service with
+an incomplete first request requests a carrier turn to discard the observed
+prefix. Count each arrival once and withhold credit until the bytes leave
+the cursor and settle at their destination.
+
+On each yield, charge the carrier's retained buffers and segment metadata
+against the space left by attached queues. A yielded turn can still contain
+complete frames. Once ready input
 has drained, apply the incomplete-frame limit too. Compact the actual retained
 capacity if needed. A few bytes in large allocations must fit the assembly
 allowance or fail that parent.
@@ -572,10 +587,12 @@ credit for committed Data.
 
 ## Parent streams and decoded child queues {#mux-parent-streams-and-decoded-child-queues}
 
-Each parent owns a [fixed-header splice stream](../reference/buffer-containers.mdx#fixed-header-splice-stream).
-Append carrier input before dispatch. Cache the eight-byte header and
-validate the declared length even for an unknown CID. Publish the CID
-and remaining length before a callback. Resolve the child again on each
+Each carrier receives a [WW stream cursor](../reference/buffer-containers.mdx#stream-input).
+Use `streamDiscardEmpty()` and peek the eight-byte header. Validate the
+declared length even for an unknown CID. Copy the decoded fields, consume
+the header once and publish the remaining length before a callback.
+Both roles declare a maximum gather of 1 MiB for Data. Keep unread bytes
+on the carrier, including partial headers. Resolve the child again on each
 chunk. Check the linked child's admission before refreshing activity or
 retaining input for it. A control such as a duplicate Open can retire
 the parser itself.
@@ -635,13 +652,17 @@ in `mux_multihop_cases.h`.
 
 A Reactive parser turn finishes the operation that reaches **64 operations
 or 4 MiB of buffer charge**. Count controls, discards and empty frames.
-When decodable work remains, schedule a worker continuation and hold carrier
-input with `tunnelHoldInput()` until the parser catches up. The continuation
-runs independently of carrier reads. A blocked child or an incomplete frame
+When decodable work remains, schedule a worker continuation and return
+`kInputBlocked`. Keep the registered drain token through the wake.
+A live carrier retries through `tunnelResumeInput()`. During deferred
+Finish borrow a fresh `tunnelInput()` and process complete frames before
+checking truncation. A blocked child or an incomplete frame
 must leave carrier input open so that the next read can complete this frame
 or deliver another CID's traffic.
-Enforce the logical incomplete-input limit after consuming ready bytes
-and complete controls. A coalesced read can exceed one maximum frame.
+A partial header or control at EOF fails the carrier. An unfinished
+Data body can also have zero available bytes. Fail the affected live
+child before detaching its siblings. A coalesced read can exceed one
+maximum frame.
 
 Credit Mux validates each declared Data length against its offer and keeps
 [packed receive queues](#packed-receive-queues). A dispatcher handoff
@@ -651,10 +672,11 @@ still has to settle before the session can release that byte range.
 
 Consider an eight-byte header split after its first three bytes.
 
-1. Gather three bytes, then five from the next delivery. Recycle an
-   exhausted source. Leave body bytes in their original buffer or pipe
+1. Leave three bytes in WW and return `kInputReady`. Peek eight when
+   the next delivery supplies the missing five. Consume that header. Leave body bytes in their original buffer or pipe
    until extraction. Opening a child alone allocates no pipe.
-2. Transfer a suitable whole source or assemble independent ranges in order.
+2. Use `streamTakeBytes()` to transfer a suitable whole source or
+   assemble independent ranges in order.
    Move pipe bodies pipe-to-pipe where possible. Copy resident prefixes
    and ordinary bytes as needed. Use the returned buffer because ordinary
    fallback can replace the proposed destination.
@@ -664,14 +686,15 @@ Consider an eight-byte header split after its first three bytes.
 4. WW charges the resulting record to the child's receive direction and
    the current binding. If a split retains two allocations, both count.
    A whole-buffer transfer leaves no assembly charge.
-5. The next receiver can forward into another gate. WW releases the popped
-   record before entry and charges a new record if the forward queues.
-   Sample wire pressure after that traversal. Once WIO owns unsent
-   bytes they leave WW's queued byte count. Socket pressure still applies.
+5. At receiver entry the delivery record leaves the queue. An unread
+   prefix stays charged with its segment descriptor. A queued forward
+   adds its new delivery record. Sample wire pressure after that traversal.
+   Once WIO owns unsent bytes, socket accounting and pressure apply.
 
 | Resource | Lifetime |
 | --- | --- |
-| Parent stream, eight-byte cache and child index | Parent initialization through cleanup |
+| Carrier input | WW owns delivered bytes through consumption or cancellation. A view expires at callback return. |
+| Parsed frame fields and child index | Parent initialization through cleanup |
 | Reactive carrier output binding | One binding on the carrier's outgoing direction. WW owns queued frames and releases the binding after the last participant leaves. |
 | Reactive receive group and directional bindings | One group per carrier. A binding can survive its CID, Mux slot and carrier. Keep its owner and accounting until WW releases it. |
 | Reactive capacity waiter | One entry per measured batch waiting for room or an earlier writer, including a deferred empty pair. WW keeps any original Payload. A high-water hold alone needs no capacity entry. |
@@ -699,6 +722,8 @@ allowance, the frame limit or the wire format.
 
 Mux uses `sbufGetQueueCharge()` for each retained buffer. For a queued
 Reactive child or carrier Payload, WW adds `tunnelQueuedEventSize()`.
+Retained input includes `tunnelInputSegmentSize()` for each live segment.
+Temporary gathers, replacements and splits must also fit during overlap.
 Even an empty Payload has a charge. Use
 `sbufTryComputeQueueCharge()` for a proposed packed block capacity.
 Check for overflow when adding the carrier stream charge to the total
@@ -719,14 +744,14 @@ that buffer waits in WW.
 | --- | ---: | --- |
 | Splice socket read request | 1 MiB in every profile | Per attempt. A positive short read produces a shorter valid buffer. |
 | Frame payload | 1 MiB | Inclusive wire maximum, independent of pool and pipe geometry. |
-| Retained incomplete input | 1 MiB + 8 bytes | Received logical bytes including the cached header. A larger remainder closes the parent after ready input drains. |
+| Retained incomplete input | 1 MiB + 8 bytes | Maximum Data frame on the wire. The parsed eight-byte header leaves the WW cursor before a complete body is required. |
 | `max-children` | 128–10,000 slots | Per parent. Closing Credit Mux sessions occupy slots until both Done obligations complete. |
 | `child-buffer-limit` | 4–128 MiB charge | Inclusive Payload ceiling for one Reactive receive direction across all hops. Credit Mux uses strict packed limits. |
 | `child-buffer-resume-threshold` | 512 KiB payload | Use [wire pressure](#destination-flow) on queued logical bytes. Zero in Reactive Mux disables the byte trigger and requires no queued Payload for release. |
 | `parent-buffer-limit` | 8–512 MiB charge | Assembly plus bound Payload charges on one parent. See [Reactive admission](#receive-pressure) and [Credit Mux sizing](#packed-receive-queues). |
 | `parent-write-buffer-pause-threshold` | 1–4 MiB charge | Close Reactive Mux Data admission and [hold participating producers](#producer-holds). |
 | `parent-write-buffer-resume-threshold` | 256 KiB–2 MiB charge | Release Reactive Mux producer holds at or below it while transport is writable. |
-| `parent-write-buffer-limit` | 4–512 MiB charge | One ceiling across all queued hops in the outgoing Reactive carrier direction. Exact fits pass. Temporary shortages park the child input. See [required controls and impossible batches](#batch-publication). Credit Mux uses this limit for [staging and encoding](#sending-and-feedback). |
+| `parent-write-buffer-limit` | 4–512 MiB charge | One ceiling across all queued and retained input in the outgoing Reactive carrier direction. Exact fits pass. Temporary shortages park the child input. See [required controls and impossible batches](#batch-publication). Credit Mux uses this limit for [staging and encoding](#sending-and-feedback). |
 | [`memory-budget`](#node-memory-budget) | Disabled | Total reserved buffer capacity across all workers of one node. An exact fit admits the parent. |
 | `detached-buffer-limit` | 2–256 MiB charge | Per instance and worker. Reaching it rejects the newly blocked detached child. L2 defaults to 256 MiB. |
 | `detached-child-limit` | 4,096–12,000 children | Same scope and rejection rule for blocked children. L2 defaults to 12,000. |
@@ -790,7 +815,7 @@ this capacity, when WW calls `dispatchReleaseBindings()` on the carrier.
   its owner releases it.
   Moving bindings alone frees no node capacity. Charge writable and blocked
   work even when [detached limits](#detached-queues) are disabled. Return
-  each charge once on cancellation or before entry.
+  each charge once when WW consumes, transfers or cancels that storage.
 
 Check for zero remaining reservations at instance destruction. A worker
 stop hook can return while a neighboring owner still has borrowed lines
@@ -805,8 +830,9 @@ carrier has a separate [write budget](#mux-outgoing-parent-queues).
 At L2 a 128 MiB child ceiling shares a 512 MiB
 receive budget with siblings and assembly. Apply the configured ceiling
 as supplied. It replaces the line's default Payload limit for that direction
-and can raise the total above 8 MiB. Count Payloads at all queued hops in
-that direction, including those produced by another tunnel.
+and can raise the total above 8 MiB. Use `lineInputCost()` across all
+hops in that direction, including queued records, delivered prefixes,
+segment descriptors and overlapping storage needed during processing.
 
 ```text
 parent receive usage = retained assembly charge
@@ -816,12 +842,11 @@ parent receive usage = retained assembly charge
 Maintain this identity whenever the parser yields or waits. At the start of
 its outer turn, release the previous assembly reservation once. Reconcile
 capacity after each consumption. A pipe body shrinks with use. Consuming a
-resident prefix or shifting an ordinary cursor preserves capacity. The
-cached header contributes logical incomplete-input bytes without a buffer
-charge. Missing bytes cost nothing. Before leaving the parser, settle
-`splicestreamCharge()` against the remaining room, compacting only for a
-strict saving. A partial body and ready bytes deferred to another turn
-both contribute.
+resident prefix or shifting an ordinary cursor preserves capacity.
+Before leaving the parser call `streamSettle()` with the remaining
+room. Reserve the actual `streamRetainedCost()` in the receive budget.
+A partial header, a body prefix and ready bytes deferred to another turn
+all contribute. Parsed fields and missing bytes add no retained charge.
 
 WW admits each Payload against the directional ceiling and parent budget
 together. An **exact fit succeeds**. The next queued Payload can fail while
@@ -855,16 +880,16 @@ Reactive Mux uses WW's [ordered delivery](../part2-lines-and-callbacks.mdx#direc
 for all queued carrier output. `muxReactiveBindOutput()` sets the
 `parent-write-buffer-limit` on the **upstream** direction of MuxClient's
 owned parent or the **downstream** direction of MuxServer's borrowed carrier.
-It replaces that direction's ordinary 8 MiB Payload allowance, even for
+It replaces that direction's default data allowance, even for
 smaller limits. The other direction retains its own allowance. Refuse to
 start the parent if another owner already bound this direction or if its
 existing charge cannot transfer. Credit Mux uses [staging and a single
 carrier handoff](#sending-and-feedback).
 
-Every queued hop in the bound direction shares this ceiling, including
-output from other tunnels. For example, a queued Data record leaves WW
-before the next tunnel processes it. If that tunnel queues an expanded
-buffer, WW charges the new record against the same ceiling. A later
+Every hop in the bound direction shares this ceiling, including output
+from other tunnels. A Data record leaves the queue at entry, but a
+receiver can retain some or all of its bytes. If that receiver queues
+an expanded buffer, WW charges the new record against the same ceiling. A later
 enqueue that exceeds the limit aborts the carrier even when the original
 Mux batch fit. A socket's [private output](./adapters.mdx#tcp-adapter-write-accounting)
 has separate accounting.
@@ -906,7 +931,7 @@ for readiness and encoding.
 | --- | --- |
 | Ready | Check the complete batch against remaining room, including an exact fit. Recheck authorization and the deadline before entry. Commit the entire batch once. |
 | Blocked | If earlier output or another writer can make room, park the original WW record and any later Finish. Leave the parent charge and Open state unchanged. |
-| Impossible | WW aborts the child. Unrepresentable length fails that child. A batch too large for the empty direction also fails the parent if the CID was already open. Close parent admission before grant settlement. |
+| Impossible | WW aborts the child. Unrepresentable length fails that child. A batch that cannot fit even after earlier work drains also fails the parent if the CID was already open. Close parent admission before grant settlement. |
 
 A client abort before Open publishes no Open, Data or Close. An orderly
 Finish with no preceding Payload instead owes Open and Close together.
@@ -924,6 +949,15 @@ Keep the selected writer across a yield, then check again. An essential
 control may have consumed the space. Admission, grant denial or
 cancellation passes the turn even without a change in charge.
 Neither a low-water transition nor a new socket read is required.
+
+Check remaining room with `lineInputCost()`. If the batch cannot fit,
+`lineDrainableCost()` identifies queued work and retained bytes that
+can drain independently. A decoder waiting for its next header fragment
+cannot free its prefix until Mux supplies another frame. If only that
+prefix remains and the next batch exceeds the ceiling, report Impossible.
+Recheck on wake because a queued frame can become such a prefix.
+`caseCarrierPrefix()` in `mux_writer_cases.h` covers an exact fit,
+one byte short and a timed drain on both carrier directions.
 
 For example, with 6 MiB charged against an 8 MiB limit, a batch costing
 3 MiB including the records can wait even below a 7 MiB high watermark.
@@ -953,12 +987,12 @@ Pause and hard settings accept integers in `[1, INT_MAX]`. Resume accepts
 
 | Mode | Default Pause | Default Resume | Use |
 | --- | --- | --- | --- |
-| Reactive | `min(W / 4, 4 MiB)` | `min(W / 16, 2 MiB)` | Gate Data on all outgoing carrier Payload charges. |
+| Reactive | `min(W / 4, 4 MiB)` | `min(W / 16, 2 MiB)` | Gate Data on undelivered carrier output and current pressure. |
 | Credit | `W / 4` | `min(W / 16, 4 MiB)` | Validate settings. [Credit and staging](#sending-and-feedback) govern writers. |
 
 Overriding one field leaves the others unchanged. Require
 `0 <= resume < pause < hard` without clamping. Report all three effective
-values on failure. Zero Resume requires an empty writable direction.
+values on failure. Zero Resume requires a writable direction without queued output.
 
 For example, on L2, a child can add Data while its parent transport is
 paused. The batch that takes the shared charge to 4 MiB or more is accepted
@@ -1107,7 +1141,11 @@ child line. Let Q be
 `lineQueuedCost().bytes`, N be `lineQueuedPayloadCount()` and T be the
 effective `child-buffer-resume-threshold`. Count the current lengths after
 any split, merge or expansion. Exclude controls, carrier assembly, siblings,
-the opposite direction and private output such as WIO.
+the opposite direction and private output such as WIO. Delivered
+decoder input is outside Q and N. For example, if the first byte of a
+two-byte header triggered FlowPause on its own, the next byte might never
+arrive. `caseRetainedChildHeader()` in `mux_delivery_cases.h` checks T = 1
+and T = 0, including a parent loss with queued and retained data together.
 
 | Condition | Wire decision |
 | --- | --- |
@@ -1182,7 +1220,8 @@ actual cleanup.
 
 1. On orderly carrier Finish settle complete accepted input in order.
    Reactive Mux may defer Finish across the bounded parser continuation.
-   Credit Mux uses `muxCreditFinishInput()` for existing sessions. Neither
+   Credit Mux uses `muxCreditFinishInput()` for existing sessions and
+   defers another bounded pass when needed. Neither
    starts new services or sends through the lost carrier. Abort and
    shutdown skip further parsing. Fail a stream known to have lost
    required bytes.
@@ -1190,8 +1229,8 @@ actual cleanup.
    first outward callback. Cancel the parser, timers and output wakes.
    Release unusable assembly and unsent carrier output.
 3. In `muxReactiveDetachParent()`, visit every receive binding, including
-   empty directions and retired CIDs. Transfer each to the worker's stable
-   detached budget under its child ceiling. A 40 MiB backlog cannot
+   empty directions and retired CIDs. Transfer queued and retained costs
+   together to the worker's stable detached budget under the child ceiling. A 40 MiB backlog cannot
    simply return to the default line budget. If transfer fails, keep the old
    budget alive and charged while WW aborts that child and cancels its work.
 4. After the whole group is detached, abort any child that lost required
@@ -1235,8 +1274,8 @@ the accepted bytes and ordered Finish with no live Mux association.
 - Check quotas at transfer, on growth and on every transition to blocked.
   Reaching either enabled quota aborts the responsible child. Remove
   blocked quota as soon as the last held Payload becomes eligible or
-  is canceled. Continue charging any queued Payloads. With only a queued
-  Finish, retain the binding at zero charge until WW calls `release`.
+  is canceled. Continue charging queued and retained storage. With only a
+  queued Finish, retain the binding at zero charge until WW calls `release`.
 
 Credit Mux transfers its independent packed queues. Read the child's
 current consumer level when transferring a packed queue. Its

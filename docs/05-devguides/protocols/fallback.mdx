@@ -19,14 +19,13 @@ borrowed input line. They preserve its established destination decision and
 source identity. A raw-stream handoff with an unset destination uses TCP.
 [HttpProxyServer](./http-proxy.mdx#httpproxyserver-fallback-association)
 also selects fallback on the borrowed line. It publishes TCP before branch
-Init and replays the original request through its own HTTP buffers. The
+Init and replays the original request. The
 fallback branch supplies its backend address and port.
 
 TrojanServer, VlessServer, VmessServer and TlsServer use
-`Internals/FallbackReplay` for retained replay, batch assembly and delayed delivery
-on their borrowed normal client line. The node still selects the branch,
-reconstructs the exact transcript, submits Init and owns
-its close policy and line-state destruction. The component does not create or
+`Internals/FallbackReplay` for batch assembly and delayed delivery on their
+borrowed normal client line. The node selects the branch, leaves the original
+bytes in its upstream input, submits Init and owns its close policy and cleanup. The component does not create or
 destroy a line or introduce a configurable node.
 
 Declare the fallback with [`topologyBranch()`](../runtime/topology.mdx#resolve-layers)
@@ -39,169 +38,63 @@ independently. See `tunnels/VlessServer/instance/chain.c` and
 `tests/support/c/fixtures/protocols/proxy_server_topology.h` for coverage
 of the controller, resolved fallback layer and expanded chain limit.
 
-Use the resolved [entry](../runtime/topology.mdx#selected-edges) at runtime.
-Use the same two-argument function `task(t, line)` for the server's
-scheduled replay and its [writer retry](../part2-lines-and-callbacks.mdx#producer-and-writer-turns)
-in `onRetryUpstream`. The task locates the server's embedded replay
-and calls `fallbackReplayOnTask()`. TlsServer's downstream wire output
-and VmessServer's downstream UDP replies each have a separate writer.
+Publish the fallback phase and call `fallbackReplayBegin()` before
+submitting Init to the resolved [entry](../runtime/topology.mdx#selected-edges).
+The branch [inherits current pressure](../part2-lines-and-callbacks.mdx#pressure-before-init).
+On success call `fallbackReplayMarkInitialized()` and `fallbackReplayInitDone()`
+inside the same protected frame. Only the initialized branch can receive
+the transcript. A refusal during Init discards it. A reverse Est generated
+by Init waits for the current callback to return, so a source close on
+that Est can follow successful replay.
 
-Publish the phase and the complete transcript with `fallbackReplayBegin()`
-before submitting branch Init. The selected branch
-[inherits current receiver pressure](../part2-lines-and-callbacks.mdx#pressure-before-init).
-Keep the Init barrier separate from the wider input barrier. Release the
-former when branch submission survives. An independent caller outside a
-loop callback can receive source Finish before the Init call returns.
-Discard its transcript in that case. In a flow handler or authentication
-callback, a branch's reverse Est waits for the enclosing callback.
-A resulting source close follows already submitted startup bytes.
-Never replay a second copy.
-
-When a flow callback opens the branch, input submitted back to that slot
-during Init or replay waits in the
-[receiver queue](../part2-lines-and-callbacks.mdx#busy-input-admission).
-Submit the initial zero-delay transcript as one batch. After that send
-returns, forward each new delivery in order as soon as the local FIFO
-is empty and no drain is scheduled. Time already spent in the dispatcher
-requires no extra loop turn. An advisory hold allows this handoff. A
-[blocked branch](../part2-lines-and-callbacks.mdx#blocking-payload)
-keeps the input in its own dispatch queue ahead of Finish. Apply transcript
-limits and compaction only when replay actually takes the input.
-
-An independent caller opening the branch can receive input before Init
-returns. That input can join the transcript while the startup
-barrier is still set. For example, `caseZeroDelayStartupPreservesFifo()`
-in `tlsserver_fallback_finish_lifetime_test.c` opens with `first`. During
-Init the branch submits `-init` and, after checking the inherited hold,
-`-pause`. Opening from a flow callback yields three ordered deliveries. Opening independently
-allows one merged delivery of `first-init-pause`. Both paths preserve the
-same bytes.
-
-An independent send can also admit input while the helper is still
-handing off an earlier batch. At zero delay the helper handles this
-overlap according to the caller's policy.
-
-| Consumer | Input arriving during an active helper send |
-| --- | --- |
-| VlessServer, VmessServer | Retain it in the local FIFO and schedule one coalesced owner-loop deferral when the send returns. |
-| TrojanServer | Append it to the FIFO. The caller drives ordered output. |
-| TlsServer | Submit immediately if no older entry or scheduled drain remains. A busy branch queues this delivery. |
-
-Compare `caseZeroDelayQueuedInput()` and `caseZeroDelayPrivateBacklog()`
-in `tests/support/c/fixtures/protocols/fallback_replay_server_suite.h`.
-The former enters the server through dispatch, so the first send has
-returned before the next upload arrives. The latter calls the helper
-independently, so a second upload can encounter the active send.
-
-The embedded deferral borrows the line state. At entry,
-`fallbackReplayDeferred` checks the owner's slot and
-[closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission)
-before running the replay task. Scheduled line tasks and protected writer
-wakes already receive that check from WW. Replay destruction cancels
-the deferral before clearing its state. See `caseExpiredDeferral` in
-`tests/unittests/tunnels/fallback/fallback_replay_test.c`.
-If Finish arrives first, it settles the retained FIFO synchronously under
-the branch initialization and close rules.
-Later input cannot overtake retained bytes. A positive configured delay uses one
-scheduled FIFO drain in every mode, including when jitter chooses zero milliseconds.
-When a scheduled batch becomes due, check `tunnelWriteUpstream()`
-before removing bytes. On Waiting, hold this server's upload input.
-A branch can have an earlier handoff parked at admission, an active
-pressure hold or both. The
-[writer wake](../part2-lines-and-callbacks.mdx#producer-and-writer-turns)
-rechecks both before taking a piece. Send at most 1 MiB per handoff.
-Use `tunnelYieldWriter()` for an already due suffix, leaving the
-bytes charged without another delay. Settle the last write's feedback
-before releasing the producer. A source Finish cancels
-the wait and follows the [terminal rules](#delayed-fallback-batches-before-closing).
-See `caseBlockedLargeReplay` in
-`tests/support/c/fixtures/protocols/fallback_replay_server_suite.h`.
-
-Publish the Closing phase or finished-side guard before a terminal
-handoff. A flow frame protects the active slot. A scheduled line task
-already holds a physical reference, and the zero-delay deferral checks
-owner admission before taking its own reference. A live line can have
-a retired replay owner. Stop immediately on `kFallbackReplayGone`.
-Once the fallback branch is open, a refusal to retain or schedule
-required input makes the stream incomplete. TrojanServer, VlessServer
-and VmessServer call `tunnelFailLine()` to prevent an orderly Finish.
-[Registered cleanup](../part2-lines-and-callbacks.mdx#managed-close)
-still owns all accepted bytes and wakeups. See
-`caseScheduleRefusalClosesAndReleasesTranscript`.
+At zero delay, submit the delivered transcript immediately in pieces
+of at most 1 MiB. Later arrivals each pass through `inputForward()`.
+A submission during Init or a handoff waits in the [receiver queue](../part2-lines-and-callbacks.mdx#busy-input-admission).
+It cannot reenter the busy slot, change the batch in progress or overtake
+the initial bytes. An advisory hold still permits forwarding an admitted
+batch. A blocked receiver queues its own input ahead of Finish.
 
 ## Shared fallback replay ownership {#shared-fallback-replay-ownership}
 
-`Internals/FallbackReplay` consumes the moved transcript and every submitted
-buffer on every result, including refusal. Admission refusal recycles the input;
-scheduling refusal leaves retained input owned by replay until node cleanup.
-The node closes the affected line without recycling transferred input again. Its embedded
-FIFO reserves storage lazily and binds to the node's stable replay budget.
-Moving an already-bound transcript preserves its accounting; attaching an
-unbound transcript admits all bytes and queue charge transactionally.
-The batch byte limit is inclusive and checked before retention.
-Replay configuration and pool geometry stay immutable while their lines are
-active, so admission also proves the later batch's allocation geometry.
+The server's WW input holds both the original transcript and later delayed
+bytes. Keep the cursor at the first uncommitted byte during classification.
+The [normal line's data budget](../part2-lines-and-callbacks.mdx#busy-input-admission)
+covers the received buffers, undelivered records, retained segment storage
+and any temporary space required for gathering or splitting a batch.
+A binding change moves the full charge. Keep protocol limits such as
+[TLS ClientHello admission](./tls.mdx#tlsserver-sni-fallback-admission)
+at the parsing stage. Once the branch has been selected, a delayed batch
+can span several handoffs.
 
-| Positive delay | Logical bytes | Queue charge |
-| --- | ---: | ---: |
-| TrojanServer and VlessServer | 2 MiB | 8 MiB |
-| TlsServer | 1 MiB | 8 MiB |
-| VmessServer | 2 MiB | 8 MiB |
+For a positive configured delay, arm one line task even when jitter
+selects zero. More deliveries may join that batch without restarting
+the delay. Mark this input drainable so that it counts toward producer
+watermarks. Byte-only coalescing can compact many small arrivals.
+The timer's [one-shot drain](../part2-lines-and-callbacks.mdx#managed-close)
+gives the task a protected turn to reacquire the upstream view.
+Register the same task as the server's `onRetryUpstream`. Both entries
+call `fallbackReplayOnTask()`.
 
-These inclusive limits come from each node. TrojanServer and VlessServer reuse
-upstream accounting. Zero-delay replay and authenticated TCP keep their own
-ordering rules. The replay FIFO charges `sbufGetQueueCharge()` even when its
-input includes private pipes. [Part 3](../part3-buffers-and-padding.mdx#choosing-the-right-buffer-quantity)
-explains why this differs from the wrapper allocation.
+Call `tunnelWriteUpstream()` before taking any due bytes. Hold later input
+when the writer waits for the next receiver's gate, delivery or pressure.
+Yield after each 1 MiB piece with a suffix. The suffix stays due and no
+second timer is armed. Recheck the final handoff before reopening input.
+A scheduling refusal or loss of required replay bytes fails the line.
+See `caseBlockedLargeReplay` in
+`tests/support/c/fixtures/protocols/fallback_replay_server_suite.h` and
+`caseQueuedStartup`, `caseRetainedBudget` and `caseSpliceBatch` in
+`tests/unittests/tunnels/fallback/fallback_replay_test.c`.
 
-TLS, Trojan and VLESS opt into pressure compaction for positive-delay replay.
-If ordinary input fits the byte limit but its backing storage charge
-cannot be admitted, first try coalescing the pending batch and incoming input
-into one best-fit ordinary buffer. Prove that the replacement fits the budget
-before consuming the sources. This also applies to the initial transcript.
-Keep FIFO order, onward padding and the original scheduled drain; do not compact
-on every fragment. Splice batches retain their representation-aware path, and
-zero-delay entry boundaries stay unchanged. Compaction does not bypass byte
-limits or make these per-line allowances a process-memory guarantee.
+## Delayed fallback batches before closing {#delayed-fallback-batches-before-closing}
 
-A sole buffer with sufficient onward padding transfers directly. Mixed batches
-preserve FIFO with exact range movement, including resident prefixes and private
-pipe bodies; unavailable splice storage selects a complete ordinary result.
-Detaching releases the queue's budget contribution before handing the batch
-onward. Destroy replay before asserting the node budget empty or zeroing its
-storage, on the line's owner worker using that worker's pool. Task cancellation
-does not borrow a worker pool or settle owner-only replay state; normal owner
-cleanup remains authoritative. These rules preserve each consumer's existing limits and representation
-capabilities.
-
-## Delayed Fallback Batches Before Closing {#delayed-fallback-batches-before-closing}
-
-A task keeps the allocation alive, but does not keep the protocol active.
-Never park a received upstream Finish behind a playback timer.
-
-1. Mark the previous side finished. Submit no Est or payload
-   toward it. If the branch is still initializing, discard retained bytes.
-2. For an initialized branch, detach the bounded FIFO into at most one
-   final batch using the original pool, representation rules and padding.
-   Its admission limits already prove that the batch fits. An empty FIFO
-   requires no output.
-3. Submit the batch in the incoming direction, even under an advisory hold.
-   A competing close at the receiver can retire that hop. Reverse feedback
-   queues behind the traversal and cannot reopen the finished side.
-4. Return to WW. It orders Finish along the selected direction and
-   invokes the registered cleanup. A submitted final payload precedes
-   Finish even across a worker yield. Abort cancels pending work and
-   runs cleanup without submitting a final batch or terminal marker.
-
-Positive-delay tasks have no cancellation handle. Clear their FIFO during
-close. The line scheduler skips retired participants and releases its hold.
-Cancel the embedded zero-delay deferral explicitly. WW cancels the
-writer when the slot retires. An exact delay
-beyond Finish would require an independent session with its own buffers,
-timer and branch resources. The close path in
-`tests/support/c/fixtures/protocols/fallback_replay_server_suite.h`
-checks both a competing close and delayed delivery after retirement.
-
+Upstream Finish cancels the ordinary retry and gives the server a view
+of delivered input. Submit all remaining bytes in order to the initialized
+branch, with at most 1 MiB in each handoff. Finish need not wait for a
+timer or an advisory hold. WW orders the branch's Finish after those
+submissions and revokes the timer's access before clearing the slot.
+An outstanding line task can retain the allocation until its cancellation
+settles. It cannot deliver a second copy. Abort releases retained input
+without submitting bytes or a terminal marker.
 
 ## Fallback response order {#fallback-response-order}
 

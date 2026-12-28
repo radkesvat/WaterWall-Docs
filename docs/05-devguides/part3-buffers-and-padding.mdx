@@ -17,7 +17,7 @@ Before changing a Payload callback, establish three facts. Who owns the
 node prepend? The answers depend on the callback, the buffer representation
 and the chain's padding contract.
 
-Read `ww/bufio/shiftbuffer.h`, `ww/bufio/buffer_pool.h` and the setting for
+Read `ww/net/tunnel_input.h`, `ww/bufio/shiftbuffer.h`, `ww/bufio/buffer_pool.h` and the setting for
 `required_padding_left` in each relevant `instance/node.c`. For shared
 helpers and protocol-specific limits, follow the applicable references below.
 
@@ -35,19 +35,25 @@ helpers and protocol-specific limits, follow the applicable references below.
 
 ## Buffer ownership {#buffer-ownership}
 
-The [dispatcher](./part2-lines-and-callbacks.mdx#busy-input-admission)
-owns each whole queued buffer until entry or cancellation. A gate or
-capacity retry keeps that delivery in place with its charge.
-On entry the Payload handler takes ownership. Its partial frame, active
-write or unsent suffix belongs to the protocol until transferred or
-recycled. A [hold](./part2-lines-and-callbacks.mdx#flow-control-roles-and-admission)
-can delay the next delivery. It cannot put a consumed prefix back into
-dispatch. Follow each buffer through refusals and callbacks that close the line.
+The [dispatcher](./part2-lines-and-callbacks.mdx#receiving-input) owns
+queued input and delivered bytes that remain at the receiving cursor.
+Each Payload handler borrows an `input_t *` for one slot, one direction
+and one call. Never save the view, a [stream view](#decoding-across-payload-deliveries)
+or a pointer into either one. Keep parser state, timing and credit in
+the tunnel. WW retains an incomplete frame or a delayed stream write
+until the handler advances, the line fails or the slot retires.
+
+Use `inputHasItem(input)` before operating on an item during a retry
+or Finish. An empty arrival still has a buffer. Each whole-item
+operation advances once, including on an empty datagram. On a
+stream it operates on the unread part of the first visible segment.
 
 | Action | Ownership after the action |
 | --- | --- |
-| Forward with `tunnelNextUpstreamPayload()` or another Payload dispatch helper | Ownership transfers on every call. [Directional dispatch](./part2-lines-and-callbacks.mdx#directional-dispatch) can deliver, queue or recycle the buffer. Never inspect, reuse or free it afterward. |
-| Keep the buffer locally | Release it through the owning worker's pool or transfer it later. If an error requires closing the line, recycle any locally owned input first. |
+| `inputForward(input)` | WW advances the cursor, then submits the item to the selected neighbor in the receiving direction. The default relay does this. |
+| `inputTake(input)` | The tunnel owns the returned buffer. Transfer it or release it through the owning worker's pool. Account for anything held by an independent owner. |
+| `inputDrop(input)` | WW recycles one intentionally consumed or discarded item. Loss of required stream data calls for `tunnelFailLine()`. |
+| Send an owned buffer with `tunnelNextUpstreamPayload()` or another Payload dispatch helper | Ownership transfers on every call. [Directional dispatch](./part2-lines-and-callbacks.mdx#directional-dispatch) can deliver, queue or recycle the buffer. Never inspect, reuse or free it afterward. |
 | Submit to a queue or reader | Check the [helper's refusal contract](./reference/buffer-containers.mdx). Some consume the input on every result. |
 | Call a helper that can replace storage | Use its returned pointer. Discard aliases to the previous allocation. A checked conversion refusal can leave the original caller-owned. |
 
@@ -86,8 +92,10 @@ See the [submission and lifetime preconditions](./runtime/line-tasks.mdx#schedul
 ### Final FIFO ownership across independent lines {#independent-final-fifo}
 
 On one normal line, [defer Finish](./part2-lines-and-callbacks.mdx#managed-close)
-while accepted private data waits for delivery, credit or a writer turn.
-Keep the queue and exact drain wake alive until completion or cancellation.
+while required final output waits for delivery, credit or a writer turn.
+Get the remaining input from `tunnelInput(t, line, upstream)` in the
+Finish handler and again on each authorized drain turn. Keep the exact
+drain wake alive until completion or cancellation.
 A leg or session that must outlive the original line needs independent
 ownership before detachment. Publish the detached association and
 transfer every queue, active reservation, provider item and relevant budget once.
@@ -201,7 +209,7 @@ allocations, copies, syscalls, callbacks or ownership changes. They neither
 consume bytes nor expose private pipe metadata as payload.
 
 An empty view alone cannot establish EOF or the need for more input. Logical
-bytes may already be in the pipe. Use a staged reader, a range helper or
+bytes may already be in the pipe. Use the stream view, a range helper or
 explicit materialization to read those bytes.
 
 ### Choosing the right buffer quantity {#choosing-the-right-buffer-quantity}
@@ -646,12 +654,17 @@ VLESS UDP requests its fixed two-byte prefix.
 
 ## Choosing a container or reader {#choosing-a-container-or-reader}
 
-Choose by representation, retained boundaries and parsing obligation. These
-helpers do not choose the node's protocol limits or callback direction.
+Use WW's receiving cursor for ordinary ordered input on a live line.
+Avoid a second FIFO for those bytes. The lower-level containers serve
+independently owned work such as transport output, replay on a surviving
+line or shared, indexed storage. Preserve protocol and configured limits,
+and choose the helper by representation and ownership.
 
 | Need | Helper and canonical contract | Representation and ownership |
 | --- | --- | --- |
-| Retain separate buffers in FIFO order | [BufferQueue](./reference/buffer-containers.mdx#bufferqueue-splice-ownership) | Ordinary or splice. Push transfers ownership on success. A failed try-push leaves the caller in control. Pop transfers it back |
+| Parse or pace stream input from Payload | [`stream_input_t`](./reference/buffer-containers.mdx#stream-input) | Borrowed from one resolved stream edge. WW owns and charges unread input |
+| Keep a datagram, packet or pending transport choice intact | [`input_t`](#buffer-ownership) | Whole items only. Take before transferring to another owner |
+| Retain separate buffers in FIFO order for an independent owner | [BufferQueue](./reference/buffer-containers.mdx#bufferqueue-splice-ownership) | Ordinary or splice. Push transfers ownership on success. A failed try-push leaves the caller in control. Pop transfers it back |
 | Inspect/search a byte stream across storage entries | [BufferStream](./reference/buffer-containers.mdx#bufferstream-representation-inspection-and-extraction-contracts) | Ordinary only. Push takes ownership and can coalesce entries. Storage boundaries are not records |
 | Gather variable protocol metadata before extracting a body | [Staged buffer reader](./reference/buffer-containers.mdx#staged-buffer-reader) | Ordinary or splice. Successful try-push takes ownership. The caller retains refused input. |
 | Control fixed-header extraction and custom pressure policy directly | [Splice stream](./reference/buffer-containers.mdx#fixed-header-splice-stream) | Ordinary or splice. The caller coordinates draining and admission |
@@ -665,55 +678,65 @@ lists the corresponding headers.
 
 ## Decoding across Payload deliveries {#decoding-across-payload-deliveries}
 
-A single delivery can complete several frames or only part of a header.
-Consider two bodies, `abc` and `de`, each with the example length prefix.
-The table shows the three deliveries in hexadecimal.
+Only a [resolved byte-stream edge](./runtime/topology.mdx#choosing-an-l4-payload-kind)
+provides a `stream_input_t *` through `inputStream(input)`. A UDP
+datagram, a worker packet and a pending choice all return `NULL`.
+The two views share a position. With `[abc][def]` delivered, peek four
+bytes twice to read `abcd` twice, consume two, then take two to obtain
+`cd`. The next `inputForward(input)` sends `ef`. A submission queued
+behind this call stays invisible throughout.
 
-| Delivery | Reader action | Output |
+| Operation | Effect |
+| --- | --- |
+| `streamAvailable(stream)` | Logical unread bytes across all delivered segments, including private-pipe bodies |
+| `streamPeek(stream, n)` | Borrow a contiguous, read-only prefix without advancing. Earlier peeks remain valid. Copy the fields you need before mutation or a callout |
+| `streamConsume(stream, n)` | Consume a validated header, skipped body or other completed range |
+| `streamTakeBytes(stream, n)` | Consume exactly that range and transfer one owned buffer with onward padding |
+
+Before a byte operation establish `0 < n && n <= streamAvailable(stream)`.
+Validate wire sizes and addition before computing a frame extent. A missing
+fragment requires `kInputReady` so it can arrive. After the availability
+check, a null peek or take means WW has failed the line. Stop immediately.
+[Budget checks](./part2-lines-and-callbacks.mdx#busy-input-admission)
+cover retained capacity and any overlapping work space.
+
+Peeking into a pipe can use [some of the current item's headroom](./reference/splice-buffers.mdx#cursor-reads).
+If a delimiter search reads into the body or a protocol replays the
+inspected bytes, use `streamTakeBytes()` to restore full onward padding.
+
+A byte decoder can call `streamDiscardEmpty(stream)` before parsing.
+This retires empty segments even inside a fragmented header and permits
+[coalescing](./reference/buffer-containers.mdx#stream-input). For operations
+that depend on arrival boundaries, keep each item intact. With
+`[][abc]`, `inputHasItem(input)` is true, `inputLength(input)` is zero
+and `streamAvailable(stream)` is three.
+
+### A split length and coalesced frames {#split-frame}
+
+The UDP-over-TCP decoder reads a two-byte big-endian length. A delivery
+can contain a partial header, several complete frames, or both.
+
+| Delivery | Decoder action | Output |
 | --- | --- | --- |
-| `00` | Retain the first header byte. The two-byte header is incomplete | None |
-| `03 61 62` | Gather `00 03`, validate length 3, retain two body bytes | None |
-| `63 00 02 64 65` | Complete the first body. Then parse the next complete header and body in the same drain | `abc`, then `de` |
+| `00` | Leave the unfinished length in WW | None |
+| Empty TCP delivery | Retire the empty segment and keep the first byte | None |
+| `03 61 62` | Peek the length 3. Wait until five bytes are available | None |
+| `63 00 00 00 02 64 65` | Finish the first frame and parse the next two | `abc`, one empty datagram, then `de` |
 
-For a normal flow decoder, initialize a `splice_frame_reader_t` in its
-final location in Init. Supply a two-byte header size, zero nested bytes,
-a retained charge limit and the finalized splice-output capability.
-The reader borrows the owner-worker pool until destruction.
+Keep the length prefix until the entire datagram is available. Consume
+the two validated bytes once. For a nonempty body use `streamTakeBytes`.
+A zero length still needs a real empty output buffer. Submit the owned
+datagram in the incoming direction. See `tunnels/Internals/udp_over_tcp.h`
+and `tests/unittests/tunnels/udp_over_tcp/udp_over_tcp_splice_test.c`.
 
-1. Call `tunnelBeginFrameInput()` with the tunnel, line, reader, delivered
-   buffer and node name. Return on false. The helper consumes the buffer,
-   handles empty input and aborts the line if the reader refuses admission.
-   Input submitted to this slot during a drain waits in the
-   [line queue](./part2-lines-and-callbacks.mdx#busy-input-admission)
-   for its own callback.
-2. During a drain, `spliceframereaderPeekHeader()` returns `NULL` until the
-   header is complete. Decode its two bytes into a local value and reject
-   zero for this protocol. Header pointers are borrowed until reader
-   mutation. Do not retain one across extraction or callbacks.
-3. If `spliceframereaderBodyReady(reader, length)` is false, end this drain
-   and keep the incomplete frame for the next delivery. If true,
-   `spliceframereaderTakeFrame()` consumes the header and body and returns the
-   sole owned body buffer with onward padding. Forwarding that buffer transfers
-   its ownership again. Drain all complete frames in this delivery.
-4. The current [flow callback](./part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks)
-   protects its own normal slot. For an independent drain, hold a reference
-   across delivery and check slot permission before resuming the drain. Check
-   `spliceframereaderIsAttached()` if the embedded reader can retire.
-   If the slot or reader became unavailable, return without accessing
-   destroyed state or calling `EndDrain()`. A reader stored elsewhere
-   needs its own allocation-lifetime proof.
-5. On a normal stop for incomplete input, call `spliceframereaderEndDrain()` while
-   the reader is live. It settles retained charge and clears the drain guard.
-   Failure or a truncated required frame at Finish calls for
-   [Abort](./part2-lines-and-callbacks.mdx#managed-close). Destroy the reader
-   in registered cleanup. Release any temporary line reference on each path.
-
-This sequence preserves FIFO order across worker turns and needs no extra payload to
-flush a complete second frame. It also works when body bytes are in a private
-pipe. Resident length alone cannot decide body readiness. The concrete
-`tunnels/UdpOverTcpClient/downstream/payload.c` loop demonstrates this ownership
-and lifetime pattern. UdpOverTcp accepts empty datagrams, while this worked
-example requires a nonempty body.
+Bound the turn by frame count and bytes. A batch of empty datagrams
+can represent hundreds of thousands of frames. If complete frames remain
+after the turn, [request a continuation](./part2-lines-and-callbacks.mdx#receiving-input)
+and return `kInputBlocked`. When Finish arrives, drain complete frames
+before checking for truncation. A final `00 00` still emits one empty
+datagram. A lone `00` requires [Abort](./part2-lines-and-callbacks.mdx#managed-close).
+For an incremental body, remember the remaining length even when the
+cursor is empty. EOF with a nonzero remainder also fails the stream.
 
 ## Common buffer mistakes {#common-buffer-mistakes}
 

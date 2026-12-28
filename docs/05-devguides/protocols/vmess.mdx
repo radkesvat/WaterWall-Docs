@@ -97,11 +97,10 @@ and yields between complete records at 1 MiB of output or earlier if
 the application already has 64 pending deliveries or reaches the
 [early yield point](../part2-lines-and-callbacks.mdx#busy-input-admission). The
 carrier keeps the unread wire suffix charged to its existing input budget.
-An owner-loop wake validates the carrier and application before resuming.
+A protected retry validates the carrier and application before resuming.
 If the application still lacks capacity, use
 [`tunnelNotifyCapacity()`](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
-on its downstream queue. The application then requests a turn on
-the carrier. Count empty and parked Payloads. Unrelated
+on its downstream queue. The application resumes the carrier through WW. Count empty and parked Payloads. Unrelated
 traffic on the carrier does not delay a new batch. Complete records
 continue under advisory pressure. A verified empty outer record terminates the
 association. Each accepted application datagram retains its record boundary.
@@ -112,7 +111,8 @@ toward an open wire side after request submission. False omits that record
 and preserves full close, including strict counter exhaustion. Both settings
 accept valid incoming EOF. Finish never starts a request.
 
-On direct TCP, the client consumes available input in the Payload callback.
+Direct TCP also processes bounded batches. At Finish resume complete
+records or an admitted upload suffix before the final close.
 On downstream Finish, check the [record boundary](#vmesscommon-and-vmessclient-ordinary-records)
 before recording a normal close. An incomplete length or body aborts the line.
 An application-initiated close can discard an unfinished reply.
@@ -141,31 +141,28 @@ deterministic in independent vectors; production draws fresh request material at
 first transmission commit. Mutable cipher/SHAKE contexts stay on the line's worker;
 temporary, session and node-owned key material is wiped at its lifetime boundary.
 
-Both endpoints use the shared ordinary record reader in `VmessCommon` to gather
-framed body lengths, validate them through the codec, assemble one incomplete body,
-and authenticate/decode a complete record. The reader retains its own partial length
-prefix and body reservation, borrowing the caller's queue, active input buffer and
-reservation during each read. It makes no tunnel callbacks and owns no line reference.
-Handshake parsing, raw unframed forwarding, server authentication/fallback, packetaddr
-routing, statistics and connection lifetime remain in each node. Either endpoint can
-be built without the other.
+Both endpoints call `vmessRecordPrepare()` on the
+[wire input cursor](../part2-lines-and-callbacks.mdx#receiving-input).
+The helper peeks at the exact ordinary or authenticated length. After
+validating it once, consume just the prefix. The body codec retains
+`pending_wire_length`, padding and the pending bit. An incomplete
+length or body must admit the next fragment, even at the end of a
+64-record turn. Only a complete record can wait for output capacity.
+On retry, reuse the prepared length. `vmessRecordTake()` extracts
+the exact body with onward padding and opens it in place. The reader
+owns no queue, line reference or partial buffer. Raw TCP bypasses it.
 
-At transport EOF, both endpoints check `vmessRecordReaderIncomplete()` after
-consuming the last available framed TCP input. A partial length prefix or a
-pending body means the record was cut short. The body is pending even when
-only its length arrived. Between records, transport EOF is sufficient for
-orderly Finish without an explicit termination record. Raw TCP (`zero`)
-bypasses the record reader.
-
-Count every received byte once as ownership moves from queued or active wire input
-into a partial record prefix or body. Reserve the complete ordinary body's allocation
-charge as soon as its validated length selects storage; reserve logical body bytes only
-as they arrive. Announced but missing body bytes consume no logical-byte allowance.
-Release prefix bytes when their length is consumed, and settle the body's reservation
-before returning decoded output or authenticated EOF. Reader destruction releases any
-remaining prefix/body accounting and recycles its incomplete body through the bound
-pool; node cleanup settles the source queue and active input reservation. All borrowed
-storage, pools and budgets must outlive their corresponding ownership.
+At transport EOF, first process complete delivered records. Remaining
+wire bytes mean a partial length or body. A pending positive length
+means truncation even if the first body byte never arrived. A prepared
+zero-length body in framed NONE is a complete termination record. Retry
+it even when the cursor has no bytes. Encrypted termination requires
+the complete authenticated body. See `udpTailAtCapacity` in
+`vmess_client_runtime_test.c` and `recordTailAtCapacity` in
+`vmess_runtime_test.c`. Between records,
+transport EOF can end the connection without an explicit termination
+record. Test `vmess_record_reader_test.c` with the real dispatcher,
+including a zero charge allowance that refuses a required split.
 
 ### Request and record limits {#request-limits}
 
@@ -193,18 +190,13 @@ Drop native empty/oversized local UDP without splitting
 or request emission. An empty framed record is termination;
 verify its encrypted tag before accepting EOF.
 
-Each client direction has inclusive 2 MiB logical and 8 MiB allocation
-charge limits. Compact short ordinary fragments into a smaller pool
-tier when beneficial before admission. Apply these limits at delivery,
-including reader workspace acquired between handoffs. Later input waits in
-the [line dispatcher](../part2-lines-and-callbacks.mdx#busy-input-admission)
-until the active callback returns. Both directions share the line's
-Payload allowance. WaterWall controls have a separate reserve.
-A queued VMess terminal record still consumes Payload space.
-Retained remainders and incomplete fragments keep reservations. Release
-each reservation and owned buffer once on handoff, refusal or close.
-Deliver complete decoded records incrementally. The receive queue and
-wake cover coalesced UDP input that cannot finish in one turn.
+On the client, queued and retained application or wire fragments share
+the [line budget](../part2-lines-and-callbacks.mdx#busy-input-admission).
+Count received wire bytes once per fresh arrival. A retry of that
+cursor cannot advance a counter twice. Split large TCP input at
+1 MiB per turn, then encode records at the separate plaintext bound.
+Finish sends the admitted upload suffix before its optional terminal
+record. A queued VMess terminal record still consumes Payload space.
 
 Server unauthenticated input stays
 limited to 64 KiB: a large early plaintext burst can exceed that wire allowance after
@@ -298,8 +290,8 @@ for wire cleanup. Otherwise abort the wire.
 See `parkedUploadDuringWireClose` and `parkedUploadWithResponseSuffix` in
 `tests/unittests/tunnels/vmess/vmess_runtime_test.c`.
 
-If input remains at Finish, `vmessserverFinishInput()` cancels the independent
-parser wake and defers Finish on A. Request
+If input remains at Finish, `vmessserverFinishInput()` cancels the
+ordinary peer wait and defers Finish on A. Request
 [`tunnelNotifyDelivery()`](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
 on B for its earlier uploads. If B still owns this handoff when delivery
 settles, it requests `tunnelNotifyIdle()` on A with drain permission.
@@ -387,7 +379,8 @@ UDP reply already admitted can proceed. The borrowed wire owns the
 [downstream writer](../part2-lines-and-callbacks.mdx#producer-and-writer-turns)
 for private output. Check the current association before releasing a hold.
 
-The wire owns `pending_down`. In `common/flow.c` the writer takes up to
+The wire owns `pending_down` because accepted replies can outlive
+their TCP service or arrive from several independent UDP backends. In `common/flow.c` the writer takes up to
 64 datagrams per turn in FIFO order. Each entry includes its original
 sender envelope. Frame one complete entry at a time on the wire. Consumer
 pressure stops that writer. Use `tunnelYieldWriter()` to start a wire turn from
@@ -448,6 +441,12 @@ leave requests waiting until their handshake expires. When another build fails
 before an older retry fires, replace the timer for the new deadline. See
 `authenticationCacheRetry` in `tests/unittests/tunnels/vmess/vmess_runtime_test.c`.
 
+Copy only the 16-byte AuthID into the authentication job. Keep the
+original request and coalesced records unread in WW until a protected
+turn can inspect the result. `authLookupFinished()` requests that
+turn. An eligible fallback consumes the same cursor. A recognized
+request consumes its authenticated envelope before decoding records.
+
 AuthID and session replay tables are shared by all workers of one VmessServer instance, with
 full-key equality and atomic admission. Keep AuthID marks through the entire inclusive 120-second
 past/future window, including the future edge. A nondecreasing wall-clock cutoff prevents a
@@ -491,18 +490,18 @@ Native UDP drops empty replies; packetaddr encodes their nonempty address envelo
 
 Each unauthenticated carrier retains at most 65,536 logical input bytes under
 the node-wide `auth-pending-max-bytes` allowance. Consumed AuthID/header bytes remain charged to
-that allowance until authentication or fallback selection settles. Per-direction ordering and
-fallback queues have inclusive 2 MiB logical and 8 MiB allocation-charge bounds.
-Popped active buffers retain their reservations across callbacks. Incomplete bodies have one
-bounded ordinary allocation; completed bodies are handed onward before parsing later records.
-An advisory hold on an ordinary TCP consumer does not itself require a queue.
+that allowance until authentication or fallback selection settles. The carrier's [line budget](../part2-lines-and-callbacks.mdx#busy-input-admission)
+covers the incoming wire bytes, including any fallback transcript.
+The independent reply FIFO retains its own 2 MiB logical and 8 MiB
+allocation-charge bounds. Its active suffix keeps the original
+reservation until submitted or canceled.
 
 A TCP service or UDP backend is a different normal line. A single wire
 read can decode into many separate deliveries. To give other callbacks
 a turn, allow up to 64 records per pass, counting pending deliveries from
 previous wire reads across all associated destinations against that
-limit. The wire retains the remaining input,
-including its active head and reservation. Further bytes join behind it.
+limit. WW retains the remaining input ahead of later arrivals. Capacity or
+delivery notifications wake the carrier, including during deferred Finish.
 For TCP, split large raw output at 1 MiB and resume when the service
 queue has capacity. For UDP, finish the previous batch's assigned
 deliveries before resuming. If a direct handoff seals a member, keep
@@ -526,8 +525,7 @@ does not promise delivery of unsubmitted application replies at strict exhaustio
 `send-termination=false` suppresses only optional outgoing empty framed EOF; valid
 incoming EOF remains authenticated and accepted, and raw zero has no framed EOF.
 
-Fallback restores every inspected byte before untouched carrier input and secures replay ownership
-before branch Init. Only unknown credentials or unavailable authentication before recognition can
+Fallback leaves every inspected byte in place until the branch accepts Init. Only unknown credentials or unavailable authentication before recognition can
 select fallback. Recognized time/replay, integrity, command/option and resource failures never do.
 [Scheduled fallback](./fallback.mdx#shared-fallback-replay) waits for permission.
 Source Finish follows the same terminal rules as VlessServer.

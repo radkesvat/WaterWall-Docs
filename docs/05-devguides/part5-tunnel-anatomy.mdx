@@ -162,23 +162,30 @@ An ordinary middle node relays [transport Est](./part2-lines-and-callbacks.mdx#e
 promptly and tracks protocol readiness separately. A [plain transform](./doc1.mdx#a-minimal-tunnel-skeleton)
 needs no hooks to propagate pressure.
 
+**Use one Payload signature for both directions and all transports.**
+The receiver borrows `input_t *` and returns `input_result_t`. Use
+`inputForward()` for an unchanged item or `inputTake()` to acquire an
+owned buffer. A [stream parser](./part3-buffers-and-padding.mdx#decoding-across-payload-deliveries)
+leaves incomplete bytes in WW and returns `kInputReady`. Keep parser state
+in the slot. Neither a view nor a pointer into it survives callback return.
+
 **Register the operation that may need another turn.** Choose the
 [data direction](./part2-lines-and-callbacks.mdx#flow-control-roles-and-admission)
 first. Use `onRetryUpstream` for uploads and `onRetryDownstream` for replies.
 After checking the constructor result, assign one named
 `void` function taking `(tunnel_t *, line_t *)` in each direction
-that can wait or yield. For example, SpeedTestClient generates uploads.
+that uses a producer or writer retry. For example, SpeedTestClient generates uploads.
 
 ```c
 t->onRetryUpstream = speedtestclientOnProduce;
 ```
 
-In a different constructor, StreamFragmenter writes fragments it already
-owns and can hold its upload input.
-
-```c
-t->onRetryUpstream = streamfragmenterDrain;
-```
+For a blocked input, arm the wake before returning `kInputBlocked`.
+The retry hook or another independent wake can request
+`tunnelResumeInput(t, line, true)` to continue an upload. WW supplies
+a fresh view and applies the returned readiness on the next protected
+turn. A decoder yielding with runnable work can call `tunnelYieldInput()`
+before returning `kInputBlocked`.
 
 The owner starts work by calling the named operation. Only WW invokes
 the field. On each normal line this slot can have
@@ -207,7 +214,7 @@ on the shared packet line.
 
 **Choose headers by operation.** The ordinary examples above need only
 `#include "wwapi.h"` for the shared API. `net/tunnel.h` also provides
-`net/tunnel_flow.h`, and checked Payload admission.
+`net/tunnel_input.h`, `net/tunnel_flow.h` and checked Payload admission.
 The ordinary flow API includes `tunnelCancelRetry()` and its directional forms.
 None of these ordinary headers includes the advanced flow, progress or
 shaper headers. Include each dependency where it is used. A header that
@@ -314,7 +321,7 @@ field. Avoid overloading an unrelated field or allocating separate storage
 solely to keep the old layout. Respect memory budgets and alignment requirements
 without treating the previous `sizeof` as a limit.
 
-The shared declarations use `WW_EXTERNAL_NODE_ABI_REVISION` **57**.
+The shared declarations use `WW_EXTERNAL_NODE_ABI_REVISION` **58**.
 Build external libraries against the host headers. Export
 `waterwallNodeLifecycleAbiVersion()` returning `WW_EXTERNAL_NODE_ABI_VERSION`
 from `ww/node_builder/node_library.h`. The loader rejects a missing or
@@ -332,7 +339,9 @@ and `lineCanStartWork()` under the usual
 The [directional helpers](./part2-lines-and-callbacks.mdx#dispatch-through-helpers)
 call functions in `ww/net/tunnel_dispatch.c` directly. Checking a selected
 edge with `tunnelNeighborIsAttached()` or `tunnelCanSend()` also requires the
-runtime. The [checked Payload API](./part2-lines-and-callbacks.mdx#checked-payload)
+runtime. Operations on the opaque `input_t` and `stream_input_t` views
+require that same runtime, including `inputTake()` and `inputDrop()`.
+The [checked Payload API](./part2-lines-and-callbacks.mdx#checked-payload)
 in `ww/net/tunnel_admission.h` is exposed through `ww/wwapi.h` and uses
 the same runtime. Dispatch frames and queue records remain private.
 [Managed input holds](./part2-lines-and-callbacks.mdx#release-and-admission),
@@ -371,8 +380,12 @@ together.
 Check the affected shared declarations and their callers.
 
 - `tunnel_t` holds the node's flow handlers, optional [topology hooks](#private-children),
-  lifecycle hooks, `onLineCleanup`, optional Payload admission tables and
-  a transport-refusal limiter. The three `TunnelProgressFn` hooks
+  lifecycle hooks, `onLineCleanup`, [input requirements](./runtime/topology.mdx#input-budget),
+  optional Payload admission tables and a transport-refusal limiter.
+  `TunnelFlowRoutinePayload` takes `(tunnel_t *, line_t *, input_t *)` and
+  returns `input_result_t`. A `TunnelPayloadSender` such as a packet
+  publication helper still transfers an owned `sbuf_t *` and returns `void`.
+  The three `TunnelProgressFn` hooks
   `onRetryUpstream`, `onRetryDownstream` and `onProtocolProgress` are
   separate from the four `TunnelPacketSignalFn` handlers. Verify their
   offsets and that of the aligned `state` array.
@@ -392,8 +405,9 @@ Check the affected shared declarations and their callers.
   The line keeps all queued events in submission order. A normal line
   also holds the ordered `ready_receivers` list
   and a separate list of close actions. It embeds its own
-  [queue budget](./part2-lines-and-callbacks.mdx#busy-input-admission)
-  and two directional bindings with cached Payload costs. Initialize
+  [data budget](./part2-lines-and-callbacks.mdx#busy-input-admission)
+  and two directional bindings that distinguish queued work, all charged
+  data and retained work that can drain independently. Initialize
   both bindings only at the allocation's final address.
   `progress_slots` indexes receivers with pending work in either
   direction. The line's `progress_link` and `progress_ready` track
@@ -439,12 +453,14 @@ and `tests/unittests/external_node_abi.cmake` for loader checks.
 `tests/unittests/core/legacy_node_compatibility_test.c` checks that the
 host and library agree on the offsets of tunnel state and per-line protocol
 state. The host delivers events to an external endpoint. The fixture checks
-inline queries, directional retry delivery, cancellation on Abort,
+empty stream and packet handoffs, checksum intent, inline queries,
+directional retry delivery, cancellation on Abort,
 cleanup, packet signals and Finish absorption and lifecycle order.
 The host exercises repeated requests, cancellation and rearming for a
 paused producer. The module gets one turn when eligible. Abort cancels
 a pending turn without entry.
-The module uses only public header definitions and inline queries.
+The module uses public headers without linking the runtime. The fixture
+passes the host's input and allocation functions to the module explicitly.
 
 #### Line allocation layout {#line-allocation-layout}
 
@@ -454,20 +470,23 @@ The number of participants can change during dispatch and cannot determine
 the allocation size or the start of protocol storage.
 
 ```text
-line header | phase bytes | padding | dispatch pointers | padding | protocol storage
-              ^ slot_storage                                        ^ lineStateOffset(slot_count)
+line header | phases | transports | padding | dispatch pointers | padding | protocol storage
+              ^ slot_storage                                                ^ lineStateOffset(slot_count)
 ```
 
 Use `offsetof(line_t, slot_storage)` for the start of the phase bytes.
 Trailing alignment padding can make `sizeof(line_t)` larger than this offset.
-One byte per index records the lifecycle phase. A pointer-aligned array
+One byte per index records the lifecycle phase. A second byte array records
+the [incoming transport](./runtime/topology.mdx#choosing-an-l4-payload-kind)
+for each selected edge. A pointer-aligned array
 holds one nullable pointer per index to private dispatch data. Keeping
 the arrays separate avoids padding every phase byte to pointer alignment.
 The [worker](./runtime/workers.mdx#worker-thread-identity--wid) allocates
 extra data only for slots that need it. An immediate Proceed allocates
 no wait storage. Each direction of the slot's private dispatch data
-tracks one retry with its current role, an independent input release
-and protocol notification flags. A single link puts the slot in
+tracks queued and delivered input, callback and explicit holds, one retry
+with its current role, an independent input release and protocol
+notification flags. A single link puts the slot in
 `progress_slots` while either direction has pending work. Revoke its
 work and unlink the slot before freeing that data. The protocol's own
 state can be empty.
@@ -498,7 +517,9 @@ for example, follow `tlsclientTunnelCreate()` through these steps.
    `adapterCreate()` or `packettunnelCreate()` **before assigning callbacks or
    accessing state**. Invalid or overflowing sizes can return `NULL`.
 2. Install only the required callbacks. Read `node->node_settings_json` and
-   validate settings before using them to size or select resources.
+   validate settings before using them to size or select resources. Declare
+   [how much stream input each direction needs together](./runtime/topology.mdx#input-budget)
+   and whether the two sides always use separate lines.
 3. Create any owned children and per-worker resources, such as SSL contexts.
    Leave producers inactive until startup.
 4. On any failure after allocation, unwind partially initialized state, destroy
@@ -570,11 +591,11 @@ when a peer closes or a worker yields.
 | What the dispatcher handles on a normal line | What the tunnel may still need to do |
 | --- | --- |
 | [One flow callback at a time per slot](./part2-lines-and-callbacks.mdx#directional-dispatch) | Serialize access to a protocol engine shared by several lines. |
-| [Ordered delivery](./part2-lines-and-callbacks.mdx#receiver-state-and-yielding) of queued input at a receiver | Buffer an incomplete frame or coordinate a handoff between independent lines. |
+| [Ordered delivery](./part2-lines-and-callbacks.mdx#receiver-state-and-yielding) and unread stream bytes at a receiver | Keep parsed fields or coordinate a handoff between independent lines. |
 | [Protection of the current slot](./part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks) across ordinary forwards | Protect a companion line independently and recheck its association before continuing. |
 | [Forwarding along the selected route](./runtime/topology.mdx#selected-edges) | Choose the branch at Init. For example, `TcpUdpConnector` needs no private per-line copy of that choice for forwarding. |
 | [Ordinary input holds and replay](./part2-lines-and-callbacks.mdx#release-and-admission) | Combine local reasons and secure the wake that clears them. Keep credit or pressure mapping across lines explicit. |
-| [Producer and writer wakeups](./part2-lines-and-callbacks.mdx#producer-and-writer-turns) | Keep the cursor, private storage and timer. Recheck the association before advancing. |
+| [Producer and writer wakeups](./part2-lines-and-callbacks.mdx#producer-and-writer-turns) | Track credit, timers and independently owned output. Recheck the association before advancing. |
 | [Finish propagation and cleanup](./part2-lines-and-callbacks.mdx#managed-close) | Validate the last frame and release owned resources in `onLineCleanup`. Defer Finish only when required work must continue after return. |
 | [Rejection of new sends across a sealed edge](./part2-lines-and-callbacks.mdx#departed-reader) | Release a hold for a departed reader while still processing acknowledgments for earlier writes. |
 
@@ -617,7 +638,7 @@ Group settings and shared runtime fields in tunnel state (`tstate`). Keep
 line-specific data in line state (`lstate`). For example,
 `tunnels/TlsClient/include/TlsClient/structure.h` puts `sni`, `alpn_wire` and
 the per-worker `threadlocal_ssl_contexts` array in tunnel state. The SSL object,
-BIOs and pending plaintext queue belong to each line.
+BIOs and protocol progress belong to each line.
 
 Index worker arrays using `lineGetWID(line)` in a line callback, `worker->wid`
 in a worker message or a checked current-worker helper when that context is

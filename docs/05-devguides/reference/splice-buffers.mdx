@@ -74,10 +74,12 @@ Buffer B -> private pipe B: [BBB]
 ```
 
 Every emitted splice body is independent as soon as the callback receives it.
-Splice-aware code may retain the whole buffer or a partially consumed remainder
-for later use, including after source WIO reclamation. No preparation call
-or source reference is needed before deferral. Consume the private body through
-the dedicated pipe helpers and preserve exclusive buffer ownership.
+WW can retain an unread segment after source WIO reclamation.
+A handler can also transfer the whole item to an independent owner with
+`inputTake(input)`. No preparation call or source reference is needed
+before deferral. Consume the private body through the
+[stream view](./buffer-containers.mdx#stream-input) or the dedicated
+pipe helpers for exclusively owned buffers.
 
 Converting B first reads BBB and leaves AAA intact, including when A is queued.
 Final stream delivery must still preserve A-before-B order. Pool access remains
@@ -312,9 +314,8 @@ occur, and allocation follows `bufferpoolGetBestFit()`'s fail-fast contract. The
 checked counterpart, `sbufTryEnsureOrdinary(pool, buf)`, returns `NULL` when the
 destination geometry cannot be represented, leaving the source unchanged and
 caller-owned. Allocation otherwise retains the pool's fail-fast behavior.
-HalfDuplexServer uses this checked helper so refusal still closes its association
-without consuming the rejected input. The node chooses when ordinary storage is
-needed. Custom framing, range extraction, and pre-conversion retained-charge
+For a bounded header such as the [HalfDuplexServer introduction](../protocols/paired-streams.mdx#halfduplex-server),
+peek on the WW stream and keep the body available for direct transfer. Custom framing, range extraction, and pre-conversion retained-charge
 checks keep their specialized conversion paths.
 
 ### Read into a caller-supplied destination {#read-into-destination}
@@ -343,24 +344,67 @@ are distinct from the read loop's socket-to-pipe transfer, whose actual positive
 result determines delivery length.
 Unsupported conversion and partial reads abort.
 
+### Reading through a borrowed cursor {#cursor-reads}
+
+`streamPeek()` can read a small header directly from an ordinary
+segment or resident prefix. When the prefix space suffices,
+`sbufSpliceGatherPrefix()` moves existing resident bytes toward the left
+and reads only the missing pipe bytes into the resulting space. The
+logical cursor stays in place. The added prefix occupies headroom
+until consumed. WW keeps an exposed splice prefix in charged scratch
+storage so that a later peek can grow it without invalidating the
+earlier pointer. A larger byte-only gather can instead retain a padded
+prefix separately and leave following body bytes in the original pipe.
+When the caller needs original segment boundaries and a header exceeds
+the available prefix space, `sbufSpliceTryPeek()` duplicates just the
+requested pipe prefix with nonblocking `tee()` on builds with
+`WW_HAVE_TEE`. A short result, unsupported target or unavailable
+temporary pipe leaves the original intact. WW then checks space before
+converting that segment to ordinary storage.
+
+If a delimiter search peeks into the body, consuming just the header
+can leave body bytes in the resident prefix. `inputForward()` and
+`inputTake()` transfer that representation with its current headroom.
+Use `streamTakeBytes()` when the next handoff needs full onward padding.
+
+`streamTakeBytes()` transfers a suitable whole item directly. For a
+split or a multi-segment range, WW checks the selected chain's splice
+capability and the actual bytes in that range. Only a range containing
+pipe bytes needs a pipe destination. A pipe attempt includes room for
+an [ordinary fallback](./buffer-containers.mdx#splice-stream-fallback)
+while the partly assembled wrapper still exists. With only enough room
+for an ordinary destination, WW takes the ordinary path from the start.
+
+The same overlap rule applies when [packing small tails](./buffer-containers.mdx#stream-input).
+An existing inventory pipe without a resident prefix can take more
+body bytes directly. Its existing charge counts toward the reservation.
+Both possible results must fit the protocol's retained limit, and the
+line must have space for both at once. After a successful append or
+fallback, WW keeps only the resulting buffer's queue charge and one
+segment descriptor.
+
+For discarded bytes, `streamConsume()` and the fixed-header splice
+reader share `splicestreamDiscardRange()`. It skips resident bytes and
+discards exactly the requested body range to a lazy, close-on-exec
+sink, falling back to bounded reads on refusal. The reader or view
+closes that sink when its work ends. Missing claimed pipe bytes are
+fatal. See `ww/bufio/splice_stream.c` and the ordinary and pipe-backed
+cursor cases in `tests/unittests/tunnels/udp_over_tcp/input_cursor_cases.h`.
+
 ### Routing and ClientHello inspection {#routing-inspection}
 
 Follow the [Router and SniffRouter startup rules](../protocols/routing.mdx#startup-admission)
-for classification and startup admission. Both routers embed the internal
-`RouterInput` helper in their borrowed line state. On the owner
-worker, `routerinputSubmit()` consumes each startup delivery, materializing
-splice input with onward pool padding. A successful result borrows ordinary
-storage until the next input operation.
-On refusal the helper has recycled the delivery and the router must close
-the initialized sides.
+for classification and startup admission. `routerinputInspect()` borrows a
+resolved stream prefix through `streamPeek()`. WW accounts for the bytes
+and any cross-segment gathering. `routerinputReplay()` submits selected
+Init and then extracts the admitted bytes in pieces of at most 1 MiB.
+The dispatcher recycles any delivery refused by a retiring branch.
 
-`routerinputReplay()` submits Init before
-detaching the classified stream batch. For datagrams it releases the
-inspection copy and hands off each original delivery in order.
-The router's upstream [flow handler](../part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks)
-can submit the entire batch. If the branch closes during Init or replay,
-the dispatcher recycles later buffers addressed to that retired receiver.
-`routerinputDestroy()` releases any buffers still held locally.
+For UDP or an undecided offer, `routerinputDatagram()` takes an entire
+record and materializes it for inspection with onward padding. The first
+record supplies its own view. If several records are needed, release the
+inspection copy and hand off each original in order. `routerinputDestroy()`
+releases remaining records and the copy during cleanup.
 See `tests/unittests/tunnels/router/router_splice_test.c` for a branch
 closing during replay, consumption of a destination pin and
 `testLargeStartup()` covering input submitted during branch Init.
@@ -383,24 +427,23 @@ callers that inspect or rewrite encoded records.
 
 ### StreamFragmenter prefix inspection {#stream-fragmenter}
 
-[StreamFragmenter](../protocols/stream-fragmenter.mdx) optionally inspects a
-ClientHello. It consumes only the bounded initial wire prefix through these range helpers, including private-pipe and
-resident-prefix-plus-pipe input. Its ordinary accumulator retains the original
-record headers for byte-identical replay on unsupported framing or deadline
-expiry. The replacement is reserved alongside the accumulator before record
-headers are rewritten. An already-admitted opaque suffix remains in the normal
-FIFO budget. Later opaque splice wrappers retain their direct forwarding path.
+[StreamFragmenter](../protocols/stream-fragmenter.mdx) leaves the original
+ClientHello in WW. Inspect resident bytes directly on arrival or gather
+the required prefix with `streamPeek()` for private-pipe input. The
+bounded wire prefix is at most 393,216 bytes. Only slices requiring a
+different record header need newly serialized ordinary output.
+A five-byte continuation header can be added per cut, up to 320 bytes
+across the entire message. Generate that header in the padded output
+buffer without borrowing another node's prepend allowance.
 
-Its candidate allocation requests start at 4 KiB and grow to at most 393,216
-bytes. Rewriting adds at most 320 bytes. A pool may supply a larger buffer, whose
-actual capacity still counts against the budget. Generic fragments come from
-jobs already admitted under the 8 MiB logical-byte limit. With the pool's
-validated, aligned padding, these requested sizes
-have representable allocation geometry on supported targets. Keep budget and
-timer refusals, but do not add recoverable heap or geometry failures to these
-bounded allocations. At rewrite commitment, allocating the computed rewrite
-length guarantees the helper's output capacity. Assert that result while keeping
-the rewrite call outside the assertion and the helper's checked capacity API intact.
+Generic cuts use `streamTakeBytes()` and transfer a final remaining item
+directly. Opaque splice wrappers can pass through unchanged. A TLS probe
+can move pipe bytes into prepend space. Use `streamTakeBytes()` even for
+an exact item when replaying an inspected prefix, so its original bytes
+have sufficient onward padding. Preserve
+complete output when the splice inventory runs out. See
+`tlsHelloSplice` and the forced ordinary cases in
+`tests/unittests/tunnels/streamfragmenter/streamfragmenter_test.c`.
 
 ## Recycling, discard, and physical destruction {#recycling-discard-and-physical-destruction}
 

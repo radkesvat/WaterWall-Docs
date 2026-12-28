@@ -24,13 +24,13 @@ decoder. A partial header still needs another read.
 
 For example, `Bgp4Server` decodes upstream and frames replies downstream.
 `Bgp4Client` performs the inverse operations. The
-[shared reader](https://github.com/radkesvat/WaterWall/blob/main/tunnels/Internals/Bgp4Common/stream.h)
-consumes the initial OPEN fields before passing application bytes. It
-forwards available body chunks, retaining incomplete framing across calls.
-An unfinished header or body at Finish aborts the line even if a prefix
-already reached its recipient. The encoder's 8 MiB limit for buffers
-prepared for one batch is separate from the
-[line queue](../part2-lines-and-callbacks.mdx#busy-input-admission).
+[shared BGP decoder](../reference/buffer-containers.mdx#bgp-framing)
+keeps only protocol state between calls. WW holds partial headers and
+charges them against the same budget as undelivered input. An unfinished
+header or body at Finish aborts the line even if a prefix already reached
+its recipient. The encoder's 8 MiB limit on a prepared multi-frame batch
+serves a separate requirement. It must prepare the whole batch before
+sending the first frame.
 
 `waterwall.bgp4_flow_unit` traces two frames and a partial header through
 one or two [rate limiters](./limits.mdx#speedlimit-independent-drains) and
@@ -47,12 +47,16 @@ byte admission limit. `P` is the node's configured `max-pending-bytes`. The
 [RAM profile](../../01-getting-started/tutorial-part1.mdx#ram-profile) selects
 `L` for both bridges, at 2 MiB for S1 and S2, 4 MiB for M1, 8 MiB for M2,
 12 MiB for L1 and 16 MiB for L2. This headroom bounds input already delivered
-before the producer observes pressure. Both bridges also enforce a separate 1,024-entry
-limit and check admission before queue insertion. ConnectionToPackets charges
-payload waiting for lwIP to accept it. PacketsToConnection charges the original
-payload length until fully acknowledged and keeps production paused while that
-charge exceeds `P`, including when only ACK records remain. UDP uses no pending
-stream queue.
+before the producer observes pressure. Check it before the first TCP copy.
+ConnectionToPackets holds the next delivery until lwIP takes the entire
+current write. PacketsToConnection also reserves one of 1,024 ACK records
+per write. It charges the original length until fully acknowledged and
+keeps production paused while that charge exceeds `P`, including when
+only ACK records remain. Both bridges keep the uncopied suffix in
+[WW input](../part2-lines-and-callbacks.mdx#receiving-input), where the
+normal line budget also applies. A RAM profile cannot increase that budget.
+See [ordered TCP closure](../packets/lwip.mdx#ordered-bridge-close) for
+transfer to an independent closer. UDP preserves whole datagrams.
 
 ## UDP over TCP {#udp-over-tcp}
 
@@ -66,84 +70,81 @@ the line is alive. A stream callback containing no bytes supplies no frame.
 The encoder drops an outbound datagram over 65,505 bytes intact. Source protocol
 flags never select a TCP payload mode. Mixed listeners route TCP separately.
 
-Both nodes advertise splice support. Their shared fixed-header frame reader caches
-only the two-byte length, and each complete body is extracted into one owned
-buffer with onward padding. Datagram bodies remain eligible for private pipes;
-neither node sets an ordinary-read preference for UDP. UDP socket fallback
-belongs to the sender. Encoders use `sbufEnsureHeadroom()` for an input short
-of the advertised two bytes.
-
 Both nodes borrow a normal line. Upstream Init requires UDP in the destination
 offer at the client and TCP at the server. Refusal closes only the visited
-path. On success each initializes its reader and publishes the outgoing
-transport before forwarding Init. The client publishes TCP and the server
-publishes UDP. They preserve the source protocol, destination address and port.
-There is no protocol-selection marker. Forward transport Est promptly.
-The encoder needs no queue or pending control output.
+path. Save the incoming selection before publishing the outgoing transport.
+The client publishes TCP and the server publishes UDP. They preserve the
+source protocol, destination address and port. There is no protocol-selection
+marker. Forward transport Est promptly.
 
-Each receive stream drains complete admitted frames before checking its
-4 MiB retained buffer charge, attempting beneficial compaction before refusal.
-The decoder accepts every 16-bit wire length from 0 through 65,535. Its drain
-can stop only on an incomplete header or body, leaving at most 65,536 bytes
-including the two-byte header. Assert this derived bound instead of adding an
-unreachable overflow path. It does not bound allocation charge: a small suffix
-can retain a large backing buffer, so charge checks remain necessary.
+Both nodes advertise splice support. Encoders use `sbufEnsureHeadroom()`
+if an arrival lacks the advertised two bytes. Stream input belongs to
+[WW](../part2-lines-and-callbacks.mdx#receiving-input), downstream at
+the client and upstream at the server. Both register a 65,537-byte
+requirement for the two-byte length and maximum body.
+`tunnels/Internals/udp_over_tcp.h` shares the decoder. Ignore empty
+stream items and peek only the length. Return `kInputReady` without
+consuming an incomplete frame. When complete, consume the header once,
+then take exactly the declared body with onward padding. Emit an owned
+empty datagram for length zero. Bodies stay eligible for private pipes.
+UDP socket fallback belongs to the sender.
 
-The [frame reader](../reference/buffer-containers.mdx#fixed-header-frame-reader)
-drains all complete frames in each delivery, even if a handoff triggers a hold.
-The dispatcher holds later submissions until the callback returns.
-At the end of the drain, compact an incomplete tail if needed to fit 4 MiB
-of retained charge. An unretainable tail or an incomplete frame at
-Finish [aborts the carrier](../part2-lines-and-callbacks.mdx#managed-close).
-The registered cleanup releases unread storage and flushes pending
-size-drop reports once. WW propagates clean Finish.
-See `tests/unittests/tunnels/udp_over_tcp/` for bytes
-before Est, incompatible offers, retained tails and ordered delivery across handoffs.
+A complete admitted batch can continue under advisory pressure.
+After 64 frames or at least 1 MiB of framed data, yield if another
+complete frame waits. Return `kInputBlocked` with `tunnelYieldInput()`
+so WW retries without needing more carrier bytes. A turn can therefore
+leave complete frames buffered. After draining them, an incomplete
+frame can occupy at most 65,536 bytes including the header. The decoder
+accepts all 16-bit lengths. Unread input, queued arrivals and temporary
+extraction storage use the [line budget](../part2-lines-and-callbacks.mdx#busy-input-admission).
+
+At ordered Finish drain complete frames first. If another turn is needed,
+defer Finish and request a protected drain turn on the same slot. Complete
+Finish only at a frame boundary. An incomplete frame at EOF, a failed
+drain request or an unretainable required suffix
+[aborts the carrier](../part2-lines-and-callbacks.mdx#managed-close).
+WW releases unread storage. Registered cleanup flushes pending size-drop
+reports once. See `tests/unittests/tunnels/udp_over_tcp/` for bytes
+before Est, incompatible offers, retained tails and Finish during a
+yield. `testPacedDatagram` in `speedlimit_splice_test.c` exercises
+one-byte grants, an empty datagram and truncated EOF.
 
 ## IPv4 stream codec and batch admission {#ipv4-stream-codec-and-batch-admission}
 
-PacketsToStream and StreamToPackets share `Internals/Ipv4StreamCodec` for
-structural framing, bounded resynchronization and none/loose/hard validation.
-The codec accepts ordinary buffers and makes no line or tunnel callbacks.
+PacketsToStream and StreamToPackets share `Internals/Ipv4StreamCodec`.
+The wire contains concatenated IPv4 packets. When TCP is allowed, both
+bridges declare a 1,500-byte gather requirement on the carrier's receiving side. The
+decoder peeks at 20 bytes, checks the header length and declared packet
+length, then takes exactly one complete packet. A malformed prefix
+triggers a bounded scan that leaves enough bytes for a split header.
 Validation returns a reason for node-owned logging and restores inspected
-checksum fields. The wire remains concatenated IPv4 packets within the current
-1,500-byte bound; parsing preserves incomplete headers across deliveries.
+checksum fields. The packet side uses ordinary buffers.
 
-The node owns the drain, pressure, heartbeat handling and lifecycle checks.
-A single read can contain many packets. To yield between turns, keep the
-active batch in its `buffer_stream_t` with at most one
-extracted packet waiting for delivery. The retained batch has a 16 MiB
-logical limit and a separate 16 MiB limit for actual storage, including
-the extracted packet. Apply these limits when yielding
-to another turn. They do not cap a synchronous input.
+When writing to the carrier, both bridges must finish any requested
+[checksum repair](../part4-packet-tunnels.mdx#packet-checksum-repair-boundaries)
+before serializing the packet. Even with a valid IPv4 length, a short
+transport header can prevent repair. Drop that packet and leave the carrier
+available. See `caseDroppedPacketConsumesChecksumRequest()` in the
+PacketsToStream shutdown and StreamToPackets ownership fixtures.
 
-The [bridge reader gate](../packets/stream-bridges.mdx#delivering-a-stream-read)
-parks reads in WW while closed. Only reads admitted to an already
-draining parser wait in its lazily allocated STC ring. Each entry owns
-its buffer.
-Move the oldest entry into the active slot
-before processing it, since further input can relocate the ring. A drained
-parser keeps at most 16 slots, including the ring's spare slot.
+On a TCP carrier, `ipv4streamBeginRead()` discards empty segments. At
+the end of a turn, use `ipv4streamNextLength()` to check whether a
+complete packet remains. A header can name a body that has yet to
+arrive. Once outstanding packet handoffs settle, leave a partial packet in the
+[WW cursor](../part2-lines-and-callbacks.mdx#receiving-input) and return
+`kInputReady` to admit the next read. See `testPartialBodyAtTurnLimit()`
+in the carrier fixture. Fewer than 1,500 bytes remain at that point. WW compacts
+oversized backing storage and charges outstanding work, including any
+undelivered reads, to the same line budget. On a UDP carrier, take a whole
+datagram, parse any complete packets within it and discard a truncated tail.
+Never join two datagrams to finish a packet. Empty datagrams produce no packet.
 
-The private ring has a separate budget of 128 KiB of logical bytes and
-2 MiB of storage charge. Exclude reads parked in WW. Charge each admitted
-buffer and batch record.
-Include one pointer of queue overhead per record in both nested and
-deferred storage checks so ring growth cannot change admission or pressure.
-Keep the reservation for a popped batch until its complete packets have been consumed.
-A partial frame still needs the next carrier read. An empty read retains
-nothing. Either retention refusal closes only this normal carrier, following
-its [bridge lifecycle](../packets/stream-bridges.mdx).
-
-After each batch, compact the incomplete suffix to the larger of 128 KiB
-and the pool's best-fit allocation for those bytes. The suffix contains
-fewer than 1,500 logical bytes. Empty streams release empty entries.
-Destroy or reset cancels any owner-local wake and releases both pending and
-active storage. See `Internals/Ipv4StreamCodec/src/input.c` and the two
-`ipv4_stream_input_test.c` variants, including 1 MiB batches, nested
-refusal, oversized backing allocations and closing the carrier on a reply.
-`testDatagramReadBurst` checks that packet order survives ring
-wraparound and growth and that draining releases oversized storage.
+The [bridge reader](../packets/stream-bridges.mdx#delivering-a-stream-read)
+controls delivery order, pressure, heartbeat handling and Finish.
+See `Internals/Ipv4StreamCodec/src/{codec,input}.c`, `ipv4_stream_codec_test.c`
+and both builds of `ipv4_stream_input_test.c`. They cover split headers,
+large reads, simultaneous retained and parked charges, tiny tails,
+datagram boundaries and Finish during a yield.
 
 ## Encryption and Obfuscator record cores {#encryption-and-obfuscator-record-cores}
 
@@ -167,14 +168,15 @@ The [line queue](../part2-lines-and-callbacks.mdx#busy-input-admission)
 keeps each later delivery intact until the current callback returns.
 Use the same encoding loop for direct and queued deliveries.
 
-During decoding, drain complete records before later input can enter
-the same slot. Retain only the incomplete tail. Discard empty
-stream deliveries. Check aggregate geometry before Push and compact an
-incomplete tail if it retains more than the larger of one maximum wire record
-or its best-fit allocation. A retained stream suffix at incoming Finish
-is a truncated record and aborts the line. Registered cleanup releases
-the reader on every retirement. Both nodes share the
-[reentry fixture](https://github.com/radkesvat/WaterWall/blob/main/tests/unittests/crypto/encryption_reentrant_output_test.c).
+The decoder discards empty stream deliveries and peeks at five header
+bytes. Validate the type, version and length before taking the complete
+record from [WW input](../reference/buffer-containers.mdx#stream-input).
+The decoder declares `max-frame-size + 33` bytes in its receive direction.
+Drain all complete records in order, leaving only an incomplete suffix
+in WW. A required extraction failure, invalid record, authentication
+failure or partial record at Finish aborts the stream. See the
+[record tests](https://github.com/radkesvat/WaterWall/blob/main/tests/unittests/crypto/encryption_record_test.c)
+and [reentry fixture](https://github.com/radkesvat/WaterWall/blob/main/tests/unittests/crypto/encryption_reentrant_output_test.c).
 
 Datagram lines encode one complete record per admitted plaintext datagram,
 including empty datagrams. The sender drops a datagram whole if it exceeds
@@ -215,42 +217,25 @@ Packet authentication failure never closes or destroys a chain-owned packet line
 See [packet encryption](../packets/packet-formats.mdx#encryption-packet-profile)
 for framing, checksums, keys and admission.
 
-### Obfuscator record and backlog limits {#obfuscator}
+### Obfuscator record handling {#obfuscator}
 
-`Internals/ObfuscatorCommon` owns XOR/skip processing, five-byte record wrapping
-and stripping, record splitting and stream aggregation. It takes an owner-worker
-pool and ordinary buffers/streams and makes no callbacks. Nodes retain packet
-checksum marking, malformed or oversized packet drops and line cleanup.
-Client encodes upstream and decodes downstream. Server decodes upstream and
-encodes downstream. Complete decoded records form one aggregate before
-dispatch. Only the incomplete tail stays in the receive stream.
+`Internals/ObfuscatorCommon` owns XOR, skip selection, five-byte record
+headers, record splitting and aggregation. Client encodes upstream and
+decodes downstream. Server decodes upstream and encodes downstream.
+Raw XOR takes each item whole. With records enabled, upstream Init selects
+TCP on a borrowed normal line. A UDP-only offer fails before next Init.
 
-Raw XOR requires no line state. With records enabled, upstream Init selects
-TCP on a borrowed normal line and initializes the decoder before forwarding.
-A UDP-only offer fails before opening the next hop. A framing error,
-retention failure or truncated record on Finish
-[aborts the line](../part2-lines-and-callbacks.mdx#managed-close).
-Registered cleanup releases the reader. Only exact worker packet lines carry downstream
-Init and upstream Est. They handle a complete packet at a time and forward
-both Finish directions without touching the stream slot.
+A wire record holds at most 65,535 body bytes. XOR and skip apply per
+record. Each encoded aggregate carries up to 1 MiB of input plus its
+headers. Split larger deliveries at a whole record boundary. Each decoder
+declares one maximum wire record of 65,540 bytes. Take complete records
+from [WW input](../reference/buffer-containers.mdx#stream-input) and
+submit decoded aggregates of at most 1 MiB in order. Only an incomplete
+suffix stays in WW. Invalid framing, required storage refusal or a partial
+record at Finish [aborts the line](../part2-lines-and-callbacks.mdx#managed-close).
+Release an unsent aggregate before returning an error.
 
-ObfuscatorClient and ObfuscatorServer admit up to 2 MiB plus one maximum
-wire record (65,540 bytes), counting unread bytes and the new delivery
-together. The record body is limited to 65,535 bytes. These limits apply
-across RAM profiles, platforms and splice settings.
-
-After draining complete records, compact the incomplete suffix when its
-allocation charge exceeds the larger of 512 KiB and the best-fit allocation
-with full pool padding. This allows several ordinary read buffers without
-copying while preventing a short suffix from pinning a large batch of
-allocations. Crossing the threshold only triggers
-[storage compaction](../reference/buffer-containers.mdx#stream-compaction).
-An unrepresentable allocation requires releasing any unsent aggregate and
-returning the error to the node to abort this stream.
-
-In `tunnels/Internals/ObfuscatorCommon/src/codec.c`, count a new allocation
-only when Push adds an entry. In-place coalescing leaves the charge unchanged.
-After a record drains, only the last delivery can have unread bytes, so
-recounting that suffix avoids scanning prior fragments on each arrival.
-`obfuscator_large_stream_unit` checks both directions, retained charge,
-byte order, padding and Finish.
+[Worker packet lines](../packets/packet-formats.mdx#obfuscator-stream-and-packet-roles)
+retain one packet per record, checksum requests and malformed or oversized
+packet drops. `waterwall.obfuscator_large_stream_unit` checks both directions,
+record boundaries, retained charge, padding and Finish.

@@ -53,6 +53,11 @@ destination, including any name. The source worker has exclusive access
 to the unpublished companion. The destination can use the copy after
 source shutdown. Never switch kinds on a live pair.
 
+The companion can [resolve its own input](../runtime/topology.mdx#choosing-an-l4-payload-kind)
+as TCP after a flexible offer. The original line stays undecided and the
+pair still transfers whole records. See `pipeRunParkedDatagrams()` in
+`tests/unittests/net/worker/pipe_tunnel_cases.c` for both directions.
+
 Under `pairs_lock`, `pipeTo()` takes a checked
 [`lineRef()`](../part2-lines-and-callbacks.mdx#line-lifetime-refcount-and-alive)
 on both lines. The caller owns the source worker and still has exclusive
@@ -71,15 +76,17 @@ keeps both allocations even after one attachment retires. On the receiving
 worker, `pipeMessageLineIsUsable()` checks the pair's atomic attachment and
 terminal state and the wrapper's slot. At message and replay entry,
 check the receiving line's [closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission).
-A posted payload can join a paused FIFO without making any flow call.
-Within the batch, recheck the association after each handoff. A sender
+A message transfers its payload to the receiving wrapper's
+[WW input](../part2-lines-and-callbacks.mdx#receiving-input). Recheck
+the association after the handoff while the message still holds both
+allocations. A sender
 on the other worker can use the destination's immutable ID but cannot
 inspect its slot or logical lifetime.
 
 ## Startup replay and pressure {#startup-replay}
 
 PipeTunnel has one flow per data direction. Only the receiving worker
-reads its wrapper's `tunnelConsumerPaused()` and replay queue. It publishes
+reads its wrapper's `tunnelConsumerPaused()` and pending WW deliveries. It publishes
 the combined hold in the flow's atomic `held` bit. The producer's worker
 reads that bit and applies an advisory hold to its own wrapper with
 `tunnelHoldPressure()`, or releases it with `tunnelReleaseInput()`.
@@ -101,19 +108,32 @@ or schedules another recheck. A brief hold can disappear before the
 notification or recheck runs. Never infer a sequence of transitions from
 worker message order. Detaching cancels the outstanding notification.
 
-While the receiving worker sees pressure, it queues arriving payloads
-for that direction, including data posted before the hold. BufferQueue
-owns each parked buffer until delivery or cleanup and preserves its
-ordinary or splice-backed representation. Replay uses the same transfer
-kind as posting. No parked buffer needs an address record.
+The two slots handle opposite roles. On the borrowed line the wrapper
+posts upstream and receives downstream. On the owned companion it
+receives upstream and posts downstream. A received message uses
+`tunnelUpstreamPayload()` or `tunnelDownstreamPayload()` to target the
+wrapper itself. Its admission check waits for consumer pressure and the
+first consumer's gate or earlier handoff. A parked message keeps its
+original position and charge in WW. The wrapper requests
+`tunnelNotifyWritable()` and calls `tunnelWakePayload()` on that turn.
+Waiting for all delivery here would include the wrapper's own parked
+head and prevent progress. On entry, `inputForward()` transfers the
+whole item to the selected neighbor. Unpaired traffic relays directly.
 
-After `pipeTo()` succeeds, use `pipeReplayUpstreamPieces()` for a saved
-stream prefix or `pipeReplayUpstreamPayload()` for each whole datagram,
-in order. Both helpers consume their input. A true result permits the
-next immediate transfer on the same pair. On false release any remaining
-buffers locally. A stream prefix can span several 1 MiB posts. Even if
-a post fails halfway through the prefix, the helper releases the unsent
-suffix. The borrowed transport can remain alive after its pipe detaches.
+After `pipeTo()` succeeds, submit the saved prefix in order. A true
+result permits the next immediate transfer on the same pair. Stop on
+false. The borrowed transport can remain alive after its pipe detaches.
+
+- Use `pipeReplayUpstreamInput()` for delivered TCP bytes in the
+  child's protected callback. It discards empty segments and takes
+  pieces of up to 1 MiB from the [WW cursor](../reference/buffer-containers.mdx#stream-input).
+  A refused post owns its piece. WW releases any untaken suffix during
+  cleanup. HalfDuplexServer and ConnectionStripeServer use this path.
+- Use `pipeReplayUpstreamPieces()` for a stream prefix already owned by
+  the caller. It releases any unsent suffix if a post fails.
+- Use `pipeReplayUpstreamPayload()` for a whole datagram. It takes
+  ownership on every outcome. Release any further locally owned records
+  on failure.
 
 A direct initial replay outside an enclosing callback can observe
 a published hold. A pressure callback can close the source before the
@@ -131,23 +151,21 @@ before the first delivery reaches the child. See `pipeRunMigrationBatch()`.
 On a refused post the child leaves wrapper retirement to the source-side
 wake or worker Stop.
 
-The receiving worker can send an ordinary stream buffer directly when
-the handoff size and retained allocation permit it. Its
+The **producer** uses the
 [handoff helper](../reference/buffer-containers.mdx#stream-handoffs)
-splits larger bodies and right-sizes a short suffix if the original
-allocation cannot fit a waiting delivery. A datagram stays whole.
-`pipeReplay()` yields after 64 entries or after a handoff
-brings the turn to at least 1 MiB. A runnable suffix gets another turn.
+before posting a stream buffer. Split large bodies into 1 MiB pieces
+and compact short suffixes on oversized allocations. Retain private
+pipes where possible. Each posted datagram stays whole.
 
-Messages in the same [wake](../part2-lines-and-callbacks.mdx#callback-boundary)
-can reach the receiver before the first handoff settles. Sample the
-consumer at replay entry and between pieces. For a pending
-[handoff](../part2-lines-and-callbacks.mdx#waiting-for-feedback),
-`pipeScheduleReplay()` calls `tunnelNotifyDelivery()` on the receiving
-line. `pipeProgress()` schedules the receiver's next bounded replay turn
-and processes any simultaneous change in consumer pressure. Each
-direction has its own queue, hold and wake. No notification reads the
-other worker's slot.
+Messages in one [wake](../part2-lines-and-callbacks.mdx#callback-boundary)
+can reach the receiver before the first handoff settles. WW schedules
+the receiving line's queued calls in bounded turns. If more messages
+wait at the wrapper after at least 1 MiB, `tunnelYieldInput()` gives
+other ready work a turn. Retry with no item clears this hold. For a
+pending [handoff](../part2-lines-and-callbacks.mdx#waiting-for-feedback),
+`pipeCheckConsumer()` requests `tunnelNotifyDelivery()` for final
+settlement. `pipeProgress()` checks any simultaneous change in consumer
+pressure. No notification reads the other worker's slot.
 
 A parked handoff holds the producer even when receiver admission stalls
 without applying consumer pressure.
@@ -156,30 +174,31 @@ A queue waiting for a replay turn also requests pressure at 64 entries or
 is already pending. Several posts can enter the same worker inbox batch
 before the wake runs. A small introduction can wait behind Init without pausing
 the source. A consumer hold independently stops replay. When it
-clears, keep the published hold until the FIFO empties and the last
+clears, keep the published hold until the backlog empties and the last
 delivery settles. Later messages join behind older work.
 
-On the last replayed handoff, `pipeCheckConsumer()` samples the receiver
+At final settlement, `pipeCheckConsumer()` samples the receiver
 again even if it is now paused. The receiver can queue a release and
 then hold input in the same callback. Waiting from the earlier writable
-level would miss that release and leave the producer idle with an empty
-FIFO. See `pipeRunReceiverReplay()` in `net/worker/pipe_tunnel_cases.c`.
+level would miss that release and leave the producer idle after the last write. See `pipeRunReceiverReplay()` in `net/worker/pipe_tunnel_cases.c`.
 
 ## Retention and close {#retention-and-close}
 
-These handoff FIFOs have no configured per-pair or aggregate retention limit.
 The [normal line limits](../part2-lines-and-callbacks.mdx#busy-input-admission)
-apply separately to the borrowed line and companion. Their control reserves
-cover queued WW events on those lines. Worker messages and the receiving
-FIFO have separate lifetimes. Account for them even if both WW queues
-are empty.
-A slow receiving worker can accumulate a burst before the producer observes
-the hold. Already-admitted batches can continue to arrive while held. If
-BufferQueue cannot represent an insertion, close the affected pair. An orderly
-Finish after queued or parked payload leaves that work on the surviving
-receiver under its own pressure. Even if the local FIFO is empty, the
-dispatcher can still hold the last write. Finish the survivor after replay
-and the last handoff settle. The surviving receiver owns a 30-second deadline.
+apply separately to the borrowed line and companion. Each starts with the
+[chain's data allowance](../runtime/topology.mdx#input-budget), including
+any increase required for a reader. Worker messages
+own buffers until local submission or cancellation. On the receiving
+worker, WW accounts for parked posts and delayed handoffs on the same
+line. Its control reserve remains separate. Several messages can arrive
+before pressure reaches a producer. If the receiver cannot retain
+required input, abort the pair and release each message once.
+
+An orderly Finish after parked input or a delayed handoff leaves that
+work on the surviving receiver under its own pressure. Even without
+pending wrapper input, the dispatcher can still hold the last write.
+Finish the survivor after replay and the last handoff settle. The
+surviving receiver owns a 30-second deadline.
 A stalled replay that exceeds it aborts the receiver. If the receiver itself
 finishes or its worker stops, release the remaining buffers on that worker.
 PipeTunnel detaches a finishing side before posting to its peer. Queued work
@@ -211,8 +230,8 @@ a large dispatcher backlog with each side arriving first.
 
 A refused or canceled worker post makes the pair terminal.
 Detach each side on its owner worker. Initiate close on the local wrapper
-slot and let the last participant retire the managed line. Cancel replay,
-release parked buffers and end the deadline before the slot is cleared.
+slot and let the last participant retire the managed line. WW revokes notifications
+and cancels queued deliveries. End the deadline before the slot is cleared.
 Worker drain must also handle cases where no more messages can arrive.
 Hold both physical line references until both sides and all queued messages
 have detached. Releasing a target reference at the first detach would let a
@@ -228,9 +247,14 @@ one [callback boundary](../part2-lines-and-callbacks.mdx#callback-boundary).
 `pipeRunExpiredReceiver()` delivers a reply to an expired transport before
 the idle sweep and checks cancellation on both workers.
 `pipeRunReplayLimit()` checks a burst just below and exactly at each
-threshold behind a single pending wake. `pipeRunBlockedReceiver()`
+threshold behind a queued Est. `pipeRunBlockedReceiver()`
 covers a multi-piece burst in both directions with independent receiver
-admission and consumer pressure. `pipeRunBlockedFinish()`
+admission and consumer pressure. It checks all three waiting records
+against the receiving line budget. `pipeRunBlockedBudgetRefusal()`
+verifies cleanup on both workers when that budget refuses a post.
+`pipeRunRetainedPrefix()` releases an initially paused producer while
+the reader holds one byte and needs the next fragment.
+`pipeRunBlockedFinish()`
 checks delivery and expiry after source retirement. `pipeRunParkedDatagrams()`
 checks both directions with exact UDP and flexible offers. It parks
 an empty datagram and a record larger than the stream handoff size,

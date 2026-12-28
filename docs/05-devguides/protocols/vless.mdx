@@ -76,8 +76,7 @@ at most 278. Target preparation establishes a valid address and nonzero port.
 Init saves the [prepared target](./dns.mdx#prepare-hooks) once on the direct
 TCP line or owned UDP carrier. The borrowed UDP application keeps its routing
 context. The request encoder can assert those preconditions. Keep its checked
-allocation for the combined request and first body. A TCP delivery can exceed
-representable buffer geometry after adding headers and padding.
+allocation for the combined request and first [stream piece or datagram](./proxy-startup.mdx#client-first-payload-requests).
 UDP frames contain a two-byte big-endian body length and no address.
 Bodies are 0 through 65,535 bytes. Local oversized datagrams are dropped without triggering the initial request.
 An empty datagram emits a `00 00` length prefix and triggers the initial request when it is the first application
@@ -87,7 +86,7 @@ This differs from [Xray's base VLESS implementation](https://github.com/XTLS/Xra
 Empty-datagram delivery requires a peer that supports it; nonempty framing is unchanged.
 Empty datagrams are valid at the [UDP layer (RFC 8085 §5)](https://datatracker.ietf.org/doc/html/rfc8085#section-5).
 
-Response parsing caches at most 257 metadata bytes. Consume exactly the two fixed
+Response parsing waits for at most 257 metadata bytes in WW input. Consume exactly the two fixed
 response bytes and the indicated addons before body delivery. Version must be zero;
 nonempty addons are accepted/skipped with the warning. TCP then stops
 interpreting headers; preserve a coalesced body in its representation without
@@ -99,14 +98,17 @@ across worker turns.
 During TCP response handoff, [line dispatch](../part2-lines-and-callbacks.mdx#directional-dispatch)
 holds later input until the parser returns. Submit the coalesced body
 first so later bytes follow it even after the slot becomes transparent.
-The response parser checks its own retained input on delivery. Bytes still
-in dispatch do not use that budget. See `testNestedTcpRetention` and
+Delivered and queued input share the
+[line budget](../part2-lines-and-callbacks.mdx#busy-input-admission). See `testNestedTcpRetention` and
 `testLimits` in `tests/unittests/tunnels/vless/vlessclient_splice_test.c`.
 
 Whole suitable bodies transfer directly. Split/mixed bodies use shared exact range
 movement and preserve the returned replacement pointer, unrequested suffix and full
-onward padding. Mutate only a popped, locally owned active head. Metadata, active
-input and queued sources remain charged once until consumed.
+onward padding. On the resolved wire stream, `vlessPeekUdpPacket()`
+checks for a complete frame and leaves its length prefix in place.
+Call `vlessTakeUdpPacket()` with that length only after the
+[capacity check](./proxy-startup.mdx#coalesced-udp-input). At EOF, complete every intact
+frame before treating any partial prefix or body as a stream failure.
 
 ## VlessServer association and replay ordering {#vlessserver-association-and-replay-ordering}
 
@@ -127,7 +129,7 @@ worker. Map backend Est only once across replacements.
 This fixed destination has one ordered stream of datagrams. While the
 old backend edge is sealed but its final reply and Finish still await
 delivery, leave the next frame unassigned in the
-[wire reader](./proxy-startup.mdx#coalesced-udp-input). Set
+[wire cursor](./proxy-startup.mdx#coalesced-udp-input). Set
 `waiting_for_remote` while waiting for capacity or retirement.
 Either a capacity notification on the backend or its cleanup requests
 a turn on the client. Recheck the surviving association before creating a
@@ -152,8 +154,7 @@ Map transport readiness from an owned UDP backend to its application once.
 The [first response header](#response-header) travels with the first eligible
 reply, even before Est. TCP replies drain under advisory pressure.
 A TCP reply submitted to VlessServer during downstream Est waits until
-the Est handler returns. Check the first reply's size and queue charge
-when it reaches the server. Neither repeated Est nor a pressure change
+the Est handler returns. Split a large TCP reply into at most 1 MiB per body piece. Neither repeated Est nor a pressure change
 can send the header again. A UDP backend reply crosses to the client
 line. A client that holds its input after submitting further backend
 replies may still receive earlier admitted datagrams. Each is sent once.
@@ -163,7 +164,7 @@ Validate the TCP request and publish the identity and destination
 before service Init. Secure the retained tail before calling out.
 After Init, submit the original body
 before later input. A Router can require that body to select its branch.
-Fallback restores inspected metadata before its untouched tail. Submit the
+Fallback keeps the complete original input on the upstream cursor. Submit the
 resolved entry through `tunnelSelectUpstreamInit`. This preserves the
 selected return path through private predecessors, cleanup and competing
 Finish. Recheck the slot if startup is an independent root. Submit the
@@ -183,13 +184,13 @@ and delayed replay.
 
 ## VlessServer request inspection and replay {#vlessserver-request-inspection-and-replay}
 
-VlessServer borrows the client normal line and owns only its fixed-destination UDP backend. It caches at most 278 request
-metadata bytes, consuming only the next required field through the staged buffer reader. The first callback must contain
+VlessServer borrows the client normal line and owns only its fixed-destination UDP backend. It peeks at up to 278 request
+metadata bytes and consumes exactly one complete valid header. The first callback must contain
 17 logical bytes (version plus UUID), regardless of resident/pipe boundaries; shorter or empty input takes fallback/reject.
 Cache credential acceptance. Nonzero request addons remain unsupported once their advertised bytes arrive.
 Malformed input after credential acceptance closes the client line. Reject a zero port,
 an empty domain or an embedded NUL before handing a length-delimited name to
-a C-string resolver. Remove accepted metadata before body budgeting.
+a C-string resolver. Keep a coalesced body ahead of later deliveries.
 
 The warning for a short first credential uses one atomic log gate per
 VlessServer instance across workers. Report it immediately even with
@@ -209,25 +210,16 @@ acceptance advances the parser through the same post-acceptance validation and
 close paths. Skip account lookup and internal UserController creation, and keep
 the identities already on the ingress line without adding a VLESS identity.
 
-The TCP body retained through branch Init must fit 2 MiB logical and
-8 MiB of queue charge. Check the same bounds separately for the first
-reply, including any UDP length prefix and excluding the response header.
-Input waiting in dispatch follows the older bytes without consuming these
-local allowances. If a nonempty first TCP reply fails admission or
-cannot fit with its header, abort the stream before any orderly Finish.
-An empty input has no required body bytes. [Fallback replay](./fallback.mdx#shared-fallback-replay)
-accounts for its own retained bytes.
+The request, coalesced body and first reply all use the shared
+[WW input budget](../part2-lines-and-callbacks.mdx#busy-input-admission).
+Only become transparent after both cursors are empty. If a nonempty
+TCP reply cannot be handed off with its header, abort before an orderly
+Finish. An empty input does not trigger a TCP response header.
 
-Attach populated parser storage transactionally only when it becomes output. Parser bytes include cached metadata,
-active head and queued sources exactly once, without an output-entry limit on incomplete UDP fragments.
-
-Restore all inspected bytes before the untouched tails and submit fallback
-Init. At zero delay, submit this transcript as one batch after Init.
-The worker delivers input submitted during these calls
-separately afterward. Forward each delivery in order when no older local
-batch or scheduled drain remains. Follow the [shared fallback rules](./fallback.mdx#shared-fallback-replay)
-for an active independent send or a scheduled batch.
-Sole suitable buffers transfer directly; mixed batches use exact range movement with complete ordinary fallback.
+Keep all inspected bytes in place until the branch is selected. At
+zero delay submit the original fallback transcript after Init. Follow
+the [shared fallback rules](./fallback.mdx#shared-fallback-replay)
+for subsequent input, scheduled batches and the final handoff.
 UDP gathers exactly two length bytes and extracts 0..65,535 body bytes with full onward padding. Zero delivers exactly
 one empty datagram and leaves the association open; continue with the next frame. Body extraction leaves
 following frames untouched. Complete accepted frames continue under pressure. UDP replies prepend a two-byte length prefix.
@@ -237,7 +229,7 @@ oversized local replies drop without closing the backend.
 ### First response header {#response-header}
 
 Send the `00 00` response header exactly once, combined with
-the complete first nonempty TCP reply or first framed UDP reply in one ordinary buffer. An empty first UDP reply emits
+the first nonempty TCP piece or first framed UDP reply in one ordinary buffer. An empty first UDP reply emits
 `00 00 00 00`, containing the response header and datagram length. VlessServer advertises four padding bytes for the response header plus the UDP
 length prefix on the first datagram. Reuse ordinary input in place when its remaining headroom fits the response header.
 Otherwise allocate a best-fit ordinary buffer with full onward pool padding and copy through shared range helpers,

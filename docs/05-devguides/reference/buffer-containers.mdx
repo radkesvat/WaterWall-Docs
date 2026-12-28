@@ -1,7 +1,7 @@
 ---
 sidebar_position: 1
 title: "Buffer containers and readers"
-description: "Choose and use queues, streams, staged readers, frame readers, and nested input."
+description: "Use a borrowed input cursor for normal lines and choose a queue or reader for independently owned storage."
 ---
 
 # Buffer containers and readers
@@ -13,11 +13,101 @@ before deciding how much input to accept.
 
 | Admission path | Who owns the submitted buffer if admission fails? |
 | --- | --- |
+| [Directional send](../part2-lines-and-callbacks.mdx#receiving-input) | WW owns the submitted buffer on every result. The receiver borrows the admitted input. |
 | [BufferQueue try-push](#bufferqueue-splice-ownership) | The caller retains the original buffer. |
 | [Staged reader try-push](#staged-buffer-reader) | The caller retains the original buffer. |
 | [BufferStream push](#bufferstream-representation-inspection-and-extraction-contracts) | Push takes ordinary input. There is no recoverable push refusal. |
 | [Splice stream push](#fixed-header-splice-stream) | The stream recycles refused input. |
 | [Frame reader admission](#fixed-header-frame-reader) | The reader consumes the input in every case. The caller must close and destroy the reader upon refusal. |
+
+## Borrowed stream input {#stream-input}
+
+For [Payload receipt](../part2-lines-and-callbacks.mdx#receiving-input)
+use the opaque types in `ww/net/tunnel_input.h`. A resolved stream
+shares one cursor between whole-item operations and
+[byte operations](../part3-buffers-and-padding.mdx#decoding-across-payload-deliveries).
+The dispatcher owns the unread suffix. A handler can leave bytes in
+place by returning Ready for more input or Blocked with a wake for the
+existing operation. The same bytes must never wait in a parallel private
+FIFO on that line.
+
+**Which arrival?** An item can be empty, partial or older than the
+entry that brought the latest bytes. Keep these questions separate.
+
+| Query | Meaning |
+| --- | --- |
+| `inputHasItem(input)` | An item remains. This includes a real zero-length item. |
+| `inputIsRetry(input)` | The view was opened without a new delivery. This also applies to a Finish view. |
+| `inputLength(input)` | Unread bytes in the first item, including a nonresident body. Requires an item. |
+| `inputTimeUS(input)`, `inputTimeMS(input)` | Monotonic submission time of the first item, including after a partial consume. Requires an item. |
+| `inputCharge(input)`, `inputAllocationCharge(input)` | Current item's [queue and allocation charges](./buffer-budgets.mdx#payload-length-versus-retained-allocation-charge) respectively, excluding the segment descriptor. Requires an item. |
+| `streamArrival(stream)` | Borrow the newest delivered segment before any mutation. A retry or Finish has no fresh segment. |
+| `streamArrivalTimeUS(stream)` | Submission time of that fresh segment, even behind an earlier prefix. Requires a fresh segment. |
+
+Use arrival metadata only for duties such as counting selections,
+updating activity or feeding new bytes once to a library. A borrowed
+buffer grants no permission to mutate, recycle or save it. A pipe-backed
+arrival still has the [resident-prefix restriction](./splice-buffers.mdx#splice-payloads-ksbufflagsplice).
+
+**Byte-only readers.** Call `streamDiscardEmpty(stream)` at the start
+of each decoding turn to retire empty arrivals everywhere in the cursor.
+This also permits WW to coalesce segments when gathering or retaining
+bytes. WW combines small tails up to 64 KiB. When retained overhead
+exceeds 4 KiB, it can also combine pipe fragments. On a splice-capable
+path, WW tries to append a private body to an existing inventory pipe
+or merge two fragments into a new one. It reserves room for
+[ordinary fallback](./splice-buffers.mdx#cursor-reads) before moving
+bytes. This bounds wrapper overhead for one-byte reads while keeping
+feasible pipe merges opaque.
+Protocols that depend on the original boundaries and timestamps
+must keep that information until their decisions are complete. See
+[StreamFragmenter](../protocols/stream-fragmenter.mdx).
+
+A resident ordinary prefix can be peeked directly. Otherwise WW gathers
+the requested range and accounts for any temporary allocation. A longer
+peek leaves earlier pointers valid until the next cursor mutation or
+callback return. Gathering can use [a splice wrapper's headroom](./splice-buffers.mdx#cursor-reads).
+When forwarding inspected bytes, including an opaque fallback or bytes
+after a delimiter, use `streamTakeBytes()` for full onward padding.
+`inputTake()` and `inputForward()` keep the current representation.
+
+`streamConsume()` can skip pipe bytes without copying the entire body.
+`streamTakeBytes()` transfers a suitable whole
+segment directly, or returns an exact padded range. It can assemble
+[pipe-backed output](./splice-buffers.mdx#read-into-destination) when
+enabled. If a pipe transfer cannot finish, the reserved ordinary
+fallback preserves partial progress and the original order.
+
+**Storage before credit.** A writer that has checked
+[output readiness](../part2-lines-and-callbacks.mdx#producer-and-writer-turns)
+can call `streamReserveTake(stream, n)` before spending a shared grant.
+On success the next matching take can complete without another space
+check. If credit changed, call `streamCancelTake(stream)`. Mutating
+the cursor or returning from the call also releases an unused reservation.
+Only the [delivery obligation](../part2-lines-and-callbacks.mdx#checked-payload)
+can settle credit after submission. See `ww/net/traffic_shaper.c`.
+
+**Additional ownership limits.** Normally, WW settles unread storage on
+return. When a protocol also enforces a [shared allowance](../protocols/mux.mdx#receive-pressure),
+use `streamSettle(stream, max_charge)` before returning. It can compact
+an oversized backlog. On success `streamRetainedCost(stream)` gives the
+logical bytes and charge, including `tunnelInputSegmentSize()` per retained
+segment. A protocol ceiling refusal leaves the cursor available to apply
+the owner's failure policy. Exceeding the line's own hard limit fails
+the line. A second reservation against the same line budget would double
+charge those bytes.
+
+[APIServer](../api/gateway.mdx#memory) calls `streamSensitive(stream)`
+before processing each ordinary arrival. WW wipes consumed and discarded
+bytes, including during cleanup. Automatic coalescing is disabled to keep
+allocation charges stable. The gateway can consolidate an exact prefix
+for local parsing with `streamCompactPrefix()`. Reserve the extra domain
+charge returned by `streamPrefixExtraCharge()` first. Zero means the first
+allocation can be reused. `SIZE_MAX` rejects unrepresentable geometry.
+The returned folded count includes all original segments fully covered
+by the prefix, including a reused first segment. An unread tail keeps
+its arrival time. Settle and reconcile the independent reservation
+against the resulting charge.
 
 ## BufferQueue ownership and budgets {#bufferqueue-splice-ownership}
 
@@ -46,9 +136,9 @@ deque storage still follows the [fatal heap policy](../part5-tunnel-anatomy.mdx#
 `bufferqueueCanReserveExtra(queue, count)` checks whether the deque can
 represent the requested additional slots without changing the queue.
 `bufferqueueReserveExtra()` performs that check and reserves the storage.
-Neither operation grants space in a byte or charge budget. Reactive Mux
-checks the slots while inspecting a borrowed Payload and reserves them
-before the [delivery grant](../part2-lines-and-callbacks.mdx#checked-payload).
+Neither operation grants space in a byte or charge budget.
+[Credit Mux](../protocols/mux.mdx#packed-receive-queues) reserves the
+necessary slots before filling the tail and appending packed blocks.
 
 Every splice entry keeps its original wrapper. Its private pipe must already
 contain any claimed body bytes. Empty and prefix-only wrappers need no
@@ -88,7 +178,9 @@ Before clearing a queue's owner, account for any popped reservations and
 
 ### Bounded stream handoffs {#stream-handoffs}
 
-A private TCP writer can use `ww/net/tunnel_stream.h` after checking
+Use `streamTakeBytes()` on the receiving cursor. Keep new stream
+handoffs within 1 MiB of data plus bounded framing. A writer holding
+separately owned output can use `ww/net/tunnel_stream.h` after checking
 [writer permission](../part2-lines-and-callbacks.mdx#producer-and-writer-turns)
 and any [protocol notifications](../part2-lines-and-callbacks.mdx#waiting-for-feedback).
 While waiting, leave the original buffer or queue head in place.
@@ -130,9 +222,8 @@ callbacks and owns no line reference or reentry guard. Nodes validate protocol
 fields, choose admission limits, serialize access to the reader and apply
 the [callback lifetime rules](../part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks)
 to their line and any independently detachable association.
-Budget-reserved VMess records use the
-[shared VMess record reader](../protocols/vmess.mdx#vmesscommon-and-vmessclient-ordinary-records) in
-`Internals/VmessCommon`.
+For a normal Payload parser, gather through the
+[borrowed stream cursor](#stream-input) instead.
 
 ### Gather metadata and extract a body {#gather-and-extract}
 
@@ -158,9 +249,8 @@ falls back to complete ordinary output, preserving any partial transfer progress
 Unrequested suffix bytes stay owned by the reader. A zero-byte request returns an empty
 ordinary buffer and consumes cached metadata without consuming source body bytes.
 
-`bufferreaderConsumeHeader()` removes only validated metadata. VlessClient uses
-it for its initial response, and the servers use it for accepted requests before
-body/output accounting. `bufferreaderTakeChunk()` requires no cached header and
+`bufferreaderConsumeHeader()` removes only validated metadata.
+`bufferreaderTakeChunk()` requires no cached header and
 transfers the next opaque storage chunk, including an admitted empty chunk, or
 returns `NULL` when none remains. Storage boundaries need not match admissions.
 
@@ -177,15 +267,10 @@ Cached metadata and logical-byte accounting stay intact. The fixed header cache
 is separate from queue-capacity charge. This charge does not measure RSS or kernel
 pipe memory.
 
-TrojanClient, TrojanServer, VlessClient and VlessServer settle retained
-UDP input above 8 MiB of queue-capacity charge, including the active head.
-The reader settles before returning a nested input, yielding a
-[coalesced batch](../protocols/proxy-startup.mdx#coalesced-udp-input)
-or waiting for more bytes. This keeps incomplete frames and admitted
-suffixes within the same bound without counting each fragment as a
-datagram. Client settlement applies only to the owned UDP carrier,
-including its response metadata in VlessClient. Direct TCP keeps its own admission
-rules. Logical-byte limits still apply before input is queued.
+For the limits of an individual protocol, see
+[Trojan](../protocols/trojan.mdx), [VLESS](../protocols/vless.mdx)
+and [VMess](../protocols/vmess.mdx). Keep wire framing distinct from
+the [WW data charge](../part2-lines-and-callbacks.mdx#busy-input-admission).
 
 ### Move to replay or output {#reader-replay}
 
@@ -195,21 +280,12 @@ the unread suffix for exact fallback replay. Otherwise metadata must already be
 consumed. Success empties the reader. Refusal leaves the destination unchanged
 and all bytes owned by the reader, although its active head may have moved into
 its queue. The caller closes and cleans up. Attach an output budget or transfer
-the transcript to FallbackReplay only after this ownership handoff. Server TCP
-ordering queues remain separate from the reader's unbound parser queue.
+the transcript to a separate replay owner only after this ownership handoff.
 
 Clear releases all input while preserving the pool/cache binding. Destroy also
 zeroes the reader. The node owns wiping its header storage. All operations run
 on the pool's owner worker, and the node retains responsibility for callback
 lifetime checks and for recycling extracted buffers it has not transferred onward.
-
-TrojanClient and TrojanServer share wire constants, staged address gathering
-and UDP header encoding and validation in `Internals/TrojanCommon`.
-VlessClient and VlessServer share wire constants,
-UDP length encoding and complete datagram extraction in
-`Internals/VlessCommon`. Authentication, response/request transitions, routing and
-callbacks remain node-local. Each internal library is enabled when either node
-of its own pair is selected. No Trojan node depends on a VLESS node or vice versa.
 
 ## BufferStream for ordinary bytes {#bufferstream-representation-inspection-and-extraction-contracts}
 
@@ -245,13 +321,9 @@ ordinary bytes, including delimiters split across entries. `bufferstreamFindCRLF
 returns the CR offset. `bufferstreamFindDoubleCRLF()` returns the offset after the
 delimiter. No match leaves the output offset unchanged.
 
-HTTP parsers require ordinary bytes. HttpClient and HttpServer block splice.
-HttpProxyServer requests ordinary reads in both directions of the borrowed
-line for ordinary HTTP. It materializes splice input with onward padding
-for parsing, transitions and retention. Only a complete wrapper ready for
-immediate CONNECT or fallback relay can pass through unchanged. See
-[HttpProxyServer storage limits](../protocols/http-proxy.mdx#proxy-server-budgets)
-for admission, temporary materialization and retained allocations.
+Check [HTTP](../protocols/http.mdx) and
+[HTTP proxy](../protocols/http-proxy.mdx#proxy-server-budgets) for the
+representation and admission rules of each parser.
 
 ### Compact retained storage {#stream-compaction}
 
@@ -267,9 +339,8 @@ Unrepresentable allocation geometry returns false before changing input or
 ownership. Heap allocation failure remains fatal.
 
 Enforce logical-byte limits separately. A best-fit allocation may exceed
-`max_charge`. HttpCommon checks the caller's byte limit before settlement.
-Ipv4StreamCodec settles only an incomplete packet remainder smaller than a
-maximum packet. Preserve nested-input budgets and settlement points for both.
+`max_charge`. For the receiving cursor, [`streamSettle()`](#stream-input)
+checks the explicit ceiling including segment descriptors.
 
 ### Coalesce and extract {#stream-extraction}
 
@@ -296,9 +367,9 @@ split exact-read allocations may consume, not a boolean or current headroom.
 `splice_stream_t` in `ww/bufio/splice_stream.{h,c}` owns a FIFO, an explicit active
 head, an immutable header size and a trailing resident header cache. It borrows
 its owner-worker pool. Construction checks object
-allocation arithmetic. Mux parents have an eight-byte header cache. Mux children
-have no receive stream. See [Mux](../protocols/mux.mdx) for shared pressure
-recovery and per-parent budgets.
+allocation arithmetic. Use it for independently owned byte storage.
+[Mux parent input](../protocols/mux.mdx#mux-parent-streams-and-decoded-child-queues)
+is delivered through the WW cursor.
 
 ### Admit and inspect input {#splice-stream-admission}
 
@@ -318,11 +389,9 @@ that a later Push succeeds. `splicestreamSettleCharge()` attempts beneficial
 compaction at most once when over its charge limit, then reports whether the
 result fits. It may allocate, materialize pipe bytes and recycle sources even when
 returning false, but preserves header/payload order and makes no callbacks.
-Both helpers require the stream's owner worker. UDP-over-TCP, KeepAlive and BGP
-use the shared fixed-header reader described below, which checks nested logical
-bytes before Push and settles charge afterward. SpeedTest settles incomplete
-retention after processing complete frames.
-Do not turn these helpers into unconditional prechecks on complete top-level batches.
+Both helpers require the stream's owner worker. Never use these
+checks to reject an entire admitted batch of ready frames before
+processing the bytes that can already advance.
 
 `splicestreamPeekHeader()` returns a borrowed cache pointer only when complete.
 The pointer expires on mutation. Repeated peeks perform no I/O or allocation.
@@ -360,7 +429,6 @@ consumes an empty frame without allocating a payload. Stream length continues to
 include the cached header until completion. Body bytes already consumed do not
 remain in its logical length. Source capacity and charge follow the ordinary and
 splice [queue-charge rules](./buffer-budgets.mdx#payload-length-versus-retained-allocation-charge).
-Mux uses chunk operations to deliver or discard partial frames.
 
 `splicestreamDiscardFrame()` consumes the cached header and exactly the requested
 body bytes without producing a payload buffer. Its complete-header/body preconditions
@@ -399,8 +467,8 @@ or line-reference changes. Its `nested_byte_limit` and `retained_charge_limit`
 fields are immutable limits, not usage counters. Incoming buffer length uses
 `size_t` for admission accounting. Declared frame progress remains bounded
 `uint32_t`, independently of aggregate byte and charge totals.
-Initialize it in the node's Init with a nonzero fixed header size, limits and
-finalized chain splice-output capability. The pool must outlive reader destruction.
+Initialize it in stable storage with a nonzero fixed header size, limits and
+the selected splice-output capability. The pool must outlive reader destruction.
 
 ### Nested admission and refusal {#nested-admission}
 
@@ -415,35 +483,10 @@ frame in an oversized backing buffer to fit after coalescing or compaction.
 For a direct reader user, `kSpliceFrameQueued` leaves that input for the
 existing drain.
 
-On a normal line, UDP-over-TCP, KeepAlive and BGP begin each drain with
-`tunnelBeginFrameInput()` in `ww/net/tunnel_frame_reader.h`. Input
-submitted to the same slot during a callback [waits in the line queue](../part2-lines-and-callbacks.mdx#busy-input-admission)
-as a complete buffer until its turn. The reader sees that input only
-in a new callback. These tunnels set the reader's nested-byte limit to
-zero. An ordinary delivery can contain more complete frames than fit
-in the limit for the incomplete remainder.
-
-ConnectionStripe uses the
-direct reader on each member. Its handoff to another line cannot feed a
-second input into that reader during the same drain.
-
-After a charge refusal the reader may already have compacted the retained
-body, including pipe-backed bytes. On a normal stream a refusal that loses required input calls for
-[Abort](../part2-lines-and-callbacks.mdx#managed-close) and registered
-reader cleanup.
-It must not recycle or retry the submitted buffer. These bounds govern retained
-buffer charge, not transient allocation peaks or process memory. Heap exhaustion
-remains fatal. A top-level input batch may exceed the nested-byte or retained-charge
-limits while ready frames or body chunks drain. Charge is settled on the retained
-remainder before the drain ends. Do not reject that batch by applying the nested checks
-before processing it.
-
-| Reader users | Nested logical bytes | Retained queue charge |
-| --- | --- | --- |
-| UdpOverTcpClient and UdpOverTcpServer | 0 | 4 MiB |
-| KeepAliveClient and KeepAliveServer | 0 | 16 MiB |
-| Bgp4Client and Bgp4Server | 0 | 4,325,410 bytes |
-| ConnectionStripeClient and ConnectionStripeServer (per member) | `max-buffered-bytes` | `max-buffered-bytes` |
+On a normal line, [directional dispatch](../part2-lines-and-callbacks.mdx#directional-dispatch)
+already orders submissions behind the active normal slot. Use the
+[receiving cursor](#stream-input) for those bytes. The independent
+reader's nested limits do not apply to a normal inline batch.
 
 ### Deliver complete frames or a stream {#frame-delivery}
 
@@ -456,8 +499,7 @@ body when enabled. The underlying stream still returns resident-only ranges as
 ordinary buffers and falls back to ordinary output on pipe pressure. Discard
 consumes the complete header and body without producing a payload buffer.
 
-Complete-frame operations require no active incremental frame. UDP-over-TCP uses
-them so one decoded body remains one complete datagram. For byte-stream framing,
+Complete-frame operations require no active incremental frame. For byte-stream framing,
 call `spliceframereaderBeginFrame()` after validating a complete header and its
 declared body length. It records that length without consuming the header or
 requiring the whole body to be present. `spliceframereaderFrameActive()`,
@@ -471,50 +513,31 @@ to be gathered. Complete a zero-length frame explicitly with a zero-byte chunk.
 An active frame may span multiple drains. Do not start another frame or use
 complete-frame extraction while it remains active.
 
-KeepAlive and BGP deliver application bytes incrementally through these chunk
-operations. Callbacks carry ordered stream ranges, not preserved frame boundaries.
-If a connection closes midway through a frame, an already delivered prefix stays
-delivered. Protocol metadata must be validated before releasing application bytes,
-and control actions must wait until their declared body has been consumed. An
-incomplete header or unavailable body suffix simply ends the current drain. It
-does not block the event worker. Mux uses `splice_stream_t` directly because
-its source and child queues share pressure recovery. Its input and retry
-handling follow a separate admission and drain policy.
+Use `spliceframereaderEndDrain()` on normal completion to settle the
+charge and clear the guard. On refusal clean up the reader. It already
+owns the input. Destruction releases retained storage and clears the
+attached marker. Any independent line operation also needs
+[admission and lifetime protection](../part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks).
 
-The [current dispatch frame](../part2-lines-and-callbacks.mdx#directional-dispatch)
-protects a normal decoder's own slot. Publish reader progress before
-forwarding. Leave any new input for its own callback. On invalid
-framing, request managed close and return.
-
-Use `spliceframereaderEndDrain()` on normal completion to settle the charge and
-clear the guard. Reader destruction releases retained input and clears the
-attached marker.
-
-An independent callback that continues after dispatch must retain its exact
-line and verify survival, admission and any independently detachable reader
-before continuing. `spliceframereaderIsAttached()` alone cannot distinguish
-a pending close from an active reader.
-
-See the [split-frame walkthrough](../part3-buffers-and-padding.mdx#decoding-across-payload-deliveries)
-for an example that exercises both incomplete and coalesced input.
+For an ordinary Payload handler, see the
+[split-frame walkthrough](../part3-buffers-and-padding.mdx#decoding-across-payload-deliveries).
+[KeepAlive](../protocols/keepalive.mdx#framing) and [BGP](#bgp-framing)
+keep their remaining body length in the protocol, allowing WW to
+release each consumed segment before the complete frame has arrived.
 
 ## Protocol examples {#protocol-examples}
 
 ### BGP framing and ordering {#bgp-framing}
 
-Bgp4Client and Bgp4Server use a 19-byte cache for marker,
-length and type. BGP OPEN inspection gathers only ten fixed bytes, validates the
-version and declared room for application data, then consumes up to 255 optional
-bytes before releasing application bytes. Application bodies remain eligible for
-private-pipe extraction and incremental delivery. Their shared fixed-header frame
-reader drains available top-level body bytes before settling incomplete storage.
-At drain end the incomplete remainder may retain up to 4,325,410 bytes
-of buffer charge. Coalescing or beneficial compaction precedes refusal.
-A validated incomplete frame is smaller than 65,553 logical bytes.
-Assert this derived bound instead of refusing complete top-level batches.
-Incoming fragment count is unrestricted. During delivery BGP validates each
-complete header before using it. OPEN validation and the 65,553-byte
-maximum wire frame remain protocol responsibilities.
+Bgp4Client and Bgp4Server peek at the 19-byte marker, length and type in
+[WW input](#stream-input). For the first OPEN, the server needs ten more
+bytes to check the version, optional length and room for application data.
+It consumes the fixed fields and skips up to 255 optional bytes as they
+arrive. A partial prefix remains in WW. The parser stores counts for
+outstanding options and application data. It forwards each available
+application piece, including eligible pipe-backed bodies. The maximum
+wire frame is 65,553 bytes. See
+[`bgpDecode()`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/Internals/Bgp4Common/stream.h).
 
 A single frame can pass directly to the next tunnel. To encode a delivery
 requiring several frames, prepare its whole batch before handoff. Count
@@ -533,31 +556,50 @@ checks both an active frame and a retained prefix on Finish. An incomplete frame
 aborts the line so no successful terminal marker follows a truncated
 message. A prefix already delivered stays delivered.
 
-### SpeedTest frame discard {#speedtest-discard}
+### SpeedTest DATA receipt {#speedtest-discard}
 
-SpeedTestClient and SpeedTestServer use a 48-byte splice header cache and advertise
-splice support. Client `verify-payload` defaults to false and HELLO flag bit 8 selects
-the same policy at both endpoints. Unverified DATA consumes its body through frame
-discard. Verified DATA and control bodies materialize only after enough bytes arrive.
-Partial frames return to the event loop. Each line bounds incomplete-frame charge to
-`2 * (16 MiB + 48)`, attempting beneficial compaction before refusal. Headers, lengths,
-stream IDs, sequence statistics and completion reports are always processed. Unverified
-senders initialize ordinary bodies to zero. Verified senders generate the deterministic
-pattern. JSON summaries expose `verification_enabled`, and unverified payloads do not
-increment `valid_packets`. UDP keeps its per-datagram path.
+SpeedTestClient and SpeedTestServer peek at a 48-byte TCP header in
+[WW input](#stream-input). A complete control body adds at most 72 bytes.
+The TCP client declares 120 bytes for a REPORT or, if larger, the
+verification piece required for its configured download. The server
+allows the largest verification piece because HELLO selects that policy.
+Validate the header, stream id, length and required sequence before
+consuming DATA. A frame can carry up to 16 MiB. Its receive state holds
+the metadata, byte offset and a mismatch flag. A sender on the same line
+has a separate offset for its [ordered pieces](./specialized-validation.mdx#synthetic-integrity-testers).
 
-DATA sizes are bounded to 16 MiB by client settings or the accepted HELLO.
-The shared sender generates [ordered pieces](./specialized-validation.mdx#synthetic-integrity-testers)
-from the frame offset. Control bodies are fixed and at most 72 bytes. The 48-byte prefix and validated pool padding therefore have representable
-allocation geometry. Assert these caller bounds instead of adding nullable frame
-allocation or duplicate UDP-size checks. The shared header readers still validate
-external input, and report/HELLO dispatch establishes their exact body sizes before
-private readers run. Sender pacing preserves wide byte counts when converting
-them to elapsed microseconds and caps unrepresentable delays before narrowing.
+For HELLO and REPORT, `speedtestReadControl()` leaves the header and
+partial body together in WW until the control is complete. A header
+alone at EOF must still fail the stream. Copy the body and advance the
+cursor before acknowledging HELLO or recording the report, since handling
+the control can close the line.
+
+The client's `verify-payload` defaults to false. HELLO flag bit 8 selects
+the same policy at both ends. Unverified senders initialize the body to
+zero. Receivers use `streamConsume()` on each available portion, even in a
+private pipe. Verified receivers compare at most 64 KiB at a time against
+the deterministic pattern at `seed + offset`. Preserve any mismatch through
+the final byte. See
+[`speedtestReadData()`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/Internals/SpeedTestCommon/data.h).
+
+Only a complete measured frame contributes bytes, one packet, one jitter
+observation when applicable and one verification result when enabled.
+Warmup uses its own sequence. A truncated DATA body fails the stream even
+if all available bytes were consumed. JSON summaries expose
+`verification_enabled`. Unverified payloads do not increment
+`valid_packets`. UDP keeps its per-datagram checks and statistics.
+Sender pacing preserves wide byte counts when converting to elapsed
+microseconds and caps unrepresentable delays before narrowing.
 
 ## Verification {#verification}
 
-Start with the cases for the affected helper in `tests/unittests/bufio/`.
+For the shared receiving cursor, `tests/unittests/tunnels/udp_over_tcp/input_cursor_cases.h`
+checks ordinary and private-pipe boundaries, repeated peeks, hidden
+queued input, exact split charges, cancellation and failure.
+`testCursorPipeTail()` checks the overlap limit and inventory exhaustion
+for queued and inline arrivals. The Mux frame suites check a paused
+child with 160 one-byte private pipes in `caseSpliceManyIncompleteFragments()`.
+For the lower-level helpers start in `tests/unittests/bufio/`.
 
 - `waterwall.bufio_contract_unit` and `waterwall.bufio_contract_no_splice_unit`
   cover ordinary geometry, views and copies, with and without platform splice support.

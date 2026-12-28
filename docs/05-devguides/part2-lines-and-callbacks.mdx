@@ -183,7 +183,7 @@ lines** the following directions apply to the creator and every receiver.
 | --- | --- | --- |
 | `Init` | Initialize this tunnel's state for the line. | Upstream only, starting at the creator. |
 | `Est` | Repeatable notification that an adapter's transport is established. Protocol negotiation is separate. | Downstream only, back toward the creator. |
-| `Payload` | A chunk of data (`sbuf_t`) to transform and forward. | Either direction. |
+| `Payload` | Borrow this slot’s [delivered input](#receiving-input) and report readiness. | Either direction. |
 | `Finish` | This direction is closing. | WW seals the edge to the sender. Complete or defer [normal Finish](#managed-close). |
 
 [Pressure](#flow-control-roles-and-admission) is current state. Only
@@ -198,6 +198,79 @@ the corresponding packet handler. Forced cleanup follows the actual upstream pat
 creator, including [selected edges](./runtime/topology.mdx#selected-edges). Initializing a participant on the creator's `prev` side would leave
 that participant out of cleanup and keep the line alive. See
 `tests/unittests/net/tunnel_bypass_test.c` for both roles in one chain.
+
+### Receiving input {#receiving-input}
+
+Both Payload registrations have the same signature.
+
+```c
+static input_result_t relay(tunnel_t *self, line_t *line, input_t *input)
+{
+    discard self;
+    discard line;
+    inputForward(input);
+    return kInputReady;
+}
+```
+
+Inherit the default for this case. It keeps buffer identity and dispatches
+in the incoming direction, including on a transparent hop. For a transform,
+`inputTake(input)` transfers one item to the tunnel. Submit it with an
+[owned-buffer helper](#dispatch-through-helpers), give it to a bounded
+independent owner or recycle it. `inputDrop(input)` releases one item for
+intentional consumption or permitted discard.
+
+WW keeps two positions per slot and direction. Undelivered submissions
+wait in order for [admission](#blocking-payload). The view sees only
+delivered items, including an unread stream suffix from an earlier call.
+A fresh delivery always has an item. A resume after the last handoff can
+have none. Use `inputHasItem(input)` before any whole-item operation on
+a resume. An empty arrival still advances by one item. Test
+`inputIsRetry(input)` to avoid repeating first-entry activity or counting
+an old arrival again.
+
+Only a [resolved byte stream](./runtime/topology.mdx#choosing-an-l4-payload-kind)
+provides `inputStream(input)`. Use its [shared cursor](./part3-buffers-and-padding.mdx#decoding-across-payload-deliveries)
+for peeking or partial consumption. The incoming choice belongs to the
+selected edge. For example, UdpOverTcpServer reads upstream bytes and
+receives downstream datagrams on the same line. Preserve item boundaries
+while the choice remains open. On UDP settle one record, even an empty
+one, before returning. Park a record **before** entry if capacity depends
+on it. On a worker packet line, settle the packet and return `kInputReady`.
+An attempt to install a callback hold there is a programmer error.
+
+**Readiness takes effect before the sender resumes.** On an open normal
+slot the result controls only the callback's hold.
+
+| Return | Next action |
+| --- | --- |
+| `kInputReady` | Allow the next delivery. Leave an incomplete prefix in WW. Neither a nonempty view nor a zero-length segment schedules another call. |
+| `kInputBlocked` | Keep later deliveries behind this operation. Arm an independent wake before returning. After transferring a record, retry only the outstanding work. |
+
+For a timer or protocol wake, check [admission](#deadline-admission) and
+the current association. Call `tunnelResumeInput(self, line, up)` for a
+blocked operation. A [writer retry](#producer-and-writer-turns) can request
+the same turn. Repeated wakes coalesce. A stale wake after Ready has no
+effect. WW invokes the handler on a protected turn with a fresh view and
+the same cursor. If a timer requests a resume in the same batch that
+makes a writer retry ready, WW runs the writer hook first. Its resume
+request joins the pending one. Otherwise the handler would encounter
+the still-pending writer and immediately block again.
+The retry has no delivery record or grant. Recheck
+permission before advancing. For a bounded parser with runnable work
+left, call `tunnelYieldInput(self, line, up)` inside Payload and return
+`kInputBlocked`. Failure to arrange a required wake calls for Abort.
+
+`tunnelInput(self, line, up)` borrows that direction's delivered input
+during a protected callback on this slot. This includes Finish and
+authorized drain turns. Never save a view or pointer into it past the
+call. Between calls on the owner worker, `tunnelInputHasItem()` and
+`tunnelInputBytes()` report the current position. A zero byte count
+alone cannot establish that the last item has been handled.
+
+See `caseSharedCursor()`, `caseRecordInput()`, `caseConcurrentWakes()`
+and `caseEmptyFinish()` in
+`tests/unittests/net/tunnel_dispatch_input.h`.
 
 ### Dispatch through helpers {#dispatch-through-helpers}
 
@@ -235,7 +308,8 @@ Dispatch records the chosen edge even when Init queues. A target-only
 `tunnelUpstreamInit(entry, line)` requires an unambiguous `entry->prev`.
 
 **Forward through the selected neighbor.** The default upstream Payload
-handler calls `tunnelNextUpstreamPayload()` with the actual sender. WW
+handler uses `inputForward()`, which calls `tunnelNextUpstreamPayload()`
+with the actual sender. WW
 propagates pressure through the same selected hops, even when a
 static `next` is null. A selector using an alternate path must stay active,
 but needs no private copy of the entry just to forward these events.
@@ -293,8 +367,8 @@ ownership and return. This example assumes you already submitted Init
 to the resolved target and it remains the selected hop.
 
 ```c
-tunnelUpstreamPayload(target, line, payload);
-return;
+tunnelUpstreamPayload(target, line, inputTake(input));
+return kInputReady;
 ```
 
 See `routerCommitRoute()` in [Router's upstream handler](https://github.com/radkesvat/WaterWall/blob/main/tunnels/Router/upstream/payload.c)
@@ -483,6 +557,12 @@ Shared code can use `tunnelProduce(t, line, d)` and
 
 #### Hold, replay and release {#release-and-admission}
 
+The [callback hold](#receiving-input), explicit gate and inherited
+consumer level are independent. Ready clears only the callback hold.
+`tunnelReleaseInput()` releases only the explicit reason. Either order
+keeps the producer paused through replay. A protocol can hold input
+before its first delivery, for example to wait for negotiation.
+
 Combine local reasons such as `needs_credit || queue_high` before changing
 the idempotent hold. Publish the pending item and the wake that can
 clear it first. Either helper can reach a callback boundary on return.
@@ -497,7 +577,7 @@ WW fails the line if it cannot arrange required progress on a live stream.
 | Replay settles | Clear local pressure and recompute the source level with any current consumer pressure. A separate admission or Init dependency can delay replay. |
 | Source edge seals | Cancel the pending release action. Continue opening and draining earlier input when permitted. |
 
-Only Payloads at this receiver in this direction count toward replay,
+Only undelivered Payloads at this receiver in this direction count toward replay,
 including zero-length datagrams. Earlier hops can be waiting for this
 release. Controls, Finish and private storage have separate obligations.
 For example, a [TCP writer](./protocols/adapters.mdx#transport-pressure)
@@ -832,7 +912,7 @@ counts every runnable event and due close action, excluding progress callbacks.
 Two runnable uploads at one receiver count as two events and give the
 line one place in the [worker's runnable queue](./runtime/workers.mdx#worker-thread-identity--wid).
 A reply can keep the line runnable while uploads are blocked. When only
-held work or an empty gate remains, the parked queue keeps the line
+held work, delivered input or an empty gate remains, the parked queue keeps the line
 visible to [worker drain](./part7-shutdown-and-signals.mdx#8-lines-during-drain).
 
 A nonempty backlog holds **one allocation reference** through the last
@@ -893,8 +973,9 @@ can retry. A permanent refusal fails the line. Release any local turn or
 reservation on cancellation. See the [Reactive Mux writer](./protocols/mux.mdx).
 
 For a reversible grant, the delivery context must survive independently
-of every frame and slot. Release queued cost, then commit immediately
-before entry without calling out. `kDeliveryAccept` transfers the item.
+of every frame and slot. Free the delivery record, carry the
+buffer charge into the view and commit immediately before entry without
+calling out. `kDeliveryAccept` authorizes delivery.
 `kDeliveryDrop` permits a whole optional item to be discarded.
 `kDeliveryFailLine` bars further work **before settlement**.
 Settlement runs once after return or on refusal, cancellation or retirement.
@@ -928,7 +1009,7 @@ hold for ordinary backpressure. In tests, `twfParkPayload()` and
 exercise real admission without applying a producer hold.
 
 Dispatch checks before inline entry and again when a queued item reaches
-the front. The receiver takes ownership only at callback entry. Apply
+the front. Only an admitted item enters the [borrowed view](#receiving-input). Apply
 protocol validation, empty-input policy and activity updates there.
 Blocked bytes cannot refresh an idle timer. New arrivals follow older
 input. If the receiver blocks again before A enters, A keeps its place
@@ -936,7 +1017,8 @@ ahead of B and C. See `caseReblockAcrossYield()` in
 `tests/unittests/net/tunnel_dispatch_buffering.h`.
 
 Include `net/tunnel_flow_advanced.h` for these snapshots.
-`tunnelInputHeld()` checks the local managed hold.
+`tunnelInputHeld()` includes the explicit gate and the callback hold.
+`tunnelInputAwaitingResume()` tests the callback hold alone.
 `tunnelInputGated()` includes the hold, [startup replay gate](#release-and-admission)
 and pending capacity wake. A queued Init can also delay delivery.
 An empty input can still be gated. A writer must wait for the gate to
@@ -958,18 +1040,18 @@ absolute bound on the wait.
 
 #### Queued input and receiver limits {#busy-input-admission}
 
-Each normal line has **8 MiB of default queue charge** in every RAM
+Each normal line has **8 MiB of default input capacity** in every RAM
 profile. All receiving slots and both directions share two independent
 ceilings. Neither class can borrow unused space from the other. The
 limits in `ww/net/line_types.h` allocate no storage up front.
 
-| Class | Default ceiling | Charge once when queued |
+| Class | Default ceiling | What counts |
 | --- | ---: | --- |
-| Payload, including an empty datagram | 8,128 KiB (`kLinePayloadLimit`) | `tunnelQueuedEventSize()` plus the buffer's [queue charge](./reference/buffer-budgets.mdx#payload-length-versus-retained-allocation-charge), including unused capacity and padding. |
+| Payload, including an empty datagram | 8,128 KiB (`kLinePayloadLimit`) | `tunnelQueuedEventSize()` plus the buffer's [queue charge](./reference/buffer-budgets.mdx#payload-length-versus-retained-allocation-charge), including unused capacity and padding. Retained buffers, descriptors and temporary storage share this ceiling. |
 | WW control | 64 KiB (`kLineControlReserve`) | One fixed record for each queued Init, Est, Finish or slot transition. A close action stored in the slot needs no record. |
 
 The control count is limited to `kLineControlReserve / tunnelQueuedEventSize()`
-rounded down. With 152-byte records, 431 fit. The build requires room
+rounded down. The build requires room
 for one per slot in a full chain plus one event quantum. A queued
 Finish keeps its place behind earlier input even though it uses control
 space. Neither the class nor a retry changes [ordering](#receiver-state-and-yielding)
@@ -979,8 +1061,26 @@ Payload admission checks both the direction ceiling and the bound budget.
 Track logical bytes separately, including prefixes and splice bodies.
 The default has no separate logical byte limit. Either class accepts an
 exact fit. Overflow or an unrepresentable cost [aborts the target line](#managed-close)
-without requiring a free record. WW releases each queued cost before entry
-or cancellation settlement. A parked retry retains the same record and charge.
+without requiring a free record. A parked admission keeps the same record
+and charge. Cancellation releases both before settlement. Delivery frees
+the record and carries the buffer charge into the view. A retained item
+adds one segment descriptor. Partial ordinary consumption reduces logical
+bytes while the allocation still costs its full charge. Taking or dropping
+an item releases its cost once. Abort and retirement reclaim the rest.
+
+Direct inline delivery can use the submitted allocation without a queue
+record, descriptor or copy. Charge the retained suffix before returning.
+Reserve overlapping working storage before a gather, replacement or split.
+A required operation that cannot fit fails the line before consuming the
+range. Transfer whole buffers without paying for a second copy.
+
+Declare the largest contiguous input requirement in
+`required_input_upstream` and `required_input_downstream` during construction.
+Zero allows progress on any nonempty prefix. The [path calculation](./runtime/topology.mdx#input-budget)
+can raise only the data allowance. Live traffic cannot increase it.
+Stream producers hand off at most 1 MiB of data plus bounded framing.
+Process larger messages incrementally where possible. Compact excessive
+backing capacity before a delayed handoff and preserve whole records.
 
 A full data queue can still admit a fitting WW control. An HTTP 200,
 TLS flight, wire credit update or ACK travels as Payload. For example, a
@@ -995,7 +1095,12 @@ has separate rules. Memory-manager exhaustion retains the
 
 **Moving a direction.** `lineQueuedCost(line, upstream)` reports queued
 Payload bytes and charge across all receivers in this direction, including
-parked Payloads. `lineQueuedPayloadCount()` includes empty ones. No
+parked Payloads. `lineQueuedPayloadCount()` includes empty ones.
+`lineDrainableCost(line, upstream)` adds retained work with an independent
+wake to the queued cost. Use that amount for producer watermarks so a
+partial header can still receive the fragment needed to complete it.
+`lineInputCost(line, upstream)` includes those costs plus retained data,
+metadata and reservations. Rebind the entire latter amount together. No
 control allowance moves, resets or multiplies when a binding changes.
 `lineTryRebindBudget(self, line, upstream, destination, ceiling)` runs on
 the owner worker. Provide a stable budget, or `NULL` to restore the default.
@@ -1019,12 +1124,19 @@ The line's single control allowance stays outside the
 [Reactive Mux limits](./protocols/mux.mdx#receive-pressure). See
 `caseTransfers()` in the dispatcher fixture.
 
-**Production bounds.** With Payloads queued in the data direction,
+**Production bounds.** Count queued work and delivered work that can
+drain independently. A blocked callback counts automatically. For a
+timer-driven backlog still accepting input, use
+`tunnelSetInputDrainable(t, line, up, true)` and clear it when that
+reason ends. Leave partial headers and bodies waiting for more bytes
+out of these thresholds. Otherwise two incomplete readers can strand
+one another. All of their storage still counts against hard limits.
+With such a backlog in the data direction,
 [producer checks](#producer-and-writer-turns) stop new work when that
 direction's charge reaches half the smaller of its ceiling and bound
 budget limit, or nonzero logical bytes reach half a configured byte
 limit. Count storage for empty Payloads. Low water requires both measures
-at or below a quarter, or zero queued Payloads. Use the
+at or below a quarter, or no drainable backlog. Use the
 [budget helpers](./reference/buffer-budgets.mdx#shared-limits) for rounding.
 A raw `tunnelProducerShouldYield()` query tests high water only.
 
@@ -1080,14 +1192,10 @@ datagrams enter. Queued uploads and greetings follow the
 A progress callback occupies its slot but has no flow direction.
 See `runGreeting()` in `domainresolver_flow_test.c`.
 
-When an active handler receives a buffer, it applies its own protocol and
-storage rules. For example, a decoder can deliver all complete frames
-and check the charge of the remaining incomplete input. A receiver
-that must retain a backlog enforces its [own limits](./reference/protocol-buffers.mdx#default-backlog)
-when storing data. Count only the storage under that receiver's control.
-Never rely on the dispatcher to bound a producer's output or a receiver's
-retained memory. See [flow control](#flow-control-roles-and-admission) and
-[buffer reservations](./reference/buffer-budgets.mdx#active-reservations).
+A decoder can deliver all complete frames and leave the incomplete
+suffix with WW. Keep [separate limits](./reference/protocol-buffers.mdx#default-backlog)
+for shared or independently owned resources. Admission on a normal line
+cannot protect a transport queue or detached session after a transfer.
 
 ### Supported normal-line paths {#normal-line-support}
 
@@ -1099,7 +1207,7 @@ differ from those of the original connection.
 | --- | --- |
 | [TCP](./protocols/adapters.mdx#tcp-dispatch), [UDP and combined listeners](./protocols/adapters.mdx#udp-dispatch) | The accepting adapter owns the line. The selected connector borrows it, including on a shared TCP/UDP port. [DNS](./protocols/dns.mdx) can require a separate transport line. |
 | [Routing](./protocols/routing.mdx#selecting-a-branch), [headers](./protocols/headers.mdx) and [limits](./protocols/limits.mdx) | Router and SniffRouter retain the selected path through forwarding and close. Headers and SoftIpLimiter can delay Init. SpeedLimit and UserController keep their pressure obligations. LoggerTunnel and Template can relay ordinary traffic. BlackHole can terminate it. |
-| [Framing](./protocols/stream-codecs.mdx), [KeepAlive](./protocols/keepalive.mdx) and [FEC](./protocols/fec) | Bgp4, Encryption, Obfuscator, UdpOverTcp and the other active transforms borrow each normal line. The transform owns timers and retained records. WW handles passive pressure. |
+| [Framing](./protocols/stream-codecs.mdx), [KeepAlive](./protocols/keepalive.mdx) and [FEC](./protocols/fec) | Bgp4, Encryption, Obfuscator, UdpOverTcp and the other active transforms borrow each normal line. The transform owns timers and parser state. WW handles passive pressure. |
 | [HalfDuplex, Reverse, Bridge, PreConnect and ConnectionFisher](./protocols/paired-streams.mdx), [ConnectionStripe](./protocols/connection-stripe.mdx) | Allocate and retire each half, lane, spare or candidate independently. [PipeTunnel](./protocols/pipe-tunnel.mdx) keeps separate source and destination worker lines. |
 | [Mux](./protocols/mux.mdx) | The client owns the parent carrier. The server owns each child. Both Reactive and Credit modes can have pending delivery when a member closes. |
 | [TLS and Reality](./protocols/tls.mdx), [StreamFragmenter](./protocols/stream-fragmenter.mdx) | The TLS transform borrows the stream. RealityServer owns the visitor line. [Raw fallback](./protocols/fallback.mdx) follows a selected edge on the incoming line. |
@@ -1483,7 +1591,9 @@ Use `tunnelMakeTransparent(t, line)` as the **last protocol
 action** on that exact line. Submit all intended output first. Transfer
 any remaining responsibilities before requesting the transition. A
 creator, endpoint, active transform or selector still supplying a route
-must stay active. Release local holds and settle replay first.
+must stay active. Release local holds and settle replay first. Consume
+or transfer all delivered items in both directions. WW fails the line
+if a handoff to transparency would lose a suffix or an empty item.
 A transparent slot still passes inherited pressure. WW clears the
 slot's own hold and control-input exception and recomputes pressure in
 both directions when it takes over. Retirement revokes local retries.
@@ -1498,9 +1608,9 @@ keeps its position. Forward it once through the default
 without referring to cleared state. An earlier close instead discards it.
 
 ```c
-tunnelNextUpstreamPayload(t, line, buf);
+inputForward(input);
 tunnelMakeTransparent(t, line);
-return;
+return kInputReady;
 ```
 
 The [cleanup callback](#managed-close) releases owned resources and zeros
@@ -1676,9 +1786,10 @@ still waits for permission.
 
 #### PipeTunnel worker handoff {#pipetunnel-worker-handoff}
 
-Each receiving worker parks paused payloads in its own FIFO. These handoff
-queues have no configured per-pair or aggregate limit. A surviving receiver
-can drain parked data up to the 30-second deadline. Read the
+Each posted payload transfers to the receiving wrapper's
+[WW input](#receiving-input) on that worker. The borrowed line and
+companion have independent data budgets. A surviving receiver can
+drain earlier work up to its 30-second deadline. Read the
 [PipeTunnel contract](./protocols/pipe-tunnel.mdx#pipetunnel-worker-handoff)
 before changing handoff, replay, cancellation or close.
 
@@ -1714,7 +1825,7 @@ the read that allows its producer to complete it.
 
 #### Receiver tolerance and FIFO ownership {#receiver-tolerance-and-fifo-ownership}
 
-Except for the PipeTunnel FIFO described above, a receiver applying pressure
+A receiver applying pressure
 must retain finite admission headroom and tolerate further delivery up to its
 hard limits. Already admitted middle-node output can still arrive.
 Specify the supported batch envelope, transformation expansion, queue high/low
@@ -1840,7 +1951,15 @@ close takes precedence over transparency. See `caseOrderedClose()`,
 `caseNestedTransition()` and `caseParkedTransition()` in the dispatcher
 fixture under `tests/unittests/net/`.
 
-**Receiving Finish.** Consider `A → B → C`. A submits `x` to B and then
+**Receiving Finish.** A bare input gate cannot hide delivered leftovers.
+Use `tunnelInput(t, line, upstream)` in the closing direction to process
+complete frames left by a yield before checking truncation. An unfinished
+body can still be required when zero bytes remain. Fail the line on
+truncation. Ordinary resumes are revoked. If required work must continue,
+[defer completion](#deferred-completion) and use only authorized drains
+under the original deadline. Do not wait for another read from the sender.
+
+Consider `A → B → C`. A submits `x` to B and then
 closes. Distinguish the following moments.
 
 | Moment | What happens at B |
@@ -1907,7 +2026,11 @@ writes. See [ENet](./protocols/enet.mdx#stream-pressure),
 [ConnectionStripe](./protocols/connection-stripe.mdx#pressure).
 If the transport itself is gone, cancel only obsolete input with
 `tunnelDiscardInput()` before an ordered close that would otherwise
-wait on its gate. Loss of required bytes for a live recipient requires Abort.
+wait on its gate. An active callback keeps its borrowed view until
+return. WW skips retention of the discarded suffix, cancels queued
+Payloads without committing their grants and withdraws the input wake
+in that direction. Cancel any separate writer retry when its job ends.
+Loss of required bytes for a live recipient requires Abort.
 
 **Clearing pressure at a seal.** WW immediately clears the consumer
 level from a sealed edge and updates the surviving route. This also
@@ -2233,7 +2356,7 @@ can keep the default normal Finish handler. Register cleanup when it
 has resources. For example, the stream EncryptionClient uses the
 upstream default and validates frame completion on downstream Finish.
 See `tunnels/EncryptionClient/instance/create.c` and
-`tunnels/EncryptionClient/common/line_state.c`.
+`tunnels/EncryptionClient/downstream/fin.c`.
 
 ### Initiating close from the middle {#closing-both-directions-from-the-middle}
 

@@ -32,8 +32,8 @@ later datagrams. This preserves the local DNS decision even if a later node
 changes the routing context.
 
 A valid first application payload can submit the request after next Init, without
-waiting for transport Est. The request and complete first payload share one ordinary
-buffer; later TCP forwarding is opaque. Direct TCP transport Est is forwarded
+waiting for transport Est. The request and the first [stream piece or datagram](./proxy-startup.mdx#client-first-payload-requests)
+share one ordinary buffer. Later TCP forwarding is opaque. Direct TCP transport Est is forwarded
 promptly, including repeats. UDP carrier Est maps once to its application.
 Start the [first-payload window](./proxy-startup.mdx#first-payload-window)
 when the sending line's Init submission returns.
@@ -64,8 +64,7 @@ Same-direction flow can still enter an idle slot during a timer write.
 On retirement, detach both links before requesting managed close on
 the other member or propagating Abort. A queued
 member can still receive older events or a competing Finish. It consumes
-stale input without using the detached link. Cancel both parser and timer
-wakes before clearing storage. The application owner drains its line and
+stale input without using the detached link. Cancel the first-payload timer before clearing storage. WW revokes parser retries. The application owner drains its line and
 dependent carrier while their worker, chain and pools remain alive.
 
 ## TrojanClient variable headers and opaque TCP {#trojanclient-variable-headers-and-opaque-tcp}
@@ -88,8 +87,9 @@ CONNECT reply parser [accepts an empty bound domain](./socks.mdx#socks-transport
 Validating a Trojan reply source creates no owning routing context and never
 changes the application's destination.
 
-UDP receive caches at most 263 header bytes: 11 for IPv4, 23 for IPv6, or 8 plus
-domain length. Consume only required metadata with `sbufReadRangeToMemory()`.
+UDP receive peeks at most 263 header bytes, 11 for IPv4, 23 for IPv6,
+or 8 plus domain length. Use `trojanPeekUdp()` to inspect just the metadata
+and leave the whole frame in WW until the complete body is present.
 Validate address, nonzero port and CRLF before extraction. A domain must be
 nonempty and contain no embedded NUL. Keep the shared SOCKS codec byte-counted. The two-byte body length
 accepts the full 0..65,535-byte range; the frame adds at most 263 header bytes.
@@ -173,8 +173,8 @@ remove its contribution. The source can proceed when the last hold
 clears. Teardown or owner-loop quiescence ends ordinary progress.
 A pending shutdown request alone permits the admitted turn to finish.
 
-`trojanserverDecodeUdp` consumes each complete frame once. Keep the
-[bounded reader](./proxy-startup.mdx#coalesced-udp-input) on the carrier.
+`trojanserverDrainUdp` consumes each complete frame once. Keep the
+[WW input](./proxy-startup.mdx#coalesced-udp-input) on the carrier.
 Decoded bodies cross to the selected backend's creator through
 `tunnelUpstreamPayload`. Init precedes the first body on that backend.
 WW owns the queued body on that backend line.
@@ -203,8 +203,9 @@ of a connector's [physical peer choice](./adapters.mdx#datagram-peer).
 A zero destination port or oversized backend reply closes that backend.
 
 On carrier teardown detach the entire map before notifying any member.
-Cancel the parser wake and discard the unread suffix. Distinguish two
-outcomes in `trojanserverCleanup`.
+On Finish, `trojanserverFinishUdp()` first drains all complete wire
+frames under the close deadline. A final short header or body aborts the
+stream. Distinguish two outcomes in `trojanserverCleanup`.
 
 - On orderly carrier Finish, each live backend drains its already
   assigned datagrams before its own Finish. Its pending count and WW
@@ -223,13 +224,13 @@ and the 4,096-frame decoder burst.
 
 ## TrojanServer request inspection and retained wire bytes {#trojanserver-request-inspection-and-retained-wire-bytes}
 
-Initial parsing caches at most 320 resident header bytes. Preserve authentication
-and fallback policy: the first callback's logical length must include all 56 hash
+Initial parsing peeks at most 320 header bytes. For authentication
+the first delivery's logical length must include all 56 hash
 bytes, even if splice-backed. Validate available hex/CRLF before accepting the
 credential and cache that acceptance. Malformed input after acceptance closes the
 client line. Rejected unauthenticated input replays every inspected byte before its untouched
 tail, with replay ownership secured before fallback Init. Do not read opaque TCP
-body merely to fill a maximum-sized header cache.
+body while inspecting the header.
 
 With [`no-auth`](../../02-noderefs/TrojanServer.mdx#no-auth-settings), accept any
 56-character hexadecimal hash with the same first-delivery and CRLF checks.
@@ -242,7 +243,7 @@ forwarding begins, the defaults deliver that input in order.
 UDP stages address/port/length/CRLF with at most 263 metadata bytes and accepts
 0..65,535 body bytes in both directions. A complete current-input datagram is submitted
 through its selected backend under advisory pressure. The receiver owns bounded tolerance.
-Keep an incomplete frame or ordered unsubmitted suffix in the bounded reader. Replies
+Keep each partial frame or unsubmitted suffix on the receiving WW cursor. Replies
 preserve the same 65,535-byte body maximum and prepend at most 263 bytes.
 
 The Trojan body bound is a framing capacity, independent of UDP socket/path or peer
@@ -250,8 +251,9 @@ limits. Ordinary IPv4 UDP payloads reach at most 65,507 bytes without IP options
 Preserve each accepted datagram intact: a frame may span carrier reads, but neither
 endpoint truncates the application body or splits it into separate UDP datagrams.
 
-While awaiting a UDP body, TrojanServer keeps the address in the cached
-header alongside incomplete body input. It constructs a routing context
+While awaiting a UDP body, TrojanServer leaves the address and length
+on the WW cursor. Once the frame is complete, hash the exact validated
+SOCKS address before advancing. It constructs a routing context
 only for a new backend or a TCP target. Reusing a
 backend needs no transient parser domain. Each
 [backend line](../runtime/routing-context.mdx#queued-datagrams) retains its
@@ -260,15 +262,12 @@ New destination-domain storage follows the fatal
 heap-allocation policy. Address encoding checks its complete extent
 before writing and leaves splice bodies untouched.
 
-TCP CONNECT and fallback attach the populated input FIFO to their output
-budget only after selecting that path. Fallback registers its resolved
-entry with `tunnelSelectUpstreamInit`. Zero-delay replay preserves
-separate deliveries submitted during the original handoff. The worker
-queues them behind that handoff and TrojanServer drives the replay.
-[Delayed replay](./fallback.mdx#shared-fallback-replay) waits for permission
-and preserves the remaining FIFO across handoffs. [Terminal replay](./fallback.mdx#delayed-fallback-batches-before-closing)
-uses one bounded batch. If the branch is still initializing, source Finish
-discards the local transcript. An Est submitted during ordinary upstream
-Init runs afterwards, when the branch can already receive final replay.
+CONNECT consumes just the request and hands off the original suffix.
+Fallback leaves the transcript untouched and registers its resolved
+entry with `tunnelSelectUpstreamInit()`. The selected Init and first
+replay run under one protected turn. Input submitted during either
+operation follows the transcript in dispatch order. [Delayed replay](./fallback.mdx#shared-fallback-replay)
+waits for permission and [terminal replay](./fallback.mdx#delayed-fallback-batches-before-closing)
+submits the remaining bytes in bounded pieces ahead of Finish.
 See `caseSourceCloseDuringStartup` in
 `tests/unittests/tunnels/trojan/trojanserver_fallback_finish_lifetime_test.c`.
