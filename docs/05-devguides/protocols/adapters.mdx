@@ -16,6 +16,7 @@ Follow socket ownership separately from the lifetime of each accepted or borrowe
 | --- | --- | --- |
 | Accepted TCP line | TcpListener | Detach producers, settle local state and follow [the close contract](#tcp-dispatch). |
 | Outbound socket | TcpConnector | Keep the dial for accepted output. The connector borrows the line. |
+| Outbound UDP sockets | UdpConnector | One per usable family on the borrowed normal line. [Retire both](#udp-send-retirement) on terminal loss of either. |
 | Static listening socket | SocketManager | Keep endpoint metadata alive through worker drains. |
 | Dynamic UDP endpoint | UdpListener on its owner worker | Invalidate the handle before notifying the peer. |
 
@@ -160,19 +161,10 @@ replay of an Est reply already queued at this adapter. A sealed edge cannot
 restart its producer. The opposite socket read direction keeps its own pressure. See
 `runCompletionBeforeReply()`, `runEstReplyCase()` and `runFailureAfterEst()`.
 
-UdpConnector's private DomainResolver owns the initialization backlog.
-After startup, per-destination DNS queues share one line budget. At 1 KiB
-of retained bytes or charge, `tunnelHoldUpstreamInput()` gates datagrams
-and holds their producer. When all these queues empty, release that input for replay.
-A second lookup can renew the gate during replay, even across a worker
-yield. Below the threshold, use `tunnelHoldPressure()` during release
-to preserve the existing hold while continuing to admit datagrams.
-The lookup that empties the shared budget can release that pressure.
-A datagram still at the resolver can reach the connector after
-release and trigger a new hold. Each UDP socket attempt sends or drops
-one complete datagram.
-The [receive path](#udp-dispatch) owns datagrams waiting for Init or Est
-separately.
+UdpConnector's private DomainResolver owns the
+[initialization backlog](./dns.mdx#application-backlog). Each UDP write
+attempt sends or drops one complete datagram. The [receive path](#udp-dispatch)
+owns datagrams waiting for Init, Est or earlier delivery separately.
 
 ## TCP adapter write accounting {#tcp-adapter-write-accounting}
 
@@ -386,13 +378,11 @@ one whole message. Preserve it across the queue, the write and the reply.
   membership and socket after a direct Init. On later reads the idle entry identifies the attached
   listener. Local expiry unlinks it before close and received Finish removes
   it during cleanup. An observed hold drops incoming datagrams.
-- UdpConnector borrows that line after its private DomainResolver. It
-  establishes a binding during Init and reports Est downstream. Fixed or
-  pinned lines keep their peer. An unpinned packet-balanced line can select
-  other bindings on later datagrams. A reply arrives through an active
-  binding. Before a receive-time Est, take ownership of the datagram and
-  its sender. Preserve the [route and DNS snapshots](./dns.mdx#datagram-snapshots)
-  separately from [the sender of a reply](#datagram-peer).
+- UdpConnector borrows a normal line after its private DomainResolver.
+  In a direct relay UdpListener owns that line. In SOCKS, Socks5Server
+  owns a separate remote line for each requested endpoint and association.
+  The connector owns the [outgoing sockets](#datagram-peer) and submits
+  Est once during Init. A reply waits behind a queued Est.
 - TcpUdpListener's children publish separate incoming edges to the same
   wrapper. Its static `prev` is empty. The downstream handlers validate
   an exact TCP or UDP source and follow the [actual predecessor](../runtime/topology.mdx#selected-edges)
@@ -413,8 +403,7 @@ accepted receive or successful send extends the deadline to at least
 over-budget discard, transient loss, failed send and posted write do not.
 One peer never refreshes another on the same socket. Expiry stops that
 association. Abort the line when an earlier close or parked input can
-prevent orderly settlement. The listener socket and unrelated bindings
-stay available.
+prevent orderly settlement. Other lines stay available.
 
 Static replies can cross workers. [SocketManager](./sockets.mdx#socketmanager-endpoints-and-selection)
 returns the successful send time to the exact origin. A late receipt cannot
@@ -422,8 +411,8 @@ grant extra lifetime for time spent in the worker queue. See
 `testStaticWriteReceipts()`, `testDynamicActivity()` and
 `testConnectorActivity()` in the UDP fixtures.
 
-Shared UDP sockets continue to serve other peers while one line waits for
-feedback. After matching a peer, check [callback admission](../part2-lines-and-callbacks.mdx#deadline-admission)
+A shared listener socket continues to serve other peers while one line
+waits for feedback. Check [callback admission](../part2-lines-and-callbacks.mdx#deadline-admission)
 on its normal line before discarding a datagram under pressure. A receive can
 reach the closing deadline before the worker releases a hold or sweeps
 timers. Abort only that line. See `testPausedListenerReadAtDeadline()` and
@@ -431,14 +420,13 @@ timers. Abort only that line. See `testPausedListenerReadAtDeadline()` and
 
 If listener Init, connector Est or earlier delivery can still
 hold the producer or close the line, or an earlier datagram is parked in this
-direction, retain whole datagrams in arrival order with
-independent route snapshots.
+direction, retain whole datagrams in arrival order.
 
 `ww/net/udp_ingress.h` stores the first held datagram directly in the
 queue. Later arrivals enter a growable STC ring. The
 [default backlog limits](../reference/protocol-buffers.mdx#default-backlog)
 cover 2 MiB of payload and 8 MiB of queue charge. Count each buffer,
-packet record, copied name and one pointer of queue overhead per datagram,
+packet record and one pointer of queue overhead per datagram,
 independently of ring capacity. Drop the new datagram if either limit
 would be exceeded.
 
@@ -446,7 +434,7 @@ Move the oldest record out before arming another wait or delivering it.
 The last pop releases the entire queue. A callback can discard the suffix
 or grow the ring. Use `tunnelNotifyDelivery()` on the receiving adapter's
 slot and direction. On each notification, arm the remaining suffix before
-delivering one datagram with its own route. WW checks that delivery has
+delivering one datagram. WW checks that delivery has
 settled before the next notification. The receiver's limits apply at delivery.
 
 At socket ingress, during startup and before draining each private
@@ -455,8 +443,8 @@ UdpListener and UdpConnector discard the arrival and any privately
 held datagrams when they observe a hold. A hold that starts and ends
 between checks leaves the queue intact. Earlier datagrams admitted by the dispatcher
 stay in flight. Socket loss, Finish and owner drain cancel the wait and
-recycle every remaining buffer. See `testReceiveEstFeedback()` and
-`testPacketDnsPressureFeedback()` in the UdpConnector fixture.
+recycle every remaining buffer. Check `waterwall.udpconnector_activity_unit`
+and `waterwall.udpconnector_sockets_unit`.
 
 `waterwall.tcpudp_shared_port_probe` keeps a stream and a datagram association
 open concurrently. `waterwall.udp_listener_wildcard_reply_source` checks
@@ -466,31 +454,25 @@ changes to routing metadata on live lines.
 
 ## UDP send retirement {#udp-send-retirement}
 
-Incomplete pipe-backed datagram assembly retires only the affected socket.
 The socket owner runs the complete `udpSendBuffer()` assembly. WIO settles
 the input on every result. An ordinary failed datagram leaves its socket
 usable. [Failed assembly](../reference/splice-buffers.mdx#udp-retirement)
-makes it terminal immediately. The callback can free the binding and
-remaining DNS queue before the write returns. A DNS drain stops on
-`kWioWriteTerminal` without inspecting either.
+makes it terminal immediately. On `kWioWriteTerminal` return without
+accessing the WIO or slot. The callback can already have retired both.
 
-In `UdpConnector/common/socket_pool.c`, the terminal callback unlinks
-the failed socket and pins each affected line. Mark socket loss, detach
-all bindings for those lines, invalidate their DNS requests and release
-their queues before the first [managed close](../part2-lines-and-callbacks.mdx#managed-close).
-One socket can serve several lines. A failure during Payload retires
-the current slot and orders sibling cleanup behind earlier work. A lost
-socket cannot unblock an outstanding DNS gate, so fail an affected line
-that would otherwise wait there.
-Older admitted input can still reach a sibling and must drop without
-reacquiring a socket. Request managed close for each pinned line, then
-drop its physical hold. If a sibling Finish already retired a slot, the
-dispatcher ignores the duplicate close. See `testPoisonedSocketBatch()`
-and `testCase15_UnexpectedSocketCloseReentrancy()`
-in `tests/unittests/tunnels/udp/udpconnector_socket_pool_test.c`.
-A source Finish releases only that line's bindings and
-pending datagrams without reflection. Healthy Draining sockets retain
-existing bindings and refuse new ones.
+For UdpConnector, terminal loss of either family ends I/O on this line.
+Clear the dead handle immediately, detach the remaining callbacks before
+closing the other socket and cancel pending [ingress](#udp-dispatch).
+Use the same detach operation during ordinary cleanup. Clear the idle
+handle before removal. An [idle drain callback](../runtime/idle-tables.mdx#idle-table-shutdown)
+receives a detached item. Request [managed close](../part2-lines-and-callbacks.mdx#managed-close)
+on the borrowed slot. Abort an unrecoverable parked path. No other line
+owns a binding to the failed socket.
+
+Quiesce reads on the worker's live connector slots and stop its idle timer
+before drain. Settle sockets, idle entries and private ingress exactly once
+whether the source or connector drains first. Keep the owner loop, chains
+and pools alive through settlement. See `waterwall.udpconnector_sockets_unit`.
 
 Static UdpListener uses the [SocketManager retirement gate](./sockets.mdx#socketmanager-endpoints-and-selection)
 and an immutable diagnostic FD snapshot. Queued ingress checks the gate. Retired writes never
@@ -505,34 +487,50 @@ writes, cancellation, worker-local idle drains and owned peer lines. Final
 manager destruction releases them after worker settlement. Persistent
 packet lines remain chain-owned.
 
-## Sender of a UDP reply {#datagram-peer}
+## Outgoing UDP sockets and reply admission {#datagram-peer}
 
-One unpinned normal line can have multiple UdpConnector bindings in packet
-mode. Even a fixed binding can differ from the live destination after
-[route restoration](./dns.mdx#datagram-snapshots). In either balance mode,
-including on pinned lines, a line owner that needs the sender sets `wants_datagram_peer`
-before Init and reserves enough [left padding](../part3-buffers-and-padding.mdx#the-padding-contract-required_padding_left)
-for a `datagram_peer_t`. This request belongs to that exact line.
+After [target preparation](./dns.mdx#datagram-snapshots), admit a unique
+idle entry for this line on the owner worker. A refused timer closes the
+borrowed slot before any socket opens. Open an unconnected WIO for each
+usable address family. Bind an ephemeral port with the configured source
+address, interface or egress pin, mark and buffer options. Use native
+device binding when available. Without it, an explicit `interface`
+requires a usable IPv4 address on that interface, even if `source-ip`
+is set. Bind that address when the source is absent or `0.0.0.0`.
+Reject a conflicting source and exclude IPv6 on this fallback. Never
+relax the requested bind. See [UDP interface settings](../../02-noderefs/UdpConnector.mdx#interface-source-ip-and-egress-pinning)
+and `testInterfaceFallback()` in `waterwall.udpconnector_activity_unit`.
 
-After matching the peer binding, UdpConnector checks actual space with
-`sbufEnsureHeadroom()`. It uses `datagramPeerStore()` on the returned buffer to
-copy the IP and port into the start of the owner's reserved headroom on the
-ordinary buffer. Payload bytes and the line route stay unchanged. The owner
-calls `datagramPeerTake()` before writing its reply header. This clears the
-flag. Recycling also clears it.
+Apply [descriptor ownership](./sockets.mdx#wio-descriptor-ownership) through
+initial read registration. Only publish successful sockets. Store the
+owning slot in WIO userdata.
 
-The sender belongs to this one ordinary datagram. A
-[BufferQueue](../reference/buffer-containers.mdx#queue-transfers) preserves
-it, including during the Debug ownership check. General buffer copies and
-growth do not promise to carry this metadata. When replacing the same reply,
-reserve space for both the sender and any new prefix. While both ordinary
-buffers are still owned, use `datagramPeerCopy(source, replacement)` to
-copy the optional snapshot into the fresh allocation. A distinct carrier,
-generated parity or [reconstructed payload](./fec.mdx#roles) has no observed
-sender of its own. Never borrow a sender from the last input.
+Exclude every target in a failed family and recompute cumulative weights.
+Close without Est if none survive. Otherwise submit Est downstream once
+when the sockets are ready. Each Payload uses the sole peer or makes one
+weighted draw over the surviving targets, including on the first send.
+Save the length before `wioWriteDatagramChecked()`. A full success,
+including an empty datagram, marks that target used and extends idle.
+A drop or failure earns no retry, redraw or idle refresh. Follow the
+[terminal return rule](#udp-send-retirement).
 
-Check the fixed-peer and dual-family cases in `tests/unittests/tunnels/udp/udpconnector_socket_pool_test.c`
-and reversed delivery through a queue in `tests/unittests/tunnels/socks/socks5server_udp_identity_test.c`.
+On receive, check worker and slot admission, the live socket association
+and the downstream edge. Accept a sender only when this line previously
+sent successfully to that family, address, port and IPv6 scope on this
+socket. One used bit per target suffices. Reject unknown or unused
+senders. Pass each accepted buffer to UDP ingress. The address check
+ends at the socket. Protocols such as [SOCKS](./socks.mdx#datagrams)
+retain their own reply identity through buffering and transforms.
+
+For N active lines with M using both families, budget N + M descriptors
+and ephemeral ports, plus kernel buffers and Windows posted reads.
+The 16 MiB socket buffer requests are limits. Check actual resource use
+on the target platform. After close, the OS can reuse a local address
+and port. A late reply from the same remote tuple is then
+indistinguishable from a current one. The isolation guarantee covers
+concurrently live sockets. See `waterwall.socks5_udp_outbound_isolation_probe`,
+`waterwall.socks5_udp_packet_balancing_probe` and
+`waterwall.socks5_udp_late_reply_probe`.
 
 ## Per-worker dynamic endpoint inventory {#per-worker-dynamic-endpoint-inventory}
 

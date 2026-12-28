@@ -101,8 +101,9 @@ traversal. An owned child remains its parent's responsibility during rollback.
 ## Client destination preparation before DNS {#client-destination-preparation-before-dns}
 
 TcpConnector and UdpConnector check the incoming offer for their fixed
-transport before replacing the address or port in their private resolver's
-prepare hook. TcpUdpConnector commits the selected transport before calling the
+transport in their private resolver's prepare hook. TcpConnector prepares
+the line destination. UdpConnector prepares a [private list](#datagram-snapshots).
+TcpUdpConnector commits the selected transport before calling the
 real entry of its chosen child. A mismatch closes the borrowed line before
 DNS, socket creation or child Init. An exact pin still bypasses the configured
 address and port once.
@@ -252,10 +253,7 @@ Transport Est is independent of write admission. See `testCustomLookupTurn()`, `
 `testOwnedPreparation()` and `testQueuedFeedback()` in
 `tests/unittests/tunnels/domainresolver/domainresolver_transport_test.c`.
 
-When the borrowed application line needs a lookup, its next Init waits for the
-selected DNS answer.
-
-### Destination pins and datagram snapshots {#datagram-snapshots}
+### Destination pins and UDP target preparation {#datagram-snapshots}
 
 For a supported shared owner entry, generated DNS lines call the owner's narrow
 preparation hook directly before owner Init. The hook selects a destination
@@ -275,46 +273,52 @@ is cleaned once when that owned DNS line closes, including synchronous refusal
 or Finish. The application line remains borrowed; owning a DNS socket does not
 grant ownership of its caller's line or any packet line.
 
-UdpConnector snapshots the selected address, port, UDP transport and effective
-strategy in its preparation storage. A router can restore the producer's
-route immediately after forwarding a datagram. The original selection must
-survive that restoration through a delayed lookup, its answer and the
-connector's Init, including numeric and pinned peers. Query family and
-answer selection both use the saved strategy. The resolver applies the
-answer to the live route only if it still identifies the same unresolved
-destination. Cleanup releases the saved endpoint on cancellation or after
-the connector consumes it.
+**UdpConnector prepares physical endpoints once per line.** The connector
+publishes exact UDP and reads all address and port selectors from the same
+input context. On a static UdpListener line `src_context->port` is the
+listener port. The actual peer port is `peer_source_port`.
+Choose each selected `random(x,y)` port once. Keep the logical destination
+independent of DNS answers and physical send choices.
 
-Init and later per-datagram lookups use the same selected provider.
-The [dispatcher's routing snapshot](../runtime/routing-context.mdx#queued-datagrams)
-preserves each queued datagram until it reaches the resolver.
-When an unpinned, packet-balanced UdpConnector inherits an address or port from
-the line, the resolver retains each queued datagram's source and destination
-routing context.
-Charge the snapshot and any copied domain strings to the application's pending
-budget. Fixed peers require only the initial selection and incur no
-per-datagram snapshot charge in this FIFO. See `testFixedRoute()` in
-`tests/unittests/tunnels/domainresolver/domainresolver_udp_routes_test.c`.
+| Input | Endpoints prepared |
+| --- | --- |
+| Incompatible transport or invalid pin | Close the borrowed slot before I/O. |
+| Negotiated relay or generated DNS pin | Honor that one UDP endpoint and consume the pin once. Preserve the independent DNS origin bit. Never fall back to configured targets. |
+| Unpinned `connection` | Select one weighted target. Failure closes this line. |
+| Unpinned `packet` | Prepare every candidate in configuration order. Exclude individual failures for this line's lifetime. |
 
-UdpConnector owns the domain, port and effective strategy for each pending
-packet lookup. A destination slot admits another datagram while resolving
-only for the same peer. Drop a different peer's datagram instead of
-sending it to the old answer. When resolution is disabled, an unresolved
-datagram drops without taking down the line.
+The prepare hook owns the array of endpoint contexts with their names
+and effective strategies. `domainresolverPrepareEndpoints()` lets the
+resolver borrow the array as the complete lookup input. Resolving the
+line destination as well could disclose an unrelated hostname or fail
+a valid target. Numeric and already-resolved addresses require no query.
+A generated numeric pin is usable immediately, including when a shared
+DNS entry calls preparation directly.
 
-For `domainresolverTunnelResolveRawWithStrategy()`, the connector owns a
-line hold and the request until completion, including after line retirement.
-Detach marks requests canceled and unlinks them. A late answer then releases
-only that request and hold. Provider cancellation on a still-attached line
-releases pending input without a pressure change or fresh I/O. See
-`testPendingPacketAnswers()` in
-`tests/unittests/tunnels/domainresolver/domainresolver_udp_lookup_fixture.c`.
+Keep one outstanding name per line. For each unresolved endpoint use the
+selected provider, UDP socket type, [query family and answer strategy](#query-ownership).
+Disabled resolution leaves the entry unusable. Even if a provider caches
+an answer, each entry keeps its port and weight. Scan up to 64 numeric or
+unusable entries per turn.
+Publish the cursor before submission. A cache hit can complete inline.
+Consume the answer while valid and advance on a bounded owner turn
+without recursively submitting the next name. A negative answer or
+ordinary timeout excludes only that candidate. A DNS server refusing
+a query differs from a local provider refusing submission. The latter
+ends setup. Recheck admission at
+each independent wake. Shutdown, cancellation, lost admission or a refused
+continuation ends setup without publishing a partial success.
 
-UdpConnector admits the logical line's idle entry during Init. Refusal of the
-first timer initiates managed close at the borrowed connector slot before
-any socket binding exists. Packet-balanced payload can reuse an existing
-binding as allowed by local state. Acquiring a fresh binding requires open
-owner loop and socket pool admission.
+Until the complete list settles, retain input in one
+[startup FIFO](#application-backlog). If no endpoint survives, close
+the initialized path. Otherwise submit connector Init once and keep
+preparation alive through delivery or cancellation. The connector copies
+usable numeric addresses and weights into its slot and
+[opens local sockets](./adapters.mdx#datagram-peer). Release preparation
+storage once. No send starts another lookup. A new line retries the
+configured list. Check `waterwall.domainresolver_udp_setup_unit`,
+`waterwall.domainresolver_udp_local_setup_unit` and the delayed last
+answer in `tests/domainresolver_transport_integration.py`.
 
 ### Query ownership and family selection {#query-ownership}
 
@@ -341,12 +345,10 @@ The next read-ready pass consumes their replies. Keep the handle and exact
 line association through both passes. Closing the handle or the channel
 must still settle each waiter once.
 
-After acceptance, a raw request reports exactly one result, including
-`ARES_ECANCELLED` if the provider quiesces before submission to c-ares.
-The caller keeps its userdata and any required line reference until that
-result. A line-bound request holds its own reference and checks the
-participant again at submission and delivery. Retirement or shutdown
-suppresses the line-bound callback. See `testNestedLookup()` in
+A line-bound request holds its own reference and checks the participant
+again at submission and delivery. Retirement or shutdown suppresses the
+callback. The provider settles the reference even if quiescence cancels
+the request before submission to c-ares. See
 `tests/unittests/tunnels/domainresolver/domainresolver_transport_test.c`.
 
 A query and a c-ares connection have different lifetimes: queries may multiplex
@@ -369,8 +371,8 @@ Record the application transport after the prepare hook, before next Init
 can change the line's destination. Preserve a flexible offer for its
 downstream selector. The selected branch
 [inherits current receiver pressure](../part2-lines-and-callbacks.mdx#pressure-before-init)
-when it attaches. A lookup failure closes
-only the initialized path. DNS service retries and deadlines continue
+when it attaches. Failure of the single destination or all candidates
+closes only the initialized path. DNS service retries and deadlines continue
 independently of application pressure.
 
 **Normal line without a lookup.** A numeric or already resolved destination
@@ -421,22 +423,21 @@ queries.
 private input and new arrivals when it observes a hold. Pausing in Init could lose the very
 datagram that created the line. During lookup, pause the source only after
 retaining the first input in the resolver's application FIFO. On a
-normal line use `tunnelHoldPressure()` so in-flight datagrams keep their
-private [route snapshots](#datagram-snapshots) and Finish can still
-cancel the FIFO. The packet line keeps explicit pressure in both
-directions. Allocate backing
-storage on demand. Retain at most 2 MiB of logical bytes and 2 MiB of
+normal line use `tunnelHoldPressure()` so in-flight datagrams can still
+enter the FIFO and Finish can cancel it. A datagram waits without an
+assigned physical peer. The packet line keeps explicit pressure in both
+directions. Allocate backing storage on demand. Retain at most 2 MiB of
+logical bytes and 2 MiB of
 [queue charge](../part3-buffers-and-padding.mdx#choosing-the-right-buffer-quantity),
-including empty buffers and required snapshot storage. A normal line still
+including empty buffers. A normal line still
 has its separate dispatcher limits. The worker packet line stays chain-owned.
 
 On the application line, register `domainresolverDrainPending` as
 `onRetryUpstream`. It checks
 [`tunnelWriteUpstream()`](../part2-lines-and-callbacks.mdx#producer-and-writer-turns)
 before taking a normal datagram. A hold or an earlier queued handoff at
-the first consumer leaves the entry and its route together until the writer
-rechecks the handoff. The connector borrows
-that route only for an immediate handoff. Check `tunnelDispatchCanStartBatch()`
+the first consumer leaves the entry in place until the writer rechecks
+the handoff. Check `tunnelDispatchCanStartBatch()`
 before each handoff and the final release. Yield at 64 entries or 1 MiB
 without splitting a datagram. Once the normal FIFO empties, use
 `tunnelReleaseInputThen()` to hand off to transparent forwarding.
@@ -455,7 +456,7 @@ the resolver active and forwards Finish only on its initialized path.
 
 See the delayed Init, late pressure, shared-limit and Finish cases in
 `tests/unittests/tunnels/domainresolver/domainresolver_flow_test.c`, the UDP
-route fixture in the same directory and `checkDirectionalReplay()` in
+setup fixture in the same directory and `checkDirectionalReplay()` in
 `tests/unittests/tunnels/tcp/tcp_adapter_pause_close_test.c`.
 
 ## DomainResolver DNS transport retention {#domainresolver-dns-transport-retention}
@@ -565,7 +566,4 @@ caches belong to one policy provider and worker. TcpUdpConnector's preparation
 helpers borrow its one provider and must not bind its DNS branch or destroy its
 channel independently. All branches participate once in central chain lifecycle
 traversal. Quiesce provider admission and external callback roots before reclaiming
-consumer state; retain chains, worker loops and pools through owned DNS-line drain.
-Raw request completion still settles its caller-owned reference when the caller's
-line is dead or provider quiescence cancels the request. Request abandonment never
-performs channel-wide cancellation of other users.
+consumer state. Retain chains, worker loops and pools through owned DNS-line drain.
