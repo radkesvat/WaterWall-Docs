@@ -222,7 +222,7 @@ independent owner or recycle it. `inputDrop(input)` releases one item for
 intentional consumption or permitted discard.
 
 WW keeps two positions per slot and direction. Undelivered submissions
-wait in order for [admission](#blocking-payload). The view sees only
+wait in order for [delivery](#blocking-payload). The view sees only
 delivered items, including an unread stream suffix from an earlier call.
 A fresh delivery always has an item. A resume after the last handoff can
 have none. Use `inputHasItem(input)` before any whole-item operation on
@@ -236,8 +236,9 @@ for peeking or partial consumption. The incoming choice belongs to the
 selected edge. For example, UdpOverTcpServer reads upstream bytes and
 receives downstream datagrams on the same line. Preserve item boundaries
 while the choice remains open. On UDP settle one record, even an empty
-one, before returning. Park a record **before** entry if capacity depends
-on it. On a worker packet line, settle the packet and return `kInputReady`.
+one, before returning. If it needs more work, take the whole record
+into bounded storage and arrange a wake before returning `kInputBlocked`.
+On a worker packet line, settle the packet and return `kInputReady`.
 An attempt to install a callback hold there is a programmer error.
 
 **Readiness takes effect before the sender resumes.** On an open normal
@@ -573,9 +574,9 @@ WW fails the line if it cannot arrange required progress on a live stream.
 | Operation | Input and pressure toward the source |
 | --- | --- |
 | `tunnelHoldUpstreamInput(t, line)` | Close this input immediately and pause its producer. A renewed hold cancels an obsolete release. |
-| `tunnelReleaseUpstreamInput(t, line)` | Open this gate. With no queued input or completion the ordinary release clears local pressure immediately. [Capacity and startup gates](#blocking-payload) still apply. |
+| `tunnelReleaseUpstreamInput(t, line)` | Open the explicit gate. With no queued input or completion the ordinary release clears this local reason immediately. The callback hold remains independent. |
 | Replay | Keep local pressure through ordered delivery at this receiver. A renewed hold cancels the pending release without briefly restarting the producer. |
-| Replay settles | Clear local pressure and recompute the source level with any current consumer pressure. A separate admission or Init dependency can delay replay. |
+| Replay settles | Clear local pressure and recompute the source level with any current consumer pressure. A callback hold or Init dependency can delay replay. |
 | Source edge seals | Cancel the pending release action. Continue opening and draining earlier input when permitted. |
 
 Only undelivered Payloads at this receiver in this direction count toward replay,
@@ -594,7 +595,7 @@ intact. Canceling the retry still lets release finish.
 **Specialized holds and completion.** Include
 `net/tunnel_flow_advanced.h` for these operations.
 `tunnelHoldPressure(t, line, d)` keeps the source paused but opens
-this local gate, even if it was held. A capacity wait still applies.
+the explicit input gate, even if it was held. A callback hold still applies.
 Use this exception for required progress input,
 such as a [fragmented API length header](./api/gateway.mdx#input-pressure)
 or a [small UDP lookup](./protocols/adapters.mdx#transport-pressure).
@@ -637,7 +638,7 @@ Neither takes a buffer. Choose the check for the work about to happen.
 
 - **Before generating data**, `tunnelProduceUpstream(t, line)` also
   checks [directional high and low water](#busy-input-admission).
-  A capacity wait alone leaves production eligible below high water.
+  A queued handoff alone leaves production eligible below high water.
 - **Before taking private output**, `tunnelWriteUpstream(t, line)`
   checks for a gate or older Payload through transparent relays to the
   first consumer. Even an empty closed gate counts. The writer can drain
@@ -901,7 +902,7 @@ The line orders ready receivers by the original submission sequence of
 each receiver's selected event. A receiver appears at most once. Updating
 its position visits at most one entry per chain slot, even with a long
 prefix of blocked uploads. [Due close actions](#callback-boundary) run first.
-A readiness retry leaves the original record charged and in place.
+A hold leaves each queued record charged and in place until entry or cancellation.
 
 For example, C has a blocked upload, a request to become transparent
 and a reply, in that order. A has a later Est. If the reply unblocks the
@@ -924,8 +925,7 @@ callback. Retained drain operations and the closing table hold their own
 references.
 
 A fresh pass permits **64 event turns or 2 MiB of delivered queued normal
-Payload**, finishing the event that crosses the byte threshold. A retry
-that finds a held writer spends an event turn. Up to **64 progress
+Payload**, finishing the event that crosses the byte threshold. Up to **64 progress
 attempts** can run independently, including rechecks that park again.
 Service eligible events first while both event allowances last. Work
 queued by a progress hook uses any remaining event allowance. Abort runs
@@ -964,24 +964,20 @@ alone cannot establish acceptance. A fresh receiver can accept behind
 the Init can run, C never attaches. The marker stays true, `x` is recycled
 and the delivery obligation settles without a commit.
 
-**Readiness precedes a grant.** A receiver that must admit an entire
-batch may provide a `tunnel_payload_admission_t` for that direction.
-The same check borrows the candidate at inline or queued delivery. It
-has no effects. Preparation can reserve local resources without calling
-out. A temporary shortage parks the original record and installs the
-receiver's capacity wake. Use `tunnelWakePayload()` when the receiver
-can retry. A permanent refusal fails the line. Release any local turn or
-reservation on cancellation. See the [Reactive Mux writer](./protocols/mux.mdx).
-
-For a reversible grant, the delivery context must survive independently
-of every frame and slot. Free the delivery record, carry the
-buffer charge into the view and commit immediately before entry without
-calling out. `kDeliveryAccept` authorizes delivery.
+**The first Payload call counts as delivery.** A sender can attach a
+grant to the submission. Its context must survive independently
+of every frame and slot. WW frees any delivery record and carries the
+buffer charge into the view. The grant's commit runs immediately before
+entry and must not call out. `kDeliveryAccept` authorizes delivery.
 `kDeliveryDrop` permits a whole optional item to be discarded.
 `kDeliveryFailLine` bars further work **before settlement**.
 Settlement runs once after return or on refusal, cancellation or retirement.
-It reports entry at this hop. Further hops can still block or fail.
-[Quota](./protocols/limits.mdx#shared-credit) charges the accepted handoff.
+It reports entry at this hop. A handler that returns `kInputBlocked`
+has accepted the input, even if it left every byte in WW. A retry
+or a deferred Finish continues that operation without another grant.
+[Quota](./protocols/limits.mdx#shared-credit) counts those bytes once,
+even if this receiver later fails. Cancellation before entry leaves
+quota untouched and returns reserved credit.
 A required SpeedTestServer REPORT counts at its first successful submission.
 Neither event proves transmission on the wire. See `caseCheckedPayload()` in
 `tests/unittests/net/tunnel_dispatch_admission.h` for ownership and ordering
@@ -999,29 +995,24 @@ holds uploads during startup and leaves the reply direction open. Never
 block bytes required for progress. Keep a connection, idle or protocol
 deadline and a terminal cleanup path. The dispatcher has no handshake timer.
 
-A **capacity wait** is separate. When admission depends on the next
-record, the receiver's `tunnel_payload_admission_t` checks that record.
-A blocked result parks the actual Payload at its receiver. WW retains
-the original record and calls the rule's `park` function. Arrange a
-`tunnelWakePayload()` when capacity changes. This schedules another check
-without granting space or pausing the producer by itself. Use a managed
-hold for ordinary backpressure. In tests, `twfParkPayload()` and
-`twfReleasePayload()` in `tests/support/c/fixtures/payload_gate.h`
-exercise real admission without applying a producer hold.
+When space depends on the current stream item, inspect it in the
+[Payload handler](#receiving-input) before taking it. If space can return,
+register a wake, leave the item in WW and return `kInputBlocked`. Use
+`tunnelResumeInput()` to retry. Check again on entry because another
+writer may have used the space. If the item can never fit, fail the
+required stream. See the [Reactive Mux writer](./protocols/mux.mdx#batch-publication).
 
-Dispatch checks before inline entry and again when a queued item reaches
-the front. Only an admitted item enters the [borrowed view](#receiving-input). Apply
-protocol validation, empty-input policy and activity updates there.
-Blocked bytes cannot refresh an idle timer. New arrivals follow older
-input. If the receiver blocks again before A enters, A keeps its place
+Apply validation, empty-input policy and arrival accounting in the handler.
+An undelivered record cannot refresh the receiver's idle timer.
+If the receiver blocks again before A enters, A keeps its place
 ahead of B and C. See `caseReblockAcrossYield()` in
 `tests/unittests/net/tunnel_dispatch_buffering.h`.
 
 Include `net/tunnel_flow_advanced.h` for these snapshots.
 `tunnelInputHeld()` includes the explicit gate and the callback hold.
 `tunnelInputAwaitingResume()` tests the callback hold alone.
-`tunnelInputGated()` includes the hold, [startup replay gate](#release-and-admission)
-and pending capacity wake. A queued Init can also delay delivery.
+`tunnelInputGated()` includes the hold and [startup replay gate](#release-and-admission).
+A queued Init can also delay delivery.
 An empty input can still be gated. A writer must wait for the gate to
 open before relying on the handoff.
 
@@ -1032,12 +1023,13 @@ open before relying on the handoff.
 false on entry to the retry until the owner rearms. These snapshots grant
 no permission or future turn.
 
-**Finish follows earlier input** even when it stays blocked or blocks
-again. A closed source can leave accepted bytes waiting for a handshake,
-a dial or a writer. Preserve the opposite direction and control input
-needed for progress. A bare gate with no earlier Payload does not delay
-Finish. See [managed close](#managed-close) for competing closes and the
-absolute bound on the wait.
+**Finish waits for earlier queued Payloads in its direction.** Once the
+last one enters, Finish can run before a requested resume. It revokes
+ordinary retries. Check the delivered cursor with `tunnelInput()` in
+Finish. If required work still has to wait, [defer completion](#deferred-completion)
+and keep the exact writer or protocol wake needed to finish it.
+Preserve the opposite direction and control input needed for progress.
+A bare gate with no earlier Payload does not delay Finish.
 
 #### Queued input and receiver limits {#busy-input-admission}
 
@@ -1060,11 +1052,11 @@ Finish keeps its place behind earlier input even though it uses control
 space. Neither the class nor a retry changes [ordering](#receiver-state-and-yielding)
 or the shared backlog reference.
 
-Payload admission checks both the direction ceiling and the bound budget.
+Queueing a Payload checks both the direction ceiling and the bound budget.
 Track logical bytes separately, including prefixes and splice bodies.
 The default has no separate logical byte limit. Either class accepts an
 exact fit. Overflow or an unrepresentable cost [aborts the target line](#managed-close)
-without requiring a free record. A parked admission keeps the same record
+without requiring a free record. A held Payload keeps the same record
 and charge. Cancellation releases both before settlement. Delivery frees
 the record and carries the buffer charge into the view. A retained item
 adds one segment descriptor. Partial ordinary consumption reduces logical
@@ -1761,12 +1753,12 @@ child, carrier, lane or socket a hold should affect.
 **Separate a shared writer from its producers.** For a bounded output
 FIFO shared by independent lines, stop transmission on carrier pressure
 or a closed receiver gate. If storage and protocol rules permit, continue
-accepting input until the FIFO reaches its high watermark. At that point
-hold the crossing producer's input. Gate other producers when they next
-write or join. Idle siblings need no broadcast. Reopen at low water on
-a writable carrier and let each producer's input replay in order. See
-[Reactive Mux](./protocols/mux.mdx#producer-holds) and
-[VMess packetaddr replies](./protocols/vmess.mdx#packetaddr-replies).
+accepting input until the FIFO reaches its high watermark. Hold the
+producers that can add work. [Reactive Mux](./protocols/mux.mdx#producer-holds)
+can stop each stream as it writes or joins.
+[VMess packetaddr](./protocols/vmess.mdx#packetaddr-replies) holds all
+its UDP backends together. Reopen at low water on a writable carrier
+and let each producer's input replay in order.
 Protocol credit, individual capacity and peer pressure remain independent.
 
 When a consumer pauses, more in-flight input, an admitted parser batch
@@ -1968,7 +1960,7 @@ closes. Distinguish the following moments.
 | Moment | What happens at B |
 | --- | --- |
 | Submission | WW seals A–B to new events in both directions. B can still process admitted input, obtain a DNS answer, start C and use the B–C edge. |
-| Delivery | Finish waits for `x`, even through repeated holds, and any required next Init. WW closes B's independent admission before invoking its Finish handler once. |
+| Delivery | Finish waits for `x` to enter and for any required next Init. WW closes B's independent admission before invoking its Finish handler once. B checks for any unread part of `x`. |
 | Completion | WW propagates Finish in the incoming direction to a still-attached C, invokes B's normal cleanup and retires B. C can have its own unfinished drain. |
 
 When a decision depends on an open edge, `tunnelCanSend(t, line, upstream)`
