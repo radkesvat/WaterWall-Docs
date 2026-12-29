@@ -30,16 +30,35 @@ its hold when ready for another arrival, including a fragment needed to
 complete a partial header.
 
 - `PacketsToStream` can submit the first packet directly from a read.
-  After observing feedback, a retry submits up to 64 packets and yields
-  before the next batch. A blocked downstream read leaves upstream writes
+  An ordinary `tunnelDefer()` wake on the carrier checks both lines for
+  runnable work before resuming the reader. A retry submits up to 64
+  packets and yields before the next batch. A blocked downstream read leaves upstream writes
   independent.
+  When Finish takes over a read, let the previous handoff settle before
+  decoding another batch, even if only the first packet is in flight.
+  Wait for `tunnelNotifyIdle()` on the worker packet line, then request a
+  drain turn on the attached carrier and recheck the packet line there.
+  The worker can grant a carrier turn while queued packets still await
+  delivery. Waiting keeps the unread TCP bytes charged to the carrier
+  under its original closing deadline. On UDP the reader keeps the remainder
+  of the current datagram. Cancel the packet line wait on carrier cleanup
+  or worker quiescence. See `testFinishWithPendingPacket()` and
+  `testCloseDuringDelivery()` in `ipv4_stream_input_test.c`.
 - `StreamToPackets` validates and authorizes one packet on the upstream
   read. It keeps that whole packet until an independent wake can recheck
   the generation immediately before publication on an idle packet line.
-  WW keeps the remaining TCP bytes through this wait.
+  WW keeps the remaining TCP bytes through this wait. The publication
+  wake uses `wloopDefer()` so it can enter the packet line immediately.
+  Holding a carrier callback open across that handoff would queue the
+  packet after the generation check. Pong uses a protected carrier
+  callback. A deferred Finish resumes the carrier cursor through its
+  retained drain permission.
 - On UDP, `StreamToPackets` takes the whole datagram before blocking.
   Schedule publication, then return `kInputBlocked` while the source check
-  or a Pong is pending. Publish up to 64 inner packets per turn. After
+  or a Pong is pending. Decode each remaining inner packet in a protected
+  carrier callback and leave that frame for the final packet-line handoff.
+  During Finish, renew the one-shot drain permission for the next cursor
+  turn without changing the close deadline. Publish up to 64 inner packets per turn. After
   the last packet, `tunnelResumeInput()` can yield an empty view. Resume
   the operation without publishing the same packet twice. WW keeps later
   submitted datagrams in order, including a batch decoded from a stream.
@@ -92,7 +111,10 @@ under the registry lock without querying logical life.
   the winner and copying its worker ID, line ID and source generation.
   On the carrier's worker, `streamtopacketsDeliverSelectedWrite()` checks
   slot admission, identity, generation and pressure for both direct and
-  posted writes. An old write cannot reach a new stream from the same IP.
+  posted writes. A posted write enters that carrier with `tunnelRunRoot()`.
+  A local return from the packet line queues the write for a
+  `tunnelDefer()` wake on the selected carrier. An old write cannot
+  reach a new stream from the same IP.
   The caller releases the reference after direct delivery or transfers it
   with the buffer to the worker message for delivery or cancellation.
 - During takeover, record the new source and activate its carrier before
@@ -143,8 +165,11 @@ new source.
 `PacketsToStream` tracks one outstanding Ping per worker. Arm its reply timer
 before handing off the Ping and publish a fresh monotonic deadline at handoff,
 before a reply or Finish can arrive. A matching Pong must be
-processed before that deadline. The timeout callback runs on the packet
-worker and checks admission on the normal carrier. For an admitted wake,
+processed before that deadline. The packet worker owns both timers,
+including the recurring heartbeat across carrier replacement. The
+heartbeat and timeout callbacks enter the selected normal carrier
+through `tunnelRunRoot()`. Detach the expiring timeout before entry
+and publish it again only on successful reset. For an admitted wake,
 rearm for the remaining time if early or close the carrier if the Pong
 wait has expired. A blocked Pong can keep Finish waiting past the carrier's
 [closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission).

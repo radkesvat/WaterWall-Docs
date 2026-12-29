@@ -13,11 +13,68 @@ in `ww/event/wloop.c`. See `ww/event/wloop.h` for reset and reclamation contract
 | --- | --- |
 | Produce data or write a private suffix when permitted | [Arm a producer or writer wake](../part2-lines-and-callbacks.mdx#producer-and-writer-turns) |
 | Wait for a specific delivery or pressure change | [Request a protocol notification](../part2-lines-and-callbacks.mdx#waiting-for-feedback) |
-| Return from the current callback before continuing on the same worker | [Owner-local deferral](#owner-local-deferrals) |
+| Wake one registered normal-line participant | [Managed timer or deferral](#managed-wakes) |
+| Defer a worker or session coordinator | [Owner-local deferral](#owner-local-deferrals) |
 | Wait at least a specified positive interval | [`wtimerAddDeadline()`](#deadline-timers) |
 | Coalesce coarse periodic maintenance | [`wtimerAdd()`](#deadline-timers) |
 | Expire many idle items | [Local or shared idle table](./idle-tables.mdx#choosing-an-idle-table) |
 | Transfer line-bound work with cancellation | [Scheduled line tasks](./line-tasks.mdx#scheduled-line-tasks) |
+
+## Managed timers and deferrals {#managed-wakes}
+
+For protocol work owned by one normal slot, embed a zero-initialized
+`tunnel_wake_t` at a stable address. The declarations in
+`net/tunnel_wake.h` come through `net/tunnel.h`. Use the owning worker
+for every operation. A handle represents one timer or one deferral.
+
+```c
+static void onTimeout(void *userdata)
+{
+    client_lstate_t *ls = userdata;
+    sendPendingOutput(ls);
+}
+
+static bool armTimeout(client_lstate_t *ls)
+{
+    return tunnelTimerArmDeadline(ls->tunnel, ls->line, &ls->wake, 400,
+                                  kTunnelWakeOrdinary, onTimeout, ls);
+}
+```
+
+| Operation | Contract |
+| --- | --- |
+| `tunnelTimerArmDeadline` | One positive delay measured from a fresh monotonic reading. |
+| `tunnelTimerArm` | Coalescing timer. Pass `false` for a one-shot or `true` to repeat. |
+| `tunnelTimerReset` | Move a pending timer using its original clock policy. A successful reset suppresses the older pending expiration. |
+| `tunnelDefer` | Request a later owner-loop callback without a timer. |
+| `tunnelWakePending`, `tunnelWakeIsTimer` | Inspect the registration and distinguish a timer from a deferral. |
+| `tunnelWakeCancel` | Disarm either kind, including an already idle handle. |
+| `tunnelWakeAllowDrain` | Promote a still-armed wake to required drain work, preserving the original deadline. |
+
+Registration checks admission and refuses an occupied handle. The loop
+runs an eligible callback at the original wake opportunity inside a
+[protected frame](../part2-lines-and-callbacks.mdx#protected-entry).
+One-shots and deferrals clear before admission, even on refusal. The
+callback can immediately reuse the handle. A periodic timer stays armed
+through entry. The callback may cancel it or retire the slot.
+
+Use `kTunnelWakeOrdinary` for fresh work. Only required completion may use
+`kTunnelWakeDrain`. Ordinary admission closes before the Finish handler.
+During that handler, defer Finish and promote an existing timeout if
+the same work must continue. WW cancels unpromoted ordinary registrations
+when the handler returns. A revoked drain never becomes ordinary work.
+Handle refusal of a required wake by settling the work or failing the line.
+
+WW cancels managed registrations before slot cleanup, including transition
+to transparent forwarding, and at dispatcher quiescence. Cancel explicitly
+before discarding an independently owned context or replacing a registration.
+Cancellation runs no tunnel code. Cleanup still owns retained data.
+See `caseProtectedWakes` and `caseWakeFinish` in the tunnel dispatch fixture.
+
+Shared maintenance clocks, packet work and session engines with independent
+lifetimes can use the loop directly. Select each normal-line member and
+enter its protected slot before advancing its protocol. Keep ownership of
+the source separate from the callback's permission to enter.
 
 ## Clock domains {#clock-domains}
 
@@ -48,7 +105,7 @@ Use `wtimerAddDeadline(loop, cb, delay_ms)` for a one-shot that guarantees the
 full positive delay. It starts at a fresh monotonic reading when armed.
 Successful `wtimerReset()` measures from the reset call, even inside a long
 callback. Timed worker messages and the TlsServer handshake deadline use this
-API. Maintenance timers created by `wtimerAdd()` may coalesce. Intervals of at
+API directly or through managed deadline registration. Maintenance timers created by `wtimerAdd()` may coalesce. Intervals of at
 least one second divisible by 100 ms can become due up to 100 ms early.
 A busy worker may dispatch either kind late.
 

@@ -72,6 +72,15 @@ A source's Finish can expire behind blocked input while the destination
 is ready. Use `tunnelDispatchAdmitCallback()` for an ordinary slot on
 the other line. A [deferred carrier Finish](#preconnect) needs an explicit
 drain request on that carrier.
+
+An independent replay has one [dispatcher frame](../part2-lines-and-callbacks.mdx#protected-entry).
+Register `tunnelDefer()` on the line that owns the next step. For a batch,
+`tunnelDispatchCanStartBatch()` tests that owner's turn. After checking
+the other line's admission, use `tunnelDispatchHasRunnableEntries()` to
+see whether it has earlier work. Asking both lines to start a batch in
+one frame would make every retry wait forever. Submissions to the other
+line queue until this turn returns.
+
 Within the turn, respect pressure and pending deliveries between
 [stream pieces](../reference/buffer-containers.mdx#stream-handoffs)
 and before releasing the source. A voluntary yield schedules another
@@ -116,7 +125,9 @@ never binds a specific line. Recheck demand after claiming a slot.
   reservation before callbacks. If incoming transfers already cover all
   users, keep the local spare available for another worker. A migrated
   companion needs no new reservation.
-- For a remote spare, return the reservation if migration fails. On success
+- For a remote spare, a worker message or retry selects the local transport.
+  Run migration and handshake replay in that transport's frame.
+  Return the reservation if migration fails. On success
   `pipeToWithReservation()` transfers the claim to the receiving worker.
   `pipeClaimReservation()` hands it to the companion during Init. The wrapper
   returns an unclaimed reservation if Init is canceled. After Init, the
@@ -172,9 +183,9 @@ attempt. See `testWithdrawnUser()` and `testTransferDuringUserClose()` in
 A pair emits exactly one length-bearing activation prefix before user bytes.
 Once paired, preserve the activation through orderly user Finish even if
 replay has yet to start. Publish both memberships before
-scheduling activation. The owner wake checks both
-halves, their reciprocal links and `tunnelDispatchCanStartBatch()` before
-handoff. A queued Finish can end a paired leg before the first replay turn.
+scheduling activation. The user line owns the [replay turn](#paired-replay).
+Check both halves and their reciprocal links before handoff.
+A queued Finish can end a paired leg before the first replay turn.
 A spare lost while waiting leaves later users available for another match.
 ReverseClient owns both of its normal lines and opens its destination only after
 consuming the complete prefix, independently of application input. The unused
@@ -213,6 +224,8 @@ before allocating either line. Draw each spare's lifetime once on opening
 to spread out replacements. The deadline covers setup, a paused handshake
 and partial activation. Est and prefix fragments never extend it.
 
+After publishing the pair, the opening message or retry timer enters the
+transport's frame for Init and handshake submission.
 After transport Init, `reverseclientWriteHandshake()` checks
 `tunnelWriteUpstream()` on that transport before allocating the handshake.
 WW wakes this writer after the first receiver has capacity and any
@@ -235,11 +248,13 @@ worker turn. Let outstanding opens settle and use a single delayed trial
 with jittered exponential backoff. Advance the base delay once per trial,
 so several failures in the same batch share the first delay. An expiry
 before Est, before handshake handoff or during partial activation also
-counts as a failure. Est alone cannot confirm a healthy spare. Successful
-activation or normal expiry of an established spare with the handshake
+counts as a failure. At expiry check `tunnelCanSend(t, transport, true)`.
+A sealed edge means the transport withdrew, even when a queued activation
+fragment still keeps Finish from entering ReverseClient. Successful
+activation or normal expiry of a live established spare with the handshake
 sent and no partial activation restores normal refill. Cancel the worker's
 retry timer and each pair's own wait during quiescence. See `testRecovery`,
-`testPendingRejection` and `testOpeningWindow` in
+`testWithdrawnExpiry`, `testPendingRejection` and `testOpeningWindow` in
 `tests/unittests/tunnels/reverse/reverseclient_owner_drain_test.c`.
 
 The [return edge can seal](../part2-lines-and-callbacks.mdx#managed-close)
@@ -297,11 +312,9 @@ Finish, Init failure and worker drain all use one close path
 that unregisters the pair before neighbor callbacks. Each attached creator
 slot holds a pair reference through received Finish or managed cleanup.
 Declare a local close before clearing its slot. A queued sibling close can
-lose to a received Finish. The owner wake checks both surviving lines
-on entry. Its submissions can only elicit queued replies, so the attached
-slots keep the pair alive through that wake. Check
-`tunnelDispatchCanStartBatch()` on each remaining line before the next
-handoff. Transport Finish can leave only the destination.
+lose to a received Finish. The destination owns the [replay turn](#paired-replay).
+Check the transport if it remains attached. The attached slots keep the
+pair alive through that wake. Transport Finish can leave only the destination.
 
 In `onWorkerQuiesce`, stop the local idle timer. In `onWorkerStop`,
 [drain the local table](../runtime/idle-tables.mdx#idle-table-shutdown),
@@ -489,8 +502,9 @@ input awaits cancellation. A blocked application receives the reply
 before Finish when it unblocks. See `caseRetiredUploadTail()` and
 `caseRetiredUploadPressure()` in `halfduplexclient_reentrant_close_test.c`.
 
-On orderly main Finish, take any remaining item into `detached_upload`
-before detaching the application. There can be only one because later
+On orderly main Finish, take any remaining item into `detached_upload`.
+Cancel the application's wake before detaching it. The upload transport
+now owns any deferred replay. There can be only one retained item because later
 submissions wait at the blocked input. The two owned transports can
 publish remaining intros and drain accepted upload data under the receiving
 transport's hold. Release any obsolete download read hold. Finish follows the
@@ -593,11 +607,14 @@ can consume a pending notification. Quiesce cancels outstanding wakes and
 timers. The primary's worker inventories retain live services, detached uploads
 and pending transport notifications for Stop, including refused deferrals.
 
-Once the loop [closes normal admission](../part7-shutdown-and-signals.mdx#late-synchronous-work),
-WW refuses further setup input. Forced cleanup removes pending halves from
-the rendezvous table without starting a service or sending normal flow events.
-`caseLastIntroDuringWorkerDrain` covers both arrival orders on shared and
-separate ingresses.
+A [stop request](../part7-shutdown-and-signals.mdx#4-normal-callback-boundaries)
+still allows the admitted turn to publish a waiting half or detach an upload
+on Finish. Once the loop [closes normal admission](../part7-shutdown-and-signals.mdx#late-synchronous-work),
+WW refuses setup input and ordinary Finish before the server runs. Forced
+cleanup removes pending halves from the rendezvous table. A canceled or
+refused notification that still awaits Stop cannot trigger another
+transport Finish. See `caseLastIntroDuringWorkerDrain` and
+`runRejectedPairingCase` for shared and separate ingresses.
 See [sibling notifications](../part2-lines-and-callbacks.mdx#sibling-notifications-during-finish)
 and `halfduplexserver_reentrant_init_test.c`.
 
@@ -664,9 +681,11 @@ No reply can detach the association in the middle of the wake. Hold the
 application through delivery and feedback from the final write. See `testBlockedWinner()`
 and `testDetachedParkedWinner()` in the client race fixture.
 
-A return to writable schedules the wake. At entry to `drainPendingUploads()`,
-use `tunnelDispatchAdmitCallback()` on the winner and, while linked, on
-the main. The main's [closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission)
+A return to writable schedules an ordinary `tunnelDefer()` on the
+winner's slot. WW admits that slot. Before using a linked main,
+`winnerReady()` admits the main with `tunnelDispatchAdmitCallback()`.
+When `kNotifyIdle` wakes the main instead, admit the winner.
+The main's [closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission)
 can expire while Finish waits behind blocked input, even when the winner
 is ready and neither line has runnable feedback.
 
@@ -678,9 +697,11 @@ both lines again. See `testUploadWakeDeadline()`.
 
 An orderly main Finish with no pending upload can end an unselected
 race immediately. With accepted bytes and no winner, defer Finish on the
-main. Only the original race can continue. Retain the five-second timeout
-and call `tunnelRequestTurn()` on the main with drain permission
-to transfer a validated winner.
+main. Only the original race can continue. Call `tunnelWakeAllowDrain()`
+on the existing selection timer in the Finish handler. This preserves
+the five-second deadline, including an expiry already pending. Abort
+if the timer cannot be retained. Use `tunnelRequestTurn()` on the
+main with drain permission to transfer a validated winner.
 Ignore replies for the departed application. Failure to select, register
 the drain or transfer required bytes aborts the main.
 
@@ -740,13 +761,16 @@ The carrier starts with no application context. Validate the
 finalized stream path before starting the pool.
 
 PreConnectClient uses the same four-open [reservation rule](#pair-lifetime)
-as ReverseClient. A healthy batch can start before its first Init reply.
+as ReverseClient. Publish each spare and enter that carrier's frame for
+Init. A healthy batch can start before its first Init reply.
 Each unused failure advances the delay, even when several arrive in one
 batch. Once all opening reservations settle, arm one timer for one trial.
-Count withdrawal before selection even if Finish is parked behind input.
 Only taking a spare or retiring a healthy ready spare at expiry resets
-recovery. See `testOpeningBatch`, `testSingleFlightRecovery` and
-`testWithdrawnSelection` in `preconnectclient_refill_test.c`.
+recovery. Check the carrier's write edge in `preconnectclientExpireUnusedSpare()`
+so selection and the idle sweep count a withdrawal the same way. A queued
+greeting can keep Finish parked past the expiry. See `testOpeningBatch`,
+`testSingleFlightRecovery`, `testWithdrawnSelection` and `testWithdrawnExpiry`
+in `preconnectclient_refill_test.c`.
 
 - Skip pool selection for a pinned destination, a fallback line or an offer
   without TCP. In these cases and on a miss, preserve the application's
@@ -765,13 +789,17 @@ recovery. See `testOpeningBatch`, `testSingleFlightRecovery` and
   Sample the carrier's upstream consumer level and apply any hold
   to the application's producer. A later owner Finish cannot undo the take. The spare's
   delivered greetings stay on its downstream WW cursor under that
-  carrier's data budget. Keep arrival boundaries and mark the backlog
-  drainable because application assignment can start replay without
-  another byte. See `testLargeGreeting()` in `preconnectclient_refill_test.c`.
+  carrier's data budget. Before assignment, inspect `streamArrival()` for
+  an empty greeting. The first cursor item can be an older greeting.
+  Call `streamDiscardEmpty()` only on an empty arrival so it takes no
+  retained space and each nonempty greeting keeps its boundary. Mark the
+  backlog drainable because application assignment can start replay
+  without another byte. See `testLargeGreeting()` in `preconnectclient_refill_test.c`.
 - With server-first data, use `tunnelHoldInput()` downstream on the carrier.
   Request `tunnelNotifyIdle()` there with drain permission so a carrier
-  Finish can run and defer. After the carrier's runnable reactions settle,
-  recheck both lines. Wait for Est and each previous handoff to settle
+  Finish can run and defer. WW checks the carrier's deadline before
+  entering its idle callback. Admit the linked application in that turn.
+  Wait for Est and each previous handoff to settle
   with `tunnelNotifyDelivery()` on the application. Check the application's
   readiness with `pairedWaitWritable()` before taking each held buffer.
   The application's progress hook requests another idle turn on the carrier.
@@ -804,15 +832,23 @@ recovery. See `testOpeningBatch`, `testSingleFlightRecovery` and
   close before checking its participant again.
 
 [PreConnectServer](../../noderefs/PreConnectServer) selects TCP on its
-borrowed line. While waiting, check the deadline first. Recycle a zero-length delivery
-without changing the deadline or current hold. Only the first nonempty input
-starts [next Init and ordered replay](./headers.mdx#deferred-next-init-input).
-Detach the expiry before opening. As on ConnectionFisherServer, use
-default pressure handling. The new branch inherits the current
-consumer level on attachment. After submitting those bytes,
-request transparent forwarding. Natural expiry removes its still-indexed key before close.
-[Worker stop](../part7-shutdown-and-signals#independent-leg-drain) drains
-already-detached items. Both finish a waiting line toward its owner only.
+borrowed line. Init either installs a first-byte deadline or closes the
+slot. Its upstream Payload handler can rely on that deadline. Check it
+even on an empty delivery, then recycle empty input without changing the
+deadline or the current hold.
+
+On the first nonempty input, detach the expiry, submit
+[next Init and the first bytes](./headers.mdx#deferred-next-init-input)
+and request [transparent forwarding](../part2-lines-and-callbacks.mdx#completing-protocol-work).
+The new branch inherits current pressure at attachment. Even an Est and
+greeting sent during Init wait for this handler to return, so the default
+downstream handlers cover all replies. See `testOpeningReentry()` in
+`preconnectserver_deadline_test.c`.
+
+Natural expiry removes its still-indexed key before closing toward the
+owner. At [worker Stop](../part7-shutdown-and-signals.mdx#8-lines-during-drain)
+the table has already detached each item before calling its expiry handler.
+Clear the handle and let WW abort the waiting line without ordinary Finish.
 
 Both nodes refresh the [owner loop's clock](../runtime/idle-tables.mdx#deadline-clock)
 before creating an idle item. Otherwise time spent earlier in a long callback
@@ -835,7 +871,8 @@ without borrowing the finished sender's line state. A detached unmatched
 HalfDuplex upload holds only its validated rendezvous ID and retained bytes.
 
 HalfDuplexServer registers pending transport Finish in the pairing worker's
-drain inventory before calling `wloopDefer()`. A callback through the other
+drain inventory before calling `tunnelDefer()` on that transport's own
+ingress slot. A callback through the other
 transport can reach the original close. The deferral lets that frame unwind.
 If admission is refused, synchronous delivery is allowed only after the
 service and both links have retired and the caller permits it. Otherwise

@@ -69,8 +69,9 @@ operations. Never introduce a second component-visible stopping flag.
 ## 2. Request handoff and worker 0 {#2-request-handoff-and-worker-0}
 
 On POSIX, the asynchronous signal handler writes the first signal into a
-`volatile sig_atomic_t` mailbox and attempts to write one byte to a nonblocking
-self-pipe. Worker 0 adopts this known pipe as a file with `wioGetFile()`.
+`volatile sig_atomic_t` mailbox. While worker 0 can poll, the handler also
+attempts to write one byte to a nonblocking self-pipe.
+Worker 0 adopts this known pipe as a file with `wioGetFile()`.
 This keeps its reader on `read()` when the OS restricts socket discovery.
 A full pipe already represents a pending wake. The handler takes
 no application lock and performs no cleanup.
@@ -86,6 +87,20 @@ signal publication and `StartupFailure` publication. A captured signal wins
 the origin. A signal deferred after mask acquisition cannot replace an
 accepted startup failure. Both select rollback. Skip all later startup stages.
 
+When the main thread begins coordinating shutdown, `signalmanagerRetireWakeup()`
+disables writes to the self-pipe. Worker 0 destroys the reader before the
+exit observers run. A first signal during cleanup must leave those observers
+and the application finalizer free to finish. Writing to the closed pipe
+would force an early exit.
+
+After the finalizer, `signalmanagerArbitrateFinalization()` blocks the graceful
+set through the last mailbox check and the status freeze. A pending signal
+can raise success to `128 + signum`. An earlier nonzero status wins.
+Restore the previous mask after the freeze. A second stop signal can still
+force immediate exit during cleanup. See `kSignalCaseDuringQuiesce` and
+`kSignalCaseObserverAfterFailure` in
+`tests/unittests/core/shutdown_signal_test.c`.
+
 On Windows, a process-lifetime atomic gate combines console-handler admission
 and active entry count. Acquire it before reading manager or controller
 storage. Destruction closes the gate, unregisters the handler, releases
@@ -97,7 +112,7 @@ also observes controller lifetime independently.
 A callback never destroys the event loop, workers, nodes or global state.
 `wloopRun()` finishes an admitted turn and returns a typed result when the
 owner observes the request. `runMainThread()` calls the coordinator outside
-the dispatch stack. A second operator signal may force immediate exit.
+the dispatch stack.
 
 ## 3. Worker lifecycle {#3-worker-lifecycle}
 
@@ -116,6 +131,16 @@ identity remains valid through loop and message-queue detachment until
 unbinding. A null `worker->loop` says nothing about thread identity. Keep
 the saved loop reference for teardown.
 
+The owner claims destruction once with `teardown_started`. It publishes
+`Exited` only after releasing the saved loop and local pools. Wait for every
+worker to reach at least `Exited` before the first native join. Otherwise
+a stalled destructor can bypass the bounded phase wait and block the
+coordinator in a join. Each phase wait has its own 30-second limit.
+A successful join publishes `Joined`. Startup rollback releases each
+never-started worker directly and publishes `Joined` for it.
+See `kScenarioExitBarrier` and `kScenarioPartialSpawn` in
+`tests/unittests/core/shutdown_manager_test.c`.
+
 `QuiesceRequested` records intent and the lifecycle context. Only the worker
 can close its normal and message admission. It does so before running its
 quiesce hooks or canceling remaining work. A worker that encounters backend
@@ -130,7 +155,8 @@ A worker publishes **`Quiesced`** only after all of the following hold.
 - Queued and timed worker messages have settled. The worker has detached its
   component timers and watchers.
 - The [directional dispatcher](./part2-lines-and-callbacks.mdx#directional-dispatch)
-  has closed ordinary admission, canceled its wakeup and unlinked ready
+  has closed ordinary admission, canceled its fairness wake and all
+  [managed wakes](./runtime/timers.mdx#managed-wakes), and unlinked ready
   and parked [progress requests](./part2-lines-and-callbacks.mdx#waiting-for-feedback),
   including each direction's retry, scheduled input continuation and
   independent input release. Revocation calls no protocol hook, retry or
@@ -164,7 +190,7 @@ prevents that checkpoint.
 
 | Helper | Who can use it and what it establishes |
 | --- | --- |
-| `wloopRequestQuiesce()`, `wloopCloseNormalAdmission()` | A caller retaining a live loop publishes the request and wakes the loop. Neither closes admission directly or waits for callbacks. |
+| `wloopRequestQuiesce()` | A caller retaining a live loop publishes the request and wakes the loop. The owner closes admission at a checkpoint. |
 | `wloopQuiesceRequested()` | Any thread independently guaranteeing loop lifetime can observe the request. Never use this as a test for admitting work. |
 | `wloopIsQuiescing()` | The owner or exclusive startup/teardown code can inspect the effective phase of a live, non-null loop. Use this to classify owner-local refusal or prevent an obligation after drain. |
 | `wloopBeginQuiesce()` | Outside all dispatch and callback roots, the owner can explicitly close admission for rollback, cleanup or a fixture. The transition is idempotent and neither publishes a request nor drains queues. |
@@ -179,6 +205,25 @@ alone cannot authorize inline execution on a loop. The
 covers the entire captured batch. A pending stop request adds no
 checkpoint between messages, during a socket close or before the
 [eligible dispatch pass](./part2-lines-and-callbacks.mdx#callback-boundary).
+
+The dispatcher decides once at the callback boundary whether to serve normal
+work or settle Aborts. `dispatchAdmitsNormal()` requires both an open loop
+and the running dispatcher phase. Direct owner submissions also check this
+condition, including during startup before the loop polls. A cleanup frame
+can exist during shutdown, so an active frame alone cannot grant admission.
+
+| Dispatcher phase | Work at the boundary |
+| --- | --- |
+| `kDispatchRunning` | With admission open, run one bounded pass of ordinary work and Aborts. If the loop has already closed, settle only Aborts. |
+| `kDispatchQuiesced` | Cancel the fairness wake, managed timers and deferrals, and progress requests on entry. Leave queued lines and Aborts for coordinated drain. |
+| `kDispatchDraining` | Settle forced cleanup through the last worker Stop hook. An idle owner can abort its remaining lines synchronously. |
+
+See `dispatchBoundary()` in `ww/net/tunnel_dispatch.c` and
+`caseLoopClosedBeforeDispatchQuiesce()` in
+`tests/unittests/net/tunnel_dispatch_buffering.h` for the interval
+between loop closure and dispatcher quiescence. During that interval
+the queues can still hold runnable events. Output and batch readiness
+already report false and WW refuses new Finish observers.
 
 At a closing checkpoint the worker closes message admission before raw-event
 admission. After that, core creation and scheduling refuse new normal work.
@@ -417,13 +462,12 @@ resource's independent teardown path after normal admission closes.
 See `caseShutdownRefusesReplacement` in the
 [stream bridge fixtures](./packets/stream-bridges.mdx).
 
-A late Init can create a transient socket before that refusal. TcpConnector
-closes the newly created descriptor if `wioGet()` refuses a WIO. Settle every
-acquired resource and notify only initialized directions. Preserve existing
-synchronous handoffs and Finish obligations. Guard work that could outlive
-its only drain opportunity. For example, PacketsToStream prevents a persistent
-packet line from recreating a stream after drain. TCP linger and close-drain
-setup refuse future timer-backed obligations during effective quiescence.
+An admitted Init can still encounter a resource refusal. For example,
+TcpConnector closes a newly created descriptor if `wioGet()` refuses a WIO.
+Release every acquired resource and notify only initialized directions.
+An independent wake must still validate its own admission. For example,
+PacketsToStream prevents a persistent packet line from recreating a
+stream after drain.
 
 ### Independent legs and local terminal boundaries {#independent-leg-drain}
 
@@ -471,14 +515,19 @@ retired association, lose a notification or extend the original deadline.
 
 ## 9. Timers, watchers, and deferred timer reclamation {#9-timers-watchers-and-deferred-timer-reclamation}
 
-Owner-local wakeups can be canceled or unlinked without running user code.
+At worker quiescence the dispatcher disarms every [managed wake](./runtime/timers.mdx#managed-wakes)
+before component hooks and raw loop cleanup. The worker inventory includes
+slots with no events or progress requests. Canceling a wake leaves its
+protocol's retained work for the owner to settle during drain.
+
+Other owner-local wakeups can be canceled or unlinked without running user code.
 Keep the work in its component inventory and its record alive through
 cancellation or dispatch. For example, an RTMP pump yields at its per-turn
 quota. Refusing or canceling its continuation leaves accepted input with the
 borrowed session for final synchronous payloads and carrier Finish. Cancel
 any pending continuation before releasing that association.
 
-A due one-shot with a refused reset is already marked for reclamation. Clear
+A raw one-shot with a refused reset is already marked for reclamation. Clear
 its owner slot and let dispatch reclaim it. A timer suppressed by quiescence
 can still have a published handle. Its allocation survives for owner cleanup
 during drain. Follow [timer reclamation](./runtime/timers.mdx#timer-reclamation)

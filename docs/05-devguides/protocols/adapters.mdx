@@ -31,14 +31,30 @@ rules apply at each hop. The [resolver](./dns.mdx#application-backlog)
 stays in the application path after its protocol work ends. A separate
 DNS branch has its own creator.
 
-A direct Init can retire the listener before returning. TcpListener
-uses `lineCallWithRef()` for this first submission, then checks its slot,
-socket and open edge before arming reads. A queued Init still precedes
-all application bytes. This includes a new child joining a throttled
+SocketManager delivers each accepted socket in a
+[normal callback on the destination loop](../runtime/event-dispatch.mdx#owner-callback-exit).
+The listener can reject it at its own stop gate. A pending worker stop
+request leaves the [admitted turn](../part7-shutdown-and-signals.mdx#4-normal-callback-boundaries)
+open, including installation of the first idle timer.
+
+After creating the line, TcpListener enters its slot through
+`tunnelRunRoot()` to attach the socket and send Init. TcpConnector uses
+the same entry for a successful dial. Both adapters enter it for each WIO
+read. These callbacks originate in a readiness, completion or worker
+message batch. The dispatcher protects the adapter through the handoff,
+and queued events wait for the [outer callback](../part2-lines-and-callbacks.mdx#callback-boundary)
+to return. The frame keeps the line alive. Terminal loss can still detach
+the socket and stop work immediately.
+
+Rejection during Init can seal the edge immediately. TcpListener checks
+`tunnelCanSend()` before arming reads. A queued Init still precedes all
+application bytes. This includes a new child joining a throttled
 [Mux parent](./mux.mdx). The child blocks its own input during Init.
 An early read parks on that child without expanding the shared writer.
-See `tcp_listener_mux_startup.h` for a readable socket, queued Init,
-a writer at its exact charge limit and release during startup.
+See `tcp_listener_mux_startup.h` for a readable socket, a writer at its
+exact charge limit and release during startup. The pending Init case
+submits a prepared child's Init from a companion turn before the first
+socket read.
 
 An attached socket has two distinct notifications. The common owner
 in `adapter_io.c` under `tunnels/Internals/TcpAdapterCommon/src/` installs both
@@ -67,7 +83,9 @@ of required stream bytes also fails the line. A failed read registration
 can close inline. Never inspect a terminal WIO or its former slot.
 
 The TCP fixtures exercise both directions in `tcp_adapter_pause_close_test.c`
-and `tcp_ordered_eof.h`. `runDirectionalPair()` distinguishes EOF from
+and `tcp_ordered_eof.h`. `runAcceptedAdmissionCase()` requests shutdown
+inside an accept. `runClosingRead()` checks peer close and Abort inside
+a read and cleanup at callback exit. `runDirectionalPair()` distinguishes EOF from
 reset before a DNS answer and during replay. `checkCrossedEOF()` checks
 both sockets closing with earlier uploads and downloads still pending.
 
@@ -85,8 +103,10 @@ clears before the next check leaves no work behind.
   before connect completion in the same poll. Arming reads early risks
   losing the greeting. A held read direction still permits Est. See
   `runConnectorGreetingCase()` in the TCP fixture above.
-- After each handoff, recheck the line, adapter and socket. Stop further
-  reads if `tunnelConsumerPaused()` is true. Also stop if
+- The protected read checks [line admission](../part2-lines-and-callbacks.mdx#deadline-admission)
+  at entry. Check the output edge before forwarding. Finish can already be waiting behind accepted
+  writes. After the handoff stop on Abort before checking pressure.
+  Stop further reads if `tunnelConsumerPaused()` is true. Also stop if
   `tunnelProducerShouldYield()` reports half capacity **and**
   `tunnelNeighborPayloadBlocked()` reports a blocked or queued first
   consumer. This follows the selected path through transparent relays.
@@ -97,11 +117,12 @@ clears before the next check leaves no work behind.
   TcpConnector uses `tunnelWriteDownstream()`. TcpListener uses
   `tunnelCheckListenerRead()`, which also handles a late EOF watch.
   The adapter registers `tcpAdapterRetryRead` in `onRetryUpstream` for
-  TcpListener or `onRetryDownstream` for TcpConnector. On a requested
-  retry, check the socket and permission again before applying the
-  current read preference and restarting `wioRead()`. This also handles a
-  receiver reopening its input. Socket writes stay available. Read EOF cancels the
-  retry in the read direction, `!write_upstream`, before ordering close.
+  TcpListener or `onRetryDownstream` for TcpConnector. Read EOF cancels
+  this retry in the read direction, `!write_upstream`, before ordering
+  close. Terminal loss aborts the line. An admitted retry still has its
+  socket, but the output can have closed. Check the handoff again before
+  applying the current read preference and restarting `wioRead()`.
+  Socket writes stay available while reads wait.
 
 See `runPacedRead()` in `tcp_ordered_eof.h` for both release orders, a
 transparent hop, pending EOF and socket loss.
@@ -380,9 +401,11 @@ when the input was empty.
   destination, selected listener and any distinct local return address.
   Check the full identity on a hash hit. A collision, a retired socket or
   refusal of the worker's first idle timer drops the input. Publish the
-  idle item and the creator slot before upstream Init. Verify the idle
-  membership and socket after a direct Init. On later reads the idle entry identifies the attached
-  listener. Local expiry unlinks it before close and received Finish removes
+  idle item and the creator slot before upstream Init. Use `tunnelRunRoot()`
+  for the peer's Init and first datagram together. Check the edge and
+  socket or dynamic endpoint again after Init. The provider can withdraw
+  that endpoint during the handoff. On later reads the idle entry identifies
+  the attached listener. Local expiry unlinks it before close and received Finish removes
   it during cleanup. An observed hold drops incoming datagrams.
 - UdpConnector borrows a normal line after its private DomainResolver.
   In a direct relay UdpListener owns that line. In SOCKS, Socks5Server
@@ -414,14 +437,17 @@ association. Abort the line when an earlier close or parked input can
 prevent orderly settlement. Other lines stay available.
 
 Static replies can cross workers. [SocketManager](./sockets.mdx#socketmanager-endpoints-and-selection)
-returns the successful send time to the exact origin. A late receipt cannot
-grant extra lifetime for time spent in the worker queue. See
+returns the successful send time to the exact origin. The origin may
+already be processing a turn that sampled its clock before the send.
+It can also receive the receipt later. Use the send time plus 300 seconds
+as the absolute deadline in both cases. See
 `testStaticWriteReceipts()`, `testDynamicActivity()` and
 `testConnectorActivity()` in the UDP fixtures.
 
 A shared listener socket continues to serve other peers while one line
-waits for feedback. Check [callback admission](../part2-lines-and-callbacks.mdx#deadline-admission)
-on its normal line before discarding a datagram under pressure. A receive can
+waits for feedback. Both adapters enter the exact peer's protected
+turn before checking pressure. If [admission](../part2-lines-and-callbacks.mdx#deadline-admission)
+fails, the receiving callback still owns and recycles the datagram. A receive can
 reach the closing deadline before the worker releases a hold or sweeps
 timers. Abort only that line. See `testPausedListenerReadAtDeadline()` and
 `testPausedConnectorReadAtDeadline()` in the UDP activity fixtures.

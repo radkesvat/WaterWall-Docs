@@ -121,7 +121,7 @@ even in a Debug assertion.
 | `lineUnref(line)` | Drop exactly one physical reference. Only the [final releaser](#reclamation-across-workers) may reclaim storage. Releasing a live line to zero is fatal. |
 | `lineReleaseUnregistered(line)` | Discard a raw allocation or release a packet line at chain teardown. Requires one hold, no creator and no participants. Consume that hold and release the initial reference. A flow handler never calls this. |
 | `lineCanStartWork(line, t)` | Inspect the slot without reading the clock. Abort bars work. A registered normal line requires the exact active slot. Raw and packet lines require a hold, and a supplied packet target must be enabled. |
-| `tunnelDispatchAdmitCallback(line, t)` | On the owner worker, admit an [independent operation](#deadline-admission). For a registered normal line this checks the slot, worker admission and closing deadline. Expiry requests Abort. |
+| `tunnelDispatchAdmitCallback(line, t)` | Check [admission](#deadline-admission), for example on a linked owner. This query does not create a [frame](#protected-entry). For a registered normal line this checks the slot, worker admission and closing deadline. Expiry requests Abort. |
 | `lineTunnelIsAttached(line, t)` | This participant still occupies its hop on a normal line. A transparent relay stays attached after its protocol state has been cleared. |
 | `tunnelIsTransparentForLine(t, line)` | The dispatcher forwards through this normal-line hop using the defaults. The tunnel has no remaining protocol work on this line. |
 
@@ -353,16 +353,9 @@ and any explicit sender to the dispatcher, which selects and invokes the
 receiving handler. A library using the headers alone can receive an event but cannot
 forward it through these helpers. See [external-node linkage](./part5-tunnel-anatomy.mdx#external-node-abi).
 
-Pass a dispatch helper to a reference guard or scheduler. For example, an
-external callback that starts Init on a resolved target and then wants to
-start reading must check the result.
-
-```c
-if (! lineCallWithRef(line, tunnelUpstreamInit, target) || ! tunnelDispatchAdmitCallback(line, t))
-{
-    return; // No pending local payload in this example.
-}
-```
+An independent source first enters its [own slot](#protected-entry).
+Inside that callback submit Init to the resolved target directly. When
+a later decision depends on delivery, [request a notification](#waiting-for-feedback).
 
 In a separate Payload handler, if forwarding is the last operation, transfer
 ownership and return. This example assumes you already submitted Init
@@ -391,8 +384,8 @@ Run it through the production `source-policy` selection. It needs no compiled bi
 ### Directional dispatch {#directional-dispatch}
 
 **A worker runs tunnel callbacks for one line at a time.** On an owned or
-borrowed normal line, each exact receiving slot can run **one flow callback
-at a time**, regardless of event kind. The dispatcher resolves the selected
+borrowed normal line, each exact receiving slot can run **one protocol callback
+at a time**, including independent callbacks and authorized drains. The dispatcher resolves the selected
 edge, including private predecessors and merges. It checks the receiver
 against every active frame on that line before taking the empty-queue fast
 path. Two instances with identical handlers or zero-sized state have
@@ -429,6 +422,52 @@ current traversal returns. Even a close from the companion cannot
 interrupt the earlier handoff. The same rule covers a
 [new companion's first Init](#other-line-reentry).
 See `tests/unittests/net/tunnel_dispatch_test.c`.
+
+#### Independent protocol entry {#protected-entry}
+
+Every independent operation that advances a registered normal line's
+protocol runs in a dispatcher frame on its owner worker, for that exact
+line and tunnel. Two chains can both have a tunnel at index zero.
+WW checks the tunnel's identity in the creator's chain before using
+that slot for ordinary work or a drain. See `testRejectsForeignChain()`
+in `tests/unittests/net/tunnel_bypass_test.c`.
+
+The frame holds the line alive, occupies the receiving slot and
+settles open input cursors on return. It starts without an
+incoming direction. A first forward in either direction can enter an
+idle neighbor. The usual directional rules apply from there.
+
+For example, B's first-payload timer sends a header. A neighbor triggers
+an upload through A, which forwards to B. B already occupies its slot,
+so the upload waits. B can finish its header and become transparent
+before the upload reaches it. See `testNestedClients` in
+`tests/unittests/tunnels/trojan/trojanclient_splice_test.c`.
+
+| Source | How to enter |
+| --- | --- |
+| [Managed timer or deferral](./runtime/timers.mdx#managed-wakes), [line task](./runtime/line-tasks.mdx#scheduled-line-tasks), line DNS result, retry or progress notification | WW enters the correct frame. Call ordinary helpers directly inside it. |
+| Independent socket or worker callback, shared timer or idle sweep | Resolve the exact owner and use `tunnelRunRoot(t, line, run, arg)`. It returns false on denied admission. Starting another root during traversal is fatal. |
+| Source that can fire synchronously during traversal | `tunnelRunCallback(t, line, run, arg)` reports `kTunnelCallbackBusy` during traversal. Save owned work for a later protected turn. Otherwise it reports `kTunnelCallbackRan` or `kTunnelCallbackDenied`. |
+| Required completion after ordinary work ends | Use an explicit [drain registration](#deferred-completion). |
+
+Both entry helpers take a synchronous `void (*)(void *)` and retain
+nothing. Successful entry says nothing about survival after return.
+An independent wake can run even during a backlog. Its sends still
+respect earlier work. `tunnelDispatchCanStartRoot(line)` only checks
+whether the owner worker is outside traversal. Check [batch readiness](#waiting-for-feedback)
+separately where an immediate handoff matters.
+
+A coordinator may create lines, publish or detach associations, select
+members and schedule work. A protected participant may submit an event
+on a companion. The companion's callback waits for its own turn. Never
+require simultaneous inline entry on two lines. Split such work by owner
+and wait for feedback on the member whose progress matters.
+
+Keep terminal socket detachment, expiry, Abort, cancellation, refunds
+and cleanup available when protocol admission closes. These operations
+can revoke work or settle existing obligations. Route further protocol
+processing through protected entry. [Worker packet lines](#packet-line-bypass)
+keep their own traversal rules.
 
 #### Outermost callback return {#callback-boundary}
 
@@ -834,9 +873,10 @@ and [QUIC receive drain](./protocols/quic.mdx#carrier-finish).
 
 **Queries are snapshots.** `tunnelDispatchHasRunnableEntries()` reports
 eligible work. `tunnelDispatchCanStartBatch()` requires a live line,
-open dispatch, no flow traversal or event drive and no runnable work on
-this line. A progress hook or retained callback can start a batch on
-its own line. Neither query counts held input. `tunnelPayloadPending()`
+open [loop and dispatcher admission](./part7-shutdown-and-signals.mdx#4-normal-callback-boundaries),
+no flow traversal or event drive and no runnable work on this line.
+An [independent callback](#protected-entry) can start a batch on its
+own line. Neither query counts held input. `tunnelPayloadPending()`
 includes every waiting Payload in the requested direction.
 `tunnelReceiverPayloadPending()` narrows this to one input.
 `tunnelReceiverPayloadCount()` returns the number at that input. During
@@ -965,9 +1005,20 @@ the Init can run, C never attaches. The marker stays true, `x` is recycled
 and the delivery obligation settles without a commit.
 
 **The first Payload call counts as delivery.** A sender can attach a
-grant to the submission. Its context must survive independently
-of every frame and slot. WW frees any delivery record and carries the
-buffer charge into the view. The grant's commit runs immediately before
+grant to the submission. WW copies the `tunnel_payload_delivery_t`
+descriptor. Choose one lifetime for its context.
+
+- For per-delivery state, pass a local value and set `context_size` to
+  its size. Keep it valid through the call. Inline delivery and refusal
+  settle synchronously. A queued handoff gets its own charged copy.
+  WW releases that copy after settlement, including on cancellation.
+  Any pointers inside the copy still need independent protection.
+- For a shared object, leave `context_size` zero. Keep the same object
+  alive through settlement, even if the submitting slot retires first.
+  For example, HTTP/2 pieces reference one shared span.
+
+WW frees any queued event record and carries the buffer charge into
+the view. The grant's commit runs immediately before
 entry and must not call out. `kDeliveryAccept` authorizes delivery.
 `kDeliveryDrop` permits a whole optional item to be discarded.
 `kDeliveryFailLine` bars further work **before settlement**.
@@ -1042,7 +1093,7 @@ are part of each pool item and consume neither allowance.
 
 | Class | Default ceiling | What counts |
 | --- | ---: | --- |
-| Payload, including an empty datagram | 8,128 KiB (`kLinePayloadLimit`) | `tunnelQueuedEventSize()` plus the buffer's [queue charge](./reference/buffer-budgets.mdx#payload-length-versus-retained-allocation-charge), including unused capacity and padding. Retained buffers, descriptors and temporary storage share this ceiling. |
+| Payload, including an empty datagram | 8,128 KiB (`kLinePayloadLimit`) | `tunnelQueuedEventSize()` plus the buffer's [queue charge](./reference/buffer-budgets.mdx#payload-length-versus-retained-allocation-charge) and any [copied grant](#checked-payload). Retained buffers, descriptors and temporary storage share this ceiling. |
 | WW control | 64 KiB (`kLineControlReserve`) | One fixed record for each queued Init, Est, Finish or slot transition. A close action stored in the slot needs no record. |
 
 The control count is limited to `kLineControlReserve / tunnelQueuedEventSize()`
@@ -1059,7 +1110,12 @@ exact fit. Overflow or an unrepresentable cost [aborts the target line](#managed
 without requiring a free record. A held Payload keeps the same record
 and charge. Cancellation releases both before settlement. Delivery frees
 the record and carries the buffer charge into the view. A retained item
-adds one segment descriptor. Partial ordinary consumption reduces logical
+adds one segment descriptor. A copied grant stays charged through its
+settlement on the current budget binding. After releasing it, refresh
+the worker queue membership. A receiver can cancel a runnable delivery
+inside an independent callback, leaving only this final charge on the
+parked line. See `caseCopiedGrant()` in
+`tests/unittests/net/tunnel_dispatch_input.h`. Partial ordinary consumption reduces logical
 bytes while the allocation still costs its full charge. Taking or dropping
 an item releases its cost once. Abort and retirement reclaim the rest.
 
@@ -1141,6 +1197,13 @@ reaching it, a producer at 3,000 KiB still needs 2,032 KiB or less.
 A producer waiting only on pressure at 3,000 KiB can restart when it clears.
 Once low water clears the capacity hold, a refill below high water
 leaves it clear. A new high-water crossing before entry parks it again.
+
+During a nested forward, count the unread portion of each active
+drainable cursor. A queued buffer entering that cursor still occupies
+space. Moving it to the callback frame must never produce a temporary
+low-water reading. See `caseNestedWatermarks()` in
+`tests/unittests/net/tunnel_dispatch_input.h`.
+
 Queue pacing affects only fresh production. Keep forwarding, draining
 accepted work and consuming protocol control. Socket reads use
 [their own rule](./protocols/adapters.mdx#transport-pressure).
@@ -1388,10 +1451,10 @@ ownership, delivery and queued reactions separately when they matter.
 | Caller | Protection when continuing |
 | --- | --- |
 | Normal flow handler forwarding on its current line | The dispatcher keeps the line alive and prevents reentry into this slot. Finish the admitted batch without per-send references or life checks. Dispatch takes each buffer even on refusal. |
-| Socket, timer or loop callback entering the chain | A queued reversal waits for callback exit. Check independently detachable resources. [Request a notification](#waiting-for-feedback) before making a decision that needs it. |
+| Socket, timer or loop callback entering the chain | [Protected entry](#protected-entry) holds its slot through ordinary forwards. Check independently detachable resources. [Request a notification](#waiting-for-feedback) before making a decision that needs it. |
 | Direct caller outside a protected operation | Retain the line if continuing. The outer helper can settle a queued Finish before it returns. |
 | Handler submitting to a different line | The current frame protects only its own slot. Retain the other line while relying on it, check permission and verify the association. |
-| [Scheduled line task](./runtime/line-tasks.mdx#scheduled-line-tasks) or line-bound DNS completion | The runtime retains the allocation and checks this participant before entry. Skip a duplicate entry check. Recheck after a call that can retire the slot. |
+| [Scheduled line task](./runtime/line-tasks.mdx#scheduled-line-tasks) or line-bound DNS completion | WW retains the allocation and protects the participant through ordinary forwards. Return after your own close or transition. |
 
 **Finish the current delivery.** A neighbor can retire its own slot,
 but its Finish waits for your handler to return. Your handler can still
@@ -1436,28 +1499,13 @@ sibling detachment and a change of protocol phase can all leave it alive.
 ### Using `lineCallWithRef()` {#method-a--linecallwithref-preferred}
 
 The helpers in `ww/net/line.h` take a temporary reference, invoke the callback,
-check logical life and release the temporary reference. For example, a
-producer that also supports direct startup can guard Init as follows.
-Here `startReads` validates the socket and pressure. It can start an
-optimistic read because the receiver can block the next delivery.
-Use a [notification](#waiting-for-feedback) only for a dependency that
-prevents an optimistic start.
+check logical life and release the temporary reference. Use them for a handoff when continuing on
+another line whose lifetime needs protection. For the current normal
+slot, [protected entry](#protected-entry) already covers ordinary forwards.
+A buffered handoff to a companion can use the following guard.
 
 ```c
-if (! lineCallWithRef(line, tunnelNextUpstreamInit, t) || ! tunnelDispatchAdmitCallback(line, t))
-{
-    return;
-}
-
-startReads(t, line);
-return;
-```
-
-An external producer forwarding a buffer can use the buffered variant
-if it needs to continue.
-
-```c
-if (! lineCallWithRefWithBuf(line, tunnelNextUpstreamPayload, t, buf))
+if (! lineCallWithRefWithBuf(companion, tunnelNextUpstreamPayload, t, buf))
 {
     return;
 }
@@ -1466,7 +1514,7 @@ if (! lineCallWithRefWithBuf(line, tunnelNextUpstreamPayload, t, buf))
 A true result proves logical life at return. The slot can still be
 retired or transparent. Check its permission before starting independent
 work. Queued work can still be waiting for delivery. After a false result,
-return without touching `line` or its state and without calling
+return without touching the released line or its state and without calling
 `LinestateDestroy()` again. The close path has already run.
 Payload dispatch transfers its buffer on either result. Recycle any **other**
 buffer you still own through a pool captured before the call.
@@ -1919,10 +1967,12 @@ static void cleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 
 Set `t->onLineCleanup = cleanup` after checking the constructor result.
 Handle partially prepared roles, including a creator whose first Init
-never ran at the next hop. Before calling out, unlink the inventory,
-detach shared associations and revoke callback sources. Cancel pending
-wakes, release timers, buffers, reservations and references, and zero the
-whole aligned slot. A cleanup hook cannot send on its own line. It can
+never ran at the next hop. Before cleanup, WW revokes the slot's
+managed timers, deferrals, drain tokens, retries and notifications.
+Before calling out, unlink the inventory, detach shared associations and
+cancel independently owned callback sources. Release buffers, reservations
+and references and zero the whole aligned slot.
+A cleanup hook cannot send on its own line. It can
 settle a different line through that line's owner. Respect independent
 lifetimes even when cleanup runs in a shared resource callback.
 
@@ -2080,11 +2130,16 @@ See `caseManagedTransition()` and `caseManagedFinish()` in the same fixture.
 
 For other dependencies include `net/tunnel_progress.h`. Request a
 [protocol notification](#waiting-for-feedback) with `drain` true for work
-that must survive deferred Finish. For an external wake, register a
+that must survive deferred Finish. For a timer or deferral use a
+[managed drain wake](./runtime/timers.mdx#managed-wakes).
+
+For an independently owned external source such as a socket write, register a
 one-shot `tunnel_drain_t` on the owner worker with
 `tunnelRetainDrain()`. `tunnelRunDrain()` consumes the registration and
 validates owner, slot and deadline before entering the callback.
-Use `tunnelCancelDrain()` before releasing its storage. A late external
+The attached slot keeps the line alive and revokes each token before
+retirement. The token adds no allocation reference. Use
+`tunnelCancelDrain()` before releasing its storage. A late external
 completion needs its own lifetime until it has released its resources.
 Ordinary tasks or DNS callbacks cannot revive the slot. An active slot
 whose Finish is still parked has ordinary permission. See
@@ -2172,7 +2227,7 @@ for results already received, including ACKs.
 | --- | --- |
 | A flow delivery, including a nested send, a queued grant or graceful completion | WW checks at the handoff. Use the directional helpers directly. A successful grant enters its receiver immediately. |
 | A producer or writer wake, protocol notification, retained drain, line task or line-bound DNS result | WW checks at callback entry. Keep the operation within its registered scope. |
-| An independent timer, loop deferral, worker message or transport callback | Use `tunnelDispatchAdmitCallback(line, t)` from `ww/net/tunnel_dispatch.h` before taking input, updating protocol state or rearming. Recheck the current consumer level even after a retry was scheduled. |
+| An independent timer, loop deferral, worker message or transport callback | Use [protected entry](#protected-entry). WW checks admission for that slot. Check each additional owner with `tunnelDispatchAdmitCallback(line, t)` and recheck current pressure. |
 | A protected retry during Finish | Prefer a [drain registration](#deferred-completion). If the caller already proves drain permission and lifetime, `tunnelDispatchHasTime(line)` checks expiry and Abort without requiring an active slot. See [lwIP ACK handling](./packets/lwip.mdx#ordered-bridge-close). |
 
 Check each normal line whose work the operation will use, on its own

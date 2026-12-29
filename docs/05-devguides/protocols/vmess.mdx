@@ -121,9 +121,9 @@ See `tcpResponseAtTransportFinish` in `vmess_client_runtime_test.c`.
 Each UDP leg is an endpoint. Its registered cleanup unlinks both sides before requesting
 [managed close](../part2-lines-and-callbacks.mdx#managed-close) on the
 other line or propagating Abort. Abort skips terminal output. A competing
-received Finish still leads to a single cleanup. Leave each timer, wake,
-reservation and session key with its slot until cleanup cancels, releases
-or wipes it. Reverse notifications can wait past the final write. Never
+received Finish still leads to a single cleanup. WW cancels the first-payload
+timer before cleanup releases reservations and wipes session keys.
+Reverse notifications can wait past the final write. Never
 retain a pointer to the initiating stack frame. The source owner's drain
 settles the borrowed line and its dependent carrier while their worker
 and pools remain available.
@@ -297,13 +297,17 @@ on B for its earlier uploads. If B still owns this handoff when delivery
 settles, it requests `tunnelNotifyIdle()` on A with drain permission.
 A's next bounded pass runs under its closing deadline after any runnable
 reactions on A. In `vmessserverResumeInput()` recheck that B is still
-linked, has settled earlier deliveries and can accept uploads. If B
-retires before A can finish the drain, its cleanup aborts A.
+linked, has settled earlier deliveries and can accept uploads.
+If B has accepted the records but its retained input still holds
+the producer above high water, request `tunnelNotifyCapacity()` on B.
+Delivery is already complete and would wake A immediately without
+freeing space. Wait for low water under A's original deadline.
+If B retires before A can finish the drain, its cleanup aborts A.
 Once all complete records have been submitted and the
 [reader is between records](#vmesscommon-and-vmessclient-ordinary-records),
 WW can retire A and close B behind its last handoff. A truncated final
 record, failed admission or service loss during this drain aborts A.
-See `yieldedServicePressure` and `recordBurstAcrossTurns`.
+See `finishAtRetainedCapacity`, `yieldedServicePressure` and `recordBurstAcrossTurns`.
 
 On B's orderly retirement, unlink both directions, remove B from the
 worker inventory and release its service state. Only A owns the remaining
@@ -457,17 +461,23 @@ instances have independent replay domains.
 
 Authentication admission counts pending carriers, retained input and all live credential-vector
 allocations, including construction and pinned old generations. The absolute handshake deadline
-starts at Init and input never extends it. Each worker pump also checks
-the wire's [closing deadline](../part2-lines-and-callbacks.mdx#deadline-admission)
-before starting or resuming that line's search. A queued job holds the
-allocation even when its wire can no longer start a service. Check once
-for the line's turn and retain the independent work and handshake limits.
+starts at Init and input never extends it. The worker pump selects a job and enters the wire's
+[protected slot](../part2-lines-and-callbacks.mdx#protected-entry) for
+each search slice. Entry checks the wire's closing deadline. The slot owns
+the job and unlinks it from the worker list before cleanup returns.
+Timers and messages wake the worker, which selects the next job from
+that list. Rotate the job before entry and never use it after the call.
+A timeout can retire the slot and free the job during the call.
 See `authenticationDeadlineAndCancellation` in
 `tests/unittests/tunnels/vmess/vmess_runtime_test.c`.
-Quiescence closes admission and detaches worker timers. Queued work
-settles under normal worker-message ownership. Worker stop closes pending carriers
-through their owners and releases construction state. Ordinary source-owner drain settles established
-carriers, TCP services and dependent UDP lines before pools, helpers or shared state are reclaimed.
+
+The coordinator closes shared authentication admission under the runtime
+mutex. A worker can still be in an admitted turn at that point. Keep the
+shared gate on new jobs, input charges and scheduling. The owner detaches
+authentication timers in its worker quiesce hook. Queued pump and builder messages
+follow [worker-message cancellation](../part7-shutdown-and-signals.mdx#5-run-or-cancel-ownership).
+Worker Stop aborts pending carriers and releases unfinished construction
+state. See `authenticationShutdown` in the same fixture.
 
 ## VmessServer ordinary records and bounded retention {#vmessserver-ordinary-records-and-bounded-retention}
 
@@ -505,7 +515,9 @@ limit. WW retains the remaining input ahead of later arrivals. Capacity or
 delivery notifications wake the carrier, including during deferred Finish.
 For TCP, split large raw output at 1 MiB and resume when the service
 queue has capacity. For UDP, finish the previous batch's assigned
-deliveries before resuming. If a direct handoff seals a member, keep
+deliveries before resuming. If a later stream hop still holds the
+backend above high water, wait for that backend's capacity.
+If a direct handoff seals a member, keep
 the next record in the reader until that exact backend detaches. This
 lets the next record select a replacement without moving an assigned
 datagram. In either mode, admitted input can continue through advisory
@@ -533,12 +545,9 @@ Source Finish follows the same terminal rules as VlessServer.
 
 ## Worker drain {#worker-drain}
 
-VmessServer inventories its owned TCP service lines and UDP backends per worker
-(the UDP modes include native and packetaddr associations). Worker Stop drains that
-inventory while borrowed carriers may still await their source owner's hook; it
-never assumes a neighbor's drain order. Effective owner-loop quiescence suppresses
-source progress when closing a paused UDP backend. A pending request alone still
-permits that permission release during the admitted turn.
+VmessServer inventories its owned TCP service lines and UDP backends per worker.
+Worker Stop drains that inventory even if a borrowed carrier still awaits
+its source owner's hook. This applies to both native and packetaddr UDP.
 
 During [worker drain](../part7-shutdown-and-signals.mdx#8-lines-during-drain),
 cancel a queued backend Init without calling the service. Release its
@@ -548,11 +557,14 @@ runs no ordinary Finish handlers or response writers. See
 `packetaddrPendingInitAtWorkerDrain` and
 `packetaddrTerminalFlushDuringDrain`.
 
-An in-flight wire callback can still reach the server as the loop enters
-quiescence. Discard protected input without opening or charging a backend,
-even before the worker publishes Quiesced. `packetaddrStoppedSourceSettlesFinalPayload`
-isolates that interval. `packetaddrRequestedQuiesceAllowsResume` covers
-the earlier request, when a resumed source can still create a replacement.
+During an [admitted turn](../part7-shutdown-and-signals.mdx#4-normal-callback-boundaries)
+a stop request still allows a paused UDP source to resume and create a
+replacement backend. Once the loop closes normal admission, the dispatcher
+refuses a final handoff before the wire parser can run, even before the
+worker publishes Quiesced. Backend cleanup can run during shutdown. Detach
+the association there without waking the source after loop closure.
+See `packetaddrRequestedQuiesceAllowsResume` and
+`packetaddrStoppedSourceSettlesFinalPayload` in `vmess_runtime_test.c`.
 
 Loop quiescence may cancel a parser, response or permission wake without
 running its callback. The wire keeps its charged buffers until cleanup.

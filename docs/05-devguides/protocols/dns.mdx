@@ -208,14 +208,21 @@ owns separately created **normal DNS lines**, including in a packet-containing
 chain. Publish their exact-line transport association and owner inventory before
 outward Init, and dispatch every DNS Est, Payload and Finish to
 that owner. With a shared egress the resolver itself is the creator.
+On a distinct branch the private DNS head owns the dispatch slot. The
+head delegates to the resolver, which keeps the socket association in
+its reserved storage on that DNS line. The application resolver remains
+unattached there. See `testDedicatedHead()` in
+`tests/unittests/tunnels/domainresolver/domainresolver_transport_test.c`.
 Never forward a DNS callback to an application's prev. Transparent forwarding
 on the application line leaves the DNS transport state untouched.
 
 Submitting a custom lookup can synchronously create or close a DNS line,
 including one owned by a private head. During application Init, keep the
-resolver in Resolving and use its [owner-local replay wakeup](../runtime/line-tasks.mdx#owner-local-deferral)
-to submit the direct or chain lookup on a fresh worker turn. Admit the
-borrowed application slot on that wake before creating the channel.
+resolver in Resolving. The shared provider can prepare its worker channel
+and record the request immediately. Its [owner-local wakeup](../runtime/line-tasks.mdx#owner-local-deferral)
+checks the borrowed application slot again before submitting to c-ares
+and opening any virtual socket. This provider operation runs outside the
+application frame so a private DNS line can receive Init immediately.
 Finish can still be waiting behind startup input when the
 [line deadline](../part2-lines-and-callbacks.mdx#deadline-admission) expires.
 Native submission can run directly. The [cross-line rule](../part2-lines-and-callbacks.mdx#other-line-reentry)
@@ -242,12 +249,13 @@ at its assigned index. It must resolve to L4.
 
 On a direct or chain DNS line, wait for the selected egress to attach and
 for pending deliveries on that line to settle before admitting the first
-write. The selected Init can still be queued when the helper returns.
+write. Init can leave replies and pressure changes waiting for the
+enclosing c-ares operation to return.
 For both a private DNS head and a shared creator, `dnsTransportCanWrite()`
 checks `tunnelConsumerPaused(creator, line, true)` on the DNS line.
 c-ares retains blocked UDP and TCP output. For a paused consumer, call
 `tunnelNotifyPressure()` on the creator's upstream slot.
-`domainresolverTransportWritable()` rechecks admission before waking
+`domainresolverTransportWritable()` rechecks pressure before waking
 the channel through `asyncdnsWakeTransport()`. Cancel the notification on detach.
 Transport Est is independent of write admission. See `testCustomLookupTurn()`, `testTransportClosingDeadline()`,
 `testOwnedPreparation()` and `testQueuedFeedback()` in
@@ -300,9 +308,9 @@ selected provider, UDP socket type, [query family and answer strategy](#query-ow
 Disabled resolution leaves the entry unusable. Even if a provider caches
 an answer, each entry keeps its port and weight. Scan up to 64 numeric or
 unusable entries per turn.
-Publish the cursor before submission. A cache hit can complete inline.
-Consume the answer while valid and advance on a bounded owner turn
-without recursively submitting the next name. A negative answer or
+Publish the cursor before submission. Consume the answer while valid.
+Use a protected owner deferral to advance the cursor and submit the
+next name without recursion. A negative answer or
 ordinary timeout excludes only that candidate. A DNS server refusing
 a query differs from a local provider refusing submission. The latter
 ends setup. Recheck admission at
@@ -346,9 +354,20 @@ line association through both passes. Closing the handle or the channel
 must still settle each waiter once.
 
 A line-bound request holds its own reference and checks the participant
-again at submission and delivery. Retirement or shutdown suppresses the
-callback. The provider settles the reference even if quiescence cancels
-the request before submission to c-ares. See
+again at submission and delivery. `lineDeliverDnsResult()` runs a normal-line
+completion in the requesting participant's dispatcher frame. This includes
+errors from a deferred provider submission. A cache or hosts-file hit
+during another traversal cannot reenter the requesting slot. The runtime
+copies the borrowed addresses and queues a fresh worker message holding
+the line. Refusal fails the line, since dropping the result could leave
+the startup gate closed indefinitely. Keep user data valid until completion
+or participant retirement.
+
+Retirement and shutdown suppress delivery. Each owner settles its reference
+even if quiescence cancels the request before submission to c-ares or
+the copied answer before delivery. See `testCachedResult()` and
+`testQuiescenceSettlement()` in
+`tests/unittests/net/line_task_scheduling_test.c` and
 `tests/unittests/tunnels/domainresolver/domainresolver_transport_test.c`.
 
 A query and a c-ares connection have different lifetimes: queries may multiplex
@@ -392,7 +411,7 @@ when a lookup starts. The [dispatcher budget](../part2-lines-and-callbacks.mdx#b
 covers both directions together. A queued greeting needs Payload space
 even when the preceding Est can use the separate control reserve.
 
-A DNS answer, including a synchronous cache hit, calls `tunnelRequestTurn()`
+The DNS result handler calls `tunnelRequestTurn()`
 to leave the DNS callback. On that turn, `domainresolverProgress()` submits
 the next Init even if earlier events are still queued. If Init queues,
 request `tunnelNotifyInit()` and keep the resolver's input gate and prepared
@@ -444,9 +463,11 @@ before each handoff and the final release. Yield at 64 entries or 1 MiB
 without splitting a datagram. Once the normal FIFO empties, use
 `tunnelReleaseInputThen()` to hand off to transparent forwarding.
 The [owner wake](../runtime/line-tasks.mdx#owner-local-deferral)
-also protects preparation when Init must wait for earlier work. A direct
-handoff can retire the resolver during the call. Recheck slot permission
-before continuing. Finish cancels the remaining private FIFO.
+also protects preparation when Init must wait for earlier work. On a
+normal line the dispatcher protects the resolver slot across each
+handoff. Packet callbacks can reenter the resolver during Init or a
+write. Recheck packet admission and the open phase before continuing.
+Finish cancels the remaining private FIFO.
 
 **After startup.** Once next Init has consumed its settings and local pressure
 has cleared, request [transparent forwarding](../part2-lines-and-callbacks.mdx#completing-protocol-work)
@@ -455,6 +476,16 @@ on the normal application line. The consumer may still be paused.
 preparation destructor and clears the whole aligned reservation. An owned
 DNS transport keeps its separate association. The worker packet line keeps
 the resolver active and forwards Finish only on its initialized path.
+
+**Packet shutdown.** A worker can stop without receiving packet Finish.
+Quiescence unlinks a pending packet replay without running the callback.
+At worker Stop each resolver checks its own slot on the chain's packet
+line, including in native mode. A resolving or open slot still owns its
+preparation storage, any replay record and the queued datagrams. Release
+them before chain destruction. An idle slot was unused or already cleaned
+by Finish. Only the chain releases the packet line. See
+`runPacketReplayStop()` in `domainresolver_flow_test.c` for shutdown
+before and after replay.
 
 See the delayed Init, late pressure, shared-limit and Finish cases in
 `tests/unittests/tunnels/domainresolver/domainresolver_flow_test.c`, the UDP
@@ -487,9 +518,24 @@ Draining the virtual socket to 32 KiB or less permits a
 [managed release](../part2-lines-and-callbacks.mdx#release-and-admission).
 Replay can fill the socket again under the same hold.
 The original application's DNS hold and the virtual socket's opposite
-direction are independent. Check the DNS line's creator with
-`tunnelDispatchAdmitCallback()` before reopening the input gate or
-accepting a write, including a retry that would block again.
+direction are independent.
+
+The channel snapshots ready handles and calls `ares_process_fds()`
+outside any line frame. Each virtual connect, write, pressure check
+and receive-gate release enters the exact creator with `tunnelRunRoot()`.
+Preparation, Init and the first delivery check share one protected call.
+The same applies to a write and its delivery check. A notification from
+`onProtocolProgress` already owns this frame, so it checks pressure
+directly. A blocked write still observes the line deadline.
+
+Report the synchronous socket result after leaving the frame. During Init
+the egress can close or abort before the surrounding c-ares operation
+permits cleanup. The creator can still be active while Finish waits.
+Check the socket association and use `tunnelOutputOpen()` to distinguish
+a sealed edge from a pending Init. Report a closed connection immediately.
+Set socket errors last because returning from dispatch can run other
+callbacks. See `testOwnedPreparation()` in `domainresolver_transport_test.c`.
+
 The virtual socket owns queued input even after line cleanup. Preserve
 FIFO order across partial TCP reads. Release buffers on receive or when
 the socket or channel closes. Readiness is deferred until the

@@ -227,9 +227,12 @@ embeds a type or calls a helper inline must include its own dependencies.
 | A [traffic shaper](./protocols/limits.mdx#speedlimit-independent-drains) embedded in line state | `#include "net/traffic_shaper.h"` |
 
 The advanced flow header includes the ordinary flow API and keeps
-progress separate. The shaper includes the progress header for its drain token.
+progress separate. The shaper uses progress notifications to track pressure
+and the loss of a reader.
 Use `net/tunnel_startup.h` for the borrowed-stream startup helpers and
-`net/tunnel_dispatch.h` for independent callback admission.
+`net/tunnel_dispatch.h` for admission queries on linked lines.
+`net/tunnel.h` includes `net/tunnel_wake.h` for [protected entry](./part2-lines-and-callbacks.mdx#protected-entry)
+and [managed timers and deferrals](./runtime/timers.mdx#managed-wakes).
 The [public header fixture](https://github.com/radkesvat/WaterWall/blob/main/tests/unittests/base/wwapi_header_test.c)
 checks signatures and logger isolation.
 
@@ -321,7 +324,7 @@ field. Avoid overloading an unrelated field or allocating separate storage
 solely to keep the old layout. Respect memory budgets and alignment requirements
 without treating the previous `sizeof` as a limit.
 
-The shared declarations use `WW_EXTERNAL_NODE_ABI_REVISION` **60**.
+The shared declarations use `WW_EXTERNAL_NODE_ABI_REVISION` **63**.
 Build external libraries against the host headers. Export
 `waterwallNodeLifecycleAbiVersion()` returning `WW_EXTERNAL_NODE_ABI_VERSION`
 from `ww/node_builder/node_library.h`. The loader rejects a missing or
@@ -422,8 +425,11 @@ Check the affected shared declarations and their callers.
   Packet checksum requests belong to
   the buffer via `sbufSetRecalculateChecksum()` and `sbufGetRecalculateChecksum()`.
 - `worker_t` embeds the [owner-local dispatcher](./runtime/workers.mdx#worker-thread-identity--wid)
-  with `runnable`, `parked` and `aborts` queues, one closing table, delivery
+  with its [operating phase](./part7-shutdown-and-signals.mdx#4-normal-callback-boundaries),
+  `runnable`, `parked` and `aborts` queues, one closing table, delivery
   context and separate `progress_ready` and `progress_parked` queues.
+  The `wakes` list tracks [managed timers and deferrals](./runtime/timers.mdx#managed-wakes)
+  across all slots, including lines with no queued events.
   The dispatcher stores retry state, replay completion and protocol
   requests in the slot's private directional records. The public
   [notification flags](./part2-lines-and-callbacks.mdx#waiting-for-feedback)
@@ -435,8 +441,10 @@ Check the affected shared declarations and their callers.
   [callback contract](./runtime/event-dispatch.mdx#owner-callback-exit)
   and [WIO accessors](./protocols/sockets.mdx#wio-descriptor-ownership)
   when rebuilding external code.
-- The public `traffic_shaper_t` in `ww/net/traffic_shaper.h` embeds a
-  `tunnel_drain_t` for pacing. Its [reader departure](./protocols/limits.mdx#speedlimit-independent-drains)
+- The public `traffic_shaper_t` in `ww/net/traffic_shaper.h` stores its pacing
+  state in a union. Normal lines use a `tunnel_wake_t`. Worker packet lines
+  use a timer pointer and a loop deferral. On a normal line, the shaper's
+  [reader departure](./protocols/limits.mdx#speedlimit-independent-drains)
   notification belongs to the owner's slot.
   Check its layout in nodes that allocate one shaper for each direction.
 - `user_t` includes the membership generation and runtime accounting state.
@@ -592,7 +600,8 @@ when a peer closes or a worker yields.
 
 | What the dispatcher handles on a normal line | What the tunnel may still need to do |
 | --- | --- |
-| [One flow callback at a time per slot](./part2-lines-and-callbacks.mdx#directional-dispatch) | Serialize access to a protocol engine shared by several lines. |
+| [Admission of ordinary Init, Est, Payload, Finish and progress callbacks](./part7-shutdown-and-signals.mdx#4-normal-callback-boundaries) | Trust admission throughout the callback. Keep separate gates for external producers that can stop concurrently. |
+| [One protocol callback at a time per slot](./part2-lines-and-callbacks.mdx#protected-entry) | Serialize access to a protocol engine shared by several lines. |
 | [Ordered delivery](./part2-lines-and-callbacks.mdx#receiver-state-and-yielding) and unread stream bytes at a receiver | Keep parsed fields or coordinate a handoff between independent lines. |
 | [Protection of the current slot](./part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks) across ordinary forwards | Protect a companion line independently and recheck its association before continuing. |
 | [Forwarding along the selected route](./runtime/topology.mdx#selected-edges) | Choose the branch at Init. For example, `TcpUdpConnector` needs no private per-line copy of that choice for forwarding. |
@@ -600,6 +609,17 @@ when a peer closes or a worker yields.
 | [Producer and writer wakeups](./part2-lines-and-callbacks.mdx#producer-and-writer-turns) | Track credit, timers and independently owned output. Recheck the association before advancing. |
 | [Finish propagation and cleanup](./part2-lines-and-callbacks.mdx#managed-close) | Validate the last frame and release owned resources in `onLineCleanup`. Defer Finish only when required work must continue after return. |
 | [Rejection of new sends across a sealed edge](./part2-lines-and-callbacks.mdx#departed-reader) | Release a hold for a departed reader while still processing acknowledgments for earlier writes. |
+
+Choose checks according to the operation that follows.
+
+| Operation | Required protection |
+| --- | --- |
+| Initiate local close or become transparent | Submit final output first and return. The transition can release private state inline. |
+| Start work on an [independent wake](./part2-lines-and-callbacks.mdx#deadline-admission) | Enter through the dispatcher. Check admission separately on linked owners and validate detachable resources. |
+| Write to a [WIO](./runtime/event-dispatch.mdx#wio-lifetime) | Return immediately on `kWioWriteTerminal`. Its callback can detach the socket inline. |
+| Clean up a slot | Release only acquired resources. Init can fail partway through and earlier operations can transfer ownership. |
+| Allocate [runtime memory](./runtime/allocation.mdx#allocation-results) | Validate sizes and budgets first. A valid heap request returns usable storage or terminates the process. |
+| [Stop a worker](./part7-shutdown-and-signals.mdx#8-lines-during-drain) | Drain remaining owned lines and detached resources. Forced cleanup delivers no ordinary Finish. |
 
 The [Template relay](./doc1.mdx#a-minimal-tunnel-skeleton) inherits every
 flow handler. For a two-line example, [VmessServer](./protocols/vmess.mdx#tcp-service-close)
