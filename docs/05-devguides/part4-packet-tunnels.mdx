@@ -76,7 +76,7 @@ even when the same tunnel has a packet role.
 | `PacketsToStream` | Owns its stream line. | `tunnels/PacketsToStream/common/helpers.c` creates the stream on the packet worker. |
 | `StreamToPackets` | Borrows the stream and maintains its parser. | `streamtopacketsRetireLine()` in `tunnels/StreamToPackets/common/line_state.c` unregisters the borrowed stream during cleanup. |
 | `WireGuardClient` | Owns its carrier on worker 0. | `tunnels/WireGuardClient/common/carrier.c` creates the carrier. |
-| `WireGuardServer` | Borrows ingress lines. PTC owns any connection-mode inner normal lines. | `tunnels/WireGuardServer/upstream/fin.c` detaches the borrowed ingress. |
+| `WireGuardServer` | Borrows ingress lines. PTC owns any connection-mode inner normal lines. | `wireguardserverDetachIngress()` in `tunnels/WireGuardServer/common/ingress.c` detaches the ingress during cleanup, including Abort. |
 
 Detach flow publication and queued work before closing. Independent protocol
 or OS cleanup must never read a retired line's state. The chain keeps the
@@ -225,6 +225,17 @@ Its required `protocol-number` selection controls per-source/protocol counters.
 arrivals remain counted even when they exceed that expectation. `ALL` selects
 protocol numbers 0–254, matching `PacketGenerator`.
 
+Before crediting a source, `PacketCounter` requires [one complete IPv4 packet](#packet-checksum-repair-boundaries).
+Invalid header lengths, truncated packets, trailing bytes and unselected
+sources or protocols count as `unexpected-packets`. Each valid fragment counts
+separately. The counter does not verify checksums. The worker 0 timer freezes
+the counts under the mutex and writes the report after releasing it. If shutdown
+preempts the timer, `onStop` writes the report after every worker drains.
+A failed write can still raise a successful [exit status](./part7-shutdown-and-signals.mdx#1-process-shutdown-controller)
+at that point. The coordinator freezes the status before `onDestroy`, which
+only frees resources. Never retry a report that already began.
+See `packetcounter_protocol_settings_test.c` for both directions.
+
 `BlackHole` itself is a terminal sink that borrows every line. Document
 intentional absorption in the handler, including any timers or other work
 that must stop. A sequence of `discard` statements alone gives no rationale.
@@ -275,12 +286,16 @@ Use `tunnelCreate()` where the node needs per-line state. A bridge
 may store its worker-local state on the packet line, keep a parser on
 each normal line, or do both. `WireGuardServer` reserves
 `sizeof(server_line_t)` for the borrowed ingress role even though its
-inner output is packet-oriented. `PacketSplitStream` initializes both resolved
-branch entries on one worker packet line. Uploads go to `up`, while `down`
-is the ordinary next neighbor. The [builder](./runtime/topology.mdx#topology-expansion)
-resolves both entries, including any private helpers. The split
-owns no stream lines and absorbs pressure. See `packetsplitstream_unit`
-and `packet_analysis_split_stream` for both paths and the upload report. For lwIP bridge state and worker placement
+inner output is packet-oriented.
+
+`PacketSplitStream` uses `tunnelCreate()` with zero line state to keep the
+default downstream Payload relay. It initializes both branch entries on one
+worker packet line. Uploads go to `up`, while `down` is the ordinary next
+neighbor. The [builder](./runtime/topology.mdx#topology-expansion) resolves
+both entries, including any private helpers. The split owns no stream lines
+and absorbs downstream Init, both Est directions and packet pressure.
+See `packetsplitstream_unit` and `packet_analysis_split_stream` for both
+paths and the upload report. For lwIP bridge state and worker placement
 see [PTC and CTP ownership](./packets/lwip.mdx#packetconnection-bridge-ownership).
 
 ### Stream and packet bridge flow control {#streampacket-bridge-flow-control}
@@ -330,7 +345,7 @@ run in separate passes even if the device has the earlier chain index.
 | [ConnectionToPackets](./packets/lwip.mdx#packetconnection-bridge-ownership) | Queue Init with callback gates closed. Open them in `onStart`. The worker checks the gate again before forwarding Init. |
 | [WireGuardServer](./packets/wireguard.mdx#initialization) | Initialize the L3 output of each server instance. Distinct servers on Router branches share worker packet lines. Rules targeting the same server share its single initialization. |
 
-See `instance/prepair.c` in each tunnel. Force-queue each post, including
+See `instance/prepare.c` in each tunnel. Force-queue each post, including
 the one to worker 0. Check for `kWorkerMessageSubmitAccepted` on **every**
 worker. A refusal fails preparation before any producer starts. Previously
 accepted posts follow [worker cancellation](./part7-shutdown-and-signals.mdx#5-run-or-cancel-ownership)
@@ -345,13 +360,14 @@ for refusal and deferred delivery and
 `tests/unittests/tunnels/wireguard/wireguard_server_lifecycle_test.c`
 for one packet Init per worker before the earliest producer runs.
 
-A packet head can also need local setup without sending another Init.
-For example, [TesterServer](../02-noderefs/TesterServer.mdx) can sit before
-a device that absorbs the manager's Init. With `packet-init-on-start`
-enabled, TesterServer queues its own worker setup during `onPrepare`.
-This preserves any earlier Init and prevents late setup from erasing the
-response to the first device packet. See `casePacketHeadPreparation()` in
-`tests/unittests/tunnels/tester/testerserver_orderly_shutdown_test.c`.
+[TesterServer](../02-noderefs/TesterServer.mdx) terminates the packet path.
+Route upstream Init to it on each worker before sending requests. The
+worker's packet slot starts zeroed. Several heads can share that line,
+so another Init must preserve the request index, queued replies and Pause
+state. The server sends Est and replies downstream to its predecessor.
+If a pair of Bridges turns the packet path downstream, use a second pair
+to restore upstream delivery before the server. See the
+[tester fixtures and reply limits](./reference/specialized-validation.mdx#synthetic-integrity-testers).
 
 ### External readers and packet startup {#external-readers-and-packet-startup}
 
