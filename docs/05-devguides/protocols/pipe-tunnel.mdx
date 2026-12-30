@@ -97,7 +97,9 @@ reads its wrapper's `tunnelConsumerPaused()` and pending WW deliveries. It publi
 the combined hold in the flow's atomic `held` bit. The producer's worker
 reads that bit and applies an advisory hold to its own wrapper with
 `tunnelHoldPressure()`, or releases it with `tunnelReleaseInput()`.
-Payload already in flight can still cross the wrapper.
+Already admitted input can still cross while the
+[directional window](#in-flight-window) has room. A full window
+closes the sender's input gate even when the receiver has yet to run.
 
 Before posting Init, `pipeTo()` seeds the downstream bit from the borrowed
 transport. The companion applies that bit **before** calling its child's
@@ -109,9 +111,10 @@ On each attached receiver, `pipeCheckConsumer()` samples the current
 level and calls `tunnelNotifyPressure()` while the output stays open.
 This live pair owes the other worker an update even while no data moves.
 A change to the published level posts a recheck to the producer worker.
-Further changes can share that wake. The worker clears `recheck_posted`
-before reading the current hold, so a concurrent change is either visible
-or schedules another recheck. A brief hold can disappear before the
+Further changes and window refunds can share that wake. The worker clears
+`recheck_posted` before reading the current hold and outstanding charge,
+so a concurrent change is either visible or schedules another recheck.
+A brief hold can disappear before the
 notification or recheck runs. Never infer a sequence of transitions from
 worker message order. Detaching cancels the outstanding notification.
 
@@ -157,11 +160,11 @@ pair reference holds both line allocations while replay checks that the
 same pair remains attached locally and the destination has not detached
 or become terminal. See `pipeRunSourceFinishDuringInitialReplay()`.
 
-Post this prefix directly to the same worker inbox as later data. It already
-belongs to the current delivery. Submitting it back to the wrapper can put
-it behind the next read already queued at that wrapper. For example, a KCP
-carrier can submit a 44-byte HalfDuplex introduction and another three bytes
-before the first delivery reaches the child. See `pipeRunMigrationBatch()`.
+The prefix already belongs to the current delivery. Post pieces directly
+to the same worker inbox as later data. When the window fills, keep the
+remaining pieces in the sending wrapper's delivered cursor. Submitting them
+as new Payloads can put them behind the next read already queued at that
+wrapper. See `pipeRunMigrationBatch()` and `pipeRunWindowMigration()`.
 On a refused post the child leaves wrapper retirement to the source-side
 wake or worker Stop.
 
@@ -195,6 +198,46 @@ again even if it is now paused. The receiver can queue a release and
 then hold input in the same callback. Waiting from the earlier writable
 level would miss that release and leave the producer idle after the last write. See `pipeRunReceiverReplay()` in `net/worker/pipe_tunnel_cases.c`.
 
+## In-flight window {#in-flight-window}
+
+Each direction of one pair has **4 MiB** of outstanding Payload capacity.
+The window starts empty and allocates no storage up front. It covers the
+worker inbox and data parked at the receiving wrapper. Each piece costs
+its [queue charge](../reference/buffer-budgets.mdx#payload-length-versus-retained-allocation-charge)
+plus `tunnelQueuedEventSize()`. An empty datagram still uses space.
+Init, Est, Finish, Abort and rechecks can travel with a full window.
+
+1. Before posting, `pipeReserve()` checks the next whole charge and adds it
+   atomically. An exact fit succeeds. Only the sending worker adds, and no
+   callback runs between the check and the addition. A concurrent refund
+   can only make more space. A record too large for an empty window fails
+   the pair with a capacity error. Never split a datagram or a flexible offer.
+2. When a piece cannot fit yet, `tunnelStagePipeInput()` saves it under the
+   sending line's own budget. Finish taking the current bounded delivery in
+   order. Hold the sending wrapper's input with `tunnelHoldInput()`. Later
+   arrivals wait in the ordinary dispatcher queue. An advisory hold would
+   reopen this gate.
+3. Keep the reservation when a worker message becomes WW input. Return it
+   after the receiving wrapper forwards the item. The next hop then owns
+   any further retention. A partial parser frame may need more bytes.
+   Waiting for that frame to disappear could prevent those bytes arriving.
+   Cancellation or refusal refunds the message instead. On detach, refund
+   only the receiving wrapper's unforwarded subtotal. Messages still in the
+   inbox settle their own reservations.
+4. On a drop from above **2 MiB** to that level or below, request a sender
+   recheck even if consumer pressure stayed unchanged. A large record can
+   still need more room. For example, a 3 MiB record cannot follow 1.5 MiB
+   of outstanding data. That wait starts below the threshold, so the sender
+   also requests a wake at zero and rechecks the count after registering.
+   The last refund either sees the request or has already freed the space.
+5. On the owning worker, `pipeSyncSource()` tries the saved pieces first.
+   Reopen input only when those pieces have crossed and capacity remains.
+   Preserve the receiver's current advisory pressure on fresh production.
+
+See `pipeRunWindowStream()`, `pipeRunWindowRecords()`,
+`pipeRunSourceBudgetRefusal()` and `pipeRunParkedDatagrams()` in
+`tests/unittests/net/worker/pipe_tunnel_cases.c`.
+
 ## Retention and close {#retention-and-close}
 
 The [normal line limits](../part2-lines-and-callbacks.mdx#busy-input-admission)
@@ -206,6 +249,13 @@ worker, WW accounts for parked posts and delayed handoffs on the same
 line. Its control reserve remains separate. Several messages can arrive
 before pressure reaches a producer. If the receiver cannot retain
 required input, abort the pair and release each message once.
+
+Queued Payloads precede Finish. A delivered but unsent suffix needs an
+explicit drain. In `pipeSourceFinish()`, defer Finish while the peer can
+still receive that suffix. A recheck requests a protected drain turn on
+the sender under the original line deadline. Post Finish after the last
+piece, then complete the local Finish. If both readers leave, discard
+obsolete output and settle both sides. See `pipeRunCrossedFinish()`.
 
 An orderly Finish after parked input or a delayed handoff leaves that
 work on the surviving receiver under its own pressure. Even without
@@ -221,13 +271,12 @@ Worker Stop settles attachments still present in the pair inventory after
 normal callbacks have quiesced.
 
 A parked reply can hold the surviving producer's reads. That producer
-may need an ACK to accept the final upload. Before posting Finish, the
-departing reader clears its published hold so a late reply cannot pause
-the producer again. If the upload still needs replay or delivery, the
-surviving worker arms the drain and releases the local hold on replies.
-Keep the upload consumer's own hold and gate independent. With no
-pending upload, [managed close](../part2-lines-and-callbacks.mdx#managed-close)
-handles withdrawal. See `pipeRunDepartedReader()` for both directions.
+may need an ACK to accept the final upload. A full upload window can
+delay Finish behind the very bytes that need this ACK. When that happens,
+publish the sealed reply edge early and wake the peer. Otherwise the
+ordered Finish carries the wake. Release the obsolete reply hold and
+discard late replies. Keep the upload consumer's own hold and gate
+independent. See `pipeRunDepartedReader()` for both directions.
 
 An orderly Finish can carry a diagnostic cause such as local socket
 setup failure. The sender writes it once before posting Finish. Only
