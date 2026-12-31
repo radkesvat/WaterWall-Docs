@@ -14,6 +14,7 @@ Use the role of each transport to decide who can send the next callback and what
 
 | When changing | Read together |
 | --- | --- |
+| Opening spares or retrying failed connections | [Worker refill](#spare-refill), [ReverseClient](#pair-lifetime), [PreConnectClient](#preconnect) |
 | Reverse pairing | [Ownership](#reverse-activation-and-pairing), [wire prefix](#reverse-activation-prefix), [required Bridge neighbors](../runtime/topology.mdx#bridge-and-reverse-node-adjacency) |
 | Upload and download paths | [HalfDuplex setup](#halfduplex-setup-and-direct-forwarding), [pair publication](#halfduplex-rendezvous), [waiting budgets](./http.mdx#split-waiting-budgets) |
 | Selecting a winning connection | [ConnectionFisher](#connectionfisher-line-mapping-and-retirement) |
@@ -87,6 +88,48 @@ and before releasing the source. A voluntary yield schedules another
 turn. When a source retires, only an independent [surviving drain](#detached-paired-stream-output)
 can wait for a future handoff, with its original deadline. A dispatcher
 overflow aborts that line and cancels its unfinished work.
+
+## Spare refill per worker {#spare-refill}
+
+PreConnectClient and ReverseClient use `spare_refill.h` in `tunnels/Internals`
+to schedule opens. Each client instance keeps separate counts and a retry
+timer on each worker. Count queued opens, connecting links and established
+unused links toward `minimum-unused`. Each node manages its own spare
+inventory and decides when a spare is usable, taken or lost.
+
+1. **Startup** posts a refill request to each worker. It carries no reservation.
+   Startup rollback can cancel it before the worker runs, so its cleanup
+   must leave worker-local counters alone.
+2. **Normal refill** reserves one slot on the owner worker before queuing
+   each open there. At most four opens can be queued or connecting at once.
+   All four can start before the first Init or handshake rejection arrives.
+   A started open keeps its slot until Est, activation or retirement.
+3. **Cancellation** returns a queued open's reservation exactly once.
+   The owning worker runs [message cleanup](../part7-shutdown-and-signals.mdx#5-run-or-cancel-ownership)
+   on synchronous refusal or cancellation during quiescence.
+   Let an admitted callback finish without resampling the shutdown request.
+4. **Recovery** returns unstarted reservations as their messages run. Let
+   existing opens settle. If the pool still needs a spare, arm one
+   [deadline timer](../runtime/timers.mdx#deadline-timers). Further refill
+   requests leave that deadline in place. Clear the timer before reserving
+   and starting one trial. A refused timer takes no slot. This keeps
+   repeated failures from triggering a new batch every worker turn.
+
+The first failed spare sets `retry_base_ms` to 500 ms. Cap the base at
+30 seconds before applying ±25% jitter. For example, when four opens fail
+in the first batch, the clients schedule different delays.
+
+| Client | When to double the base | First retry after four failures | Enqueue failure or unavailable worker |
+| --- | --- | --- | --- |
+| [PreConnectClient](#preconnect) | Each time another unused spare fails | 3–5 seconds | Continue serving applications. A pool miss requests another refill and opens the application directly. |
+| [ReverseClient](#pair-lifetime) | When a trial starts, for the following trial | 375–625 ms | Request shutdown because the reverse service depends on opening links. |
+
+Closed admission, quiescence and teardown are ordinary cancellation paths.
+Cancel the retry timer during worker quiescence. Successful handoff,
+activation or healthy expiry clears the base and cancels any pending
+retry. Est alone leaves recovery in effect. See the queue refusal cases in
+`tests/unittests/tunnels/preconnect/preconnectclient_refill_test.c` and
+`tests/unittests/tunnels/reverse/reverseclient_owner_drain_test.c`.
 
 ## Reverse activation and pairing {#reverse-activation-and-pairing}
 
@@ -204,19 +247,10 @@ can still own the last parked write after a source Finish. See
 
 ### Reserve and retire a pair {#pair-lifetime}
 
-ReverseClient queues an initial refill on each worker. Count connecting
-reservations and established unused links against the
+ReverseClient uses [worker refill](#spare-refill) to reach its
 [per-worker target](../../02-noderefs/ReverseClient.mdx#optional-settings).
-Reserve each slot on its owner before queuing the open. Keep at most four
-queued or connecting per worker during normal refill. A queued open
-transfers its reservation to the pair or returns it exactly once on
-refusal, cancellation or recovery. The worker can spend all four
-reservations before any reply, even if the first Init or handshake
-triggers an immediate rejection. Count each open until its own Est,
-activation or retirement. Once a failure arrives, return unstarted
-reservations and let the existing connections settle.
-Follow [worker admission](../part7-shutdown-and-signals.mdx#5-run-or-cancel-ownership)
-without resampling the process shutdown request in the callback.
+Activation can arrive before Est and consume the connecting reservation
+directly. A later Est cannot count that active pair as unused.
 
 Each worker lazily creates its own [indexed idle table](../runtime/idle-tables.mdx#choosing-an-idle-table)
 on the first open. Register the [idle deadline](../runtime/idle-tables.mdx#deadline-clock)
@@ -243,17 +277,14 @@ with the pool's onward padding. The server's
 [activation exception](#reverse-activation-prefix) applies only to its
 prefix.
 
-A failed connection or premature Finish must not cause another attempt on every
-worker turn. Let outstanding opens settle and use a single delayed trial
-with jittered exponential backoff. Advance the base delay once per trial,
-so several failures in the same batch share the first delay. An expiry
-before Est, before handshake handoff or during partial activation also
-counts as a failure. At expiry check `tunnelCanSend(t, transport, true)`.
+A failed connection, premature Finish or expiry before Est, before handshake
+handoff or during partial activation triggers [recovery](#spare-refill).
+At expiry check `tunnelCanSend(t, transport, true)`.
 A sealed edge means the transport withdrew, even when a queued activation
 fragment still keeps Finish from entering ReverseClient. Successful
 activation or normal expiry of a live established spare with the handshake
-sent and no partial activation restores normal refill. Cancel the worker's
-retry timer and each pair's own wait during quiescence. See `testRecovery`,
+sent and no partial activation restores normal refill. Cancel each pair's
+own wait during quiescence. See `testRecovery`,
 `testWithdrawnExpiry`, `testPendingRejection` and `testOpeningWindow` in
 `tests/unittests/tunnels/reverse/reverseclient_owner_drain_test.c`.
 
@@ -795,11 +826,8 @@ a local PreConnectServer. Without an earlier producer of opening bytes,
 that placement would leave the pool waiting for Est and PreConnectServer
 waiting for the first byte.
 
-PreConnectClient uses the same four-open [reservation rule](#pair-lifetime)
-as ReverseClient. Publish each spare and enter that carrier's frame for
-Init. A healthy batch can start before its first Init reply.
-Each unused failure advances the delay, even when several arrive in one
-batch. Once all opening reservations settle, arm one timer for one trial.
+PreConnectClient uses [worker refill](#spare-refill) to open carriers.
+Publish each spare and enter that carrier's frame for Init.
 Only taking a spare or retiring a healthy ready spare at expiry resets
 recovery. Check the carrier's write edge in `preconnectclientExpireUnusedSpare()`
 so selection and the idle sweep count a withdrawal the same way. A queued
