@@ -185,43 +185,100 @@ Before clearing a queue's owner, account for any popped reservations and
 
 ### Bounded stream handoffs {#stream-handoffs}
 
-Keep new stream handoffs within 1 MiB of data plus bounded framing.
-For a whole item on a receiving cursor, `tunnelStreamItemFits(input)`
-in `ww/net/tunnel_stream.h` checks up to 1 MiB of logical length and
-2 MiB of buffer queue charge, inclusive. Use `inputTake()` for a fitting
-item or `streamTakeBytes()` for a bounded range. The protocol decides
-how to handle empty items and framing.
+Nodes use the [WW API header](../part5-tunnel-anatomy.mdx#flow-headers)
+for the helpers declared in `ww/net/tunnel_stream.h`. The allocation and
+copy paths live in `ww/net/tunnel_stream.c` and cursor operations in
+`ww/net/tunnel_input.c`.
+When [producing stream output](../part2-lines-and-callbacks.mdx#busy-input-admission),
+check two inclusive limits. The data allowance is `kTunnelPayloadHandoffBytes`
+(1 MiB). The buffer's [queue charge](./buffer-budgets.mdx#payload-length-versus-retained-allocation-charge)
+can reach `kTunnelStreamHandoffCharge` (2 MiB). Only submission decides
+whether the destination has room for the buffer, event and any copied
+[delivery grant](../part2-lines-and-callbacks.mdx#checked-payload).
+
+| Source | Which helper to use |
+| --- | --- |
+| Whole cursor item | `tunnelStreamItemFits(input)` checks both limits on the first item. The entire item, including earlier headers, becomes the next body. Use `inputTake()` when its current headroom and representation suffice. |
+| Body from one item | `streamTakeBody(input, header)` takes at most the first item, preserving an empty arrival. Pass the maximum ordinary header to add, or zero for an unframed body. A fitting item keeps its representation. |
+| Nonempty byte stream | With `streamAvailable(stream) > 0`, `streamTakeHandoff(stream)` takes up to 1 MiB across delivered segments with full onward padding. |
+| Owned buffer | `tunnelStreamNeedsSplit(buf)` checks length alone, allowing a prefix in the original left padding. `tunnelStreamBufferFits(buf)` also checks the charge. |
+
+Both cursor takes leave the suffix in WW. Stop on `NULL` because WW has
+failed the line. Use `streamTakeBytes()` with an explicit length when
+credit or a frame boundary limits the next piece. The protocol decides
+how to handle empty items. Keep datagrams and packets whole.
+
+For ordinary and splice storage, `tunnelStreamPrefixBytes(buf)` returns
+the positive difference between initial and current
+[headroom](../part3-buffers-and-padding.mdx#choosing-the-right-buffer-quantity),
+or zero. For example, a 1 MiB body with 32 bytes prepended by
+`sbufShiftLeft()` can travel in one owned buffer. A header at the normal
+data start and a trailer both count against the data allowance. Unused
+padding and space recovered by reading bytes give no extra allowance.
+Recheck after replacing storage. A copy can put the same bytes at the
+normal data start. Apply each protocol's frame limit independently.
+[Mux](../protocols/mux.mdx#batch-publication) counts an incoming prefix
+as part of the Data body.
+
+**Sizing ordinary output.** For a body of up to 1 MiB,
+`tunnelStreamBuffer(pool, body, padding)` uses [best-fit storage](./buffer-pools.mdx#best-fit)
+or an exact allocation if the selected tier would exceed the charge
+limit.
+
+**Framing an owned body.** `tunnelStreamCanFrame(buf, header, trailer)`
+checks physical space, queue charge and the length after framing.
+Existing prefixes, new header bytes written into space recovered by a
+read and the entire trailer count toward the data allowance. A trailer
+requires ordinary storage. For example, after consuming one byte beyond
+the original padding, an eight-byte prepend without a trailer can
+accompany at most 1,048,575 body bytes in place.
+
+For a body of at most 1 MiB, `tunnelStreamEnsureHeadroom(pool, body, header)`
+keeps a fitting wrapper or moves the body to suitable storage. A private
+pipe can survive this step. Only the returned buffer remains owned.
+Check the node's declared allowance, then prepend and fill the header.
+
+**Combining a header and body in ordinary storage.** For an
+[opening request](../protocols/proxy-startup.mdx#client-first-payload-requests),
+pass the largest possible header to `streamTakeBody()`.
+`tunnelStreamBodyLimit()` allows a full body when the header can use
+reserved padding, including on a fresh ordinary range. Otherwise it
+subtracts the header allowance from 1 MiB. This leaves room for an
+inline header when copying a splice body or using recovered headroom.
+
+Pass the **actual** nonzero header length to
+`tunnelPrependStreamHeader(t, line, body, header)`, within the node's
+[advertised allowance](../part3-buffers-and-padding.mdx#the-padding-contract-required_padding_left).
+Pass `NULL` for header-only output. A whole bounded datagram can also
+serve as the body. An empty datagram still needs its own framing.
+
+The helper takes ownership on every result. It checks headroom and
+charge for reuse or copies the body in order with full onward padding.
+On success fill every exposed header byte in the returned ordinary
+buffer before sending. A refused replacement returns `NULL`. Apply
+the protocol's failure policy without recycling the source again.
 
 A writer with separately owned output can use these helpers after checking
 [writer permission](../part2-lines-and-callbacks.mdx#producer-and-writer-turns)
 and any [protocol notifications](../part2-lines-and-callbacks.mdx#waiting-for-feedback).
 While waiting, leave the original buffer or queue head in place.
-Use the destination line for its buffer pool. The helpers transfer the
-returned piece to the caller. Their size bound is independent of the
-current queue occupancy. Only submission decides admission.
+Use the destination line for its buffer pool. The caller owns the returned piece.
 
 - `tunnelTakeStreamPiece(line, &source)` returns the original buffer and
-  clears `source` when the whole item fits. Both ordinary and splice buffers
-  can carry 1 MiB plus the bytes occupying the original left padding.
-  The [queue charge](./buffer-budgets.mdx#payload-length-versus-retained-allocation-charge)
-  must still fit within 2 MiB. Otherwise the helper takes up to 1 MiB
+  clears `source` when the whole buffer fits. Otherwise it takes up to 1 MiB
   into a padded buffer and leaves any suffix in `source`. This also
-  compacts a small body on an oversized allocation.
+  compacts a small body on an oversized allocation. See the one-byte
+  payload on 32 MiB of storage in `testRetention()` in
+  `tests/unittests/tunnels/speedlimit/speedlimit_splice_test.c`.
+- `tunnelTakeStreamPieceWithHeader(line, &source, header)` applies the
+  same ordinary header allowance as `streamTakeBody()` when framing a
+  [detached upload](../protocols/paired-streams.mdx#halfduplex-client).
 - `tunnelPopStreamPiece(line, queue)` takes from a nonempty
   BufferQueue. It pops before consuming and returns any suffix to the front.
   The released slot and charge suffice because the original buffer can only
   shrink. A separate active reservation remains its owner's responsibility.
 
-For example, prepending 32 bytes to a 1 MiB body with `sbufShiftLeft()`
-can keep the same allocation through the handoff. `tunnelStreamNeedsSplit()`
-allows only the positive difference between initial and current
-[headroom](../part3-buffers-and-padding.mdx#choosing-the-right-buffer-quantity).
-Unused padding and space recovered by reading bytes give no extra allowance.
-A header written at the normal data start counts toward the 1 MiB limit,
-as does a trailer. The helper uses buffer layout alone. Each protocol
-still applies its own frame limits.
-
-Keep datagrams whole. See [paired-stream replay](../protocols/paired-streams.mdx#paired-replay)
+See [paired-stream replay](../protocols/paired-streams.mdx#paired-replay)
 for bounded handoffs that survive their original source.
 
 ### ContextQueue payloads {#context-queue}
