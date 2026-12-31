@@ -257,7 +257,8 @@ effect. WW invokes the handler on a protected turn with a fresh view and
 the same cursor. If a timer requests a resume in the same batch that
 makes a writer retry ready, WW runs the writer hook first. Its resume
 request joins the pending one. Otherwise the handler would encounter
-the still-pending writer and immediately block again.
+the still-pending writer and immediately block again. A writer that
+remains parked leaves an independent input wake eligible.
 The retry has no delivery record or grant. Recheck
 permission before advancing. For a bounded parser with runnable work
 left, call `tunnelYieldInput(self, line, up)` inside Payload and return
@@ -266,12 +267,13 @@ left, call `tunnelYieldInput(self, line, up)` inside Payload and return
 `tunnelInput(self, line, up)` borrows that direction's delivered input
 during a protected callback on this slot. This includes Finish and
 authorized drain turns. Never save a view or pointer into it past the
-call. Between calls on the owner worker, `tunnelInputHasItem()` and
-`tunnelInputBytes()` report the current position. A zero byte count
-alone cannot establish that the last item has been handled.
+call. On the owner worker, `tunnelInputHasItem()` and `tunnelInputBytes()`
+report the current position between calls and follow the open cursor
+during a nested forward. They exclude arrivals still in the queue. An
+empty datagram can be present at a byte count of zero.
 
-See `caseSharedCursor()`, `caseRecordInput()`, `caseConcurrentWakes()`
-and `caseEmptyFinish()` in
+See `caseSharedCursor()`, `caseNestedWatermarks()`, `caseRecordInput()`,
+`caseConcurrentWakes()` and `caseEmptyFinish()` in
 `tests/unittests/net/tunnel_dispatch_input.h`.
 
 ### Dispatch through helpers {#dispatch-through-helpers}
@@ -390,6 +392,11 @@ edge, including private predecessors and merges. It checks the receiver
 against every active frame on that line before taking the empty-queue fast
 path. Two instances with identical handlers or zero-sized state have
 different slots. A transparent default still occupies its slot.
+
+Just before a new normal Payload enters, the receiver is idle. Its slot
+holds all unread bytes from earlier deliveries. In `deliver()`, WW checks
+the sum of that count and the incoming length for overflow before
+transferring any queue charge or committing a [delivery grant](#checked-payload).
 
 Submit [permitted events](#the-six-flow-callbacks) in protocol order.
 For an eligible event the following rules apply in priority order.
@@ -716,10 +723,14 @@ all output went inline. A bounded private writer with more ready work
 can use `tunnelYieldWriter(t, line, d)`. Each yield selects its role's
 readiness rule and returns Waiting or Stopped.
 
-**A retry stays pending while parked or ready to enter.** A request
-that fails [admission or the deadline check](#deadline-admission) returns
-Stopped. For an admitted request on the same slot, line and direction,
-WW checks the pending role before testing fresh readiness.
+**A retry stays pending while parked or ready to enter.** Each directional
+input records its retry as `kRetryNone`, `kRetryProducer` or `kRetryWriter`.
+The producer's [capacity hold](#busy-input-admission), the writer's
+[drain permission](#deferred-completion) and the TCP listener's
+[late EOF watch](./protocols/adapters.mdx#transport-pressure) are separate
+conditions. A request that fails [admission or the deadline check](#deadline-admission)
+returns Stopped. For an admitted request on the same slot, line and
+direction, WW checks the pending role before testing fresh readiness.
 
 | Request while a retry is pending | Result |
 | --- | --- |
@@ -728,8 +739,8 @@ WW checks the pending role before testing fresh readiness.
 | Check or yield for the other role, including `tunnelWriteDrain()` for a producer | Stopped. WW calls `tunnelFailLine()` even if the request could proceed immediately. Abort cancels the retry and cleans up the affected line in every build. |
 
 WW rechecks the conditions before entry and parks the retry again
-after a reblock or refill. It unlinks the retry **before** calling
-the directional retry and keeps the line reference through return.
+after a reblock or refill. It clears the role **before** invoking
+the directional hook and keeps the line reference through return.
 The owner can arm another retry during the callback. That retry survives
 the callback's return.
 
@@ -2219,12 +2230,21 @@ runs in time.
 **Deferring completion.** A normal Finish handler submits required final
 output toward the surviving side and returns. When private work still
 needs credit, a write, a timer or another writer turn, call
-`tunnelDeferFinish(t, line)` before returning. Keep the slot attached
+`tunnelDeferFinish(t, line)` once before returning. Keep the slot attached
 and complete once with `tunnelCompleteFinish(t, line)` when the obligation
 has moved or finished. Treat completion as the last action. Neither form
 forwards Finish manually, initiates local close again or runs its own
 destructor. A one-sided initiator uses `tunnelCloseSide(t, line, upstream)`
 to finish just the named side, retaining a bounded drain toward the other.
+
+The current normal frame's event kind identifies the Finish handler.
+The [slot phase](#normal-line-slots) records whether the drain is deferred.
+For example, the handler can defer, submit its final bytes and call
+`tunnelCompleteFinish()` in one turn. WW closes any open cursors before
+completing the handoff on return, subject to the [Init dependency](#receiver-state-and-yielding).
+A second deferral in that handler is a programmer error, even after
+completion. [Packet Finish](./part4-packet-tunnels.mdx#runtime-finish-on-a-packet-line)
+has its own rules. See `caseBlockedReplay()` in `tunnel_dispatch_buffering.h`.
 
 The deferred slot can still handle input from the open side. Its
 [managed release](#release-and-admission) can run as drain work on
@@ -2288,8 +2308,8 @@ to flush output toward D. If D closes too, sealing the second edge
 immediately cancels C's drain retries, notifications and external tokens.
 Waiting until cleanup could let a ready notification run first after a
 [worker yield](#callback-boundary). If both Finish records are parked,
-C stays active for earlier input. Its ordinary notifications remain
-independent of the canceled drain.
+C stays active for earlier input. Its ordinary retries and notifications
+remain independent of the canceled drain.
 
 Keep earlier eligible input in order and clean up once. A missing neighbor
 at an endpoint does not count as a second closed edge. That endpoint can
@@ -2325,15 +2345,22 @@ and `caseFinishObservation()` in `tunnel_dispatch_closing.h`.
 **Deadline.** First acceptance of close fixes one absolute monotonic
 deadline for the entire normal line. The effective
 [instance timeout](../01-getting-started/tutorial-part1.mdx#line-close-timeout-ms)
-is resolved at startup. A worker lazily creates one closing table.
-One item holds the line through parked Finish, creator retirement and
-subsequent hops. Traffic, pressure release and later Finish do not extend
-it. At or after expiry, fresh admission checks and the idle sweep both
-lead to Abort. Registration refusal also aborts. Disarm before releasing
+is resolved at startup. A worker lazily creates one [local idle table](./runtime/idle-tables.mdx#deadline-clock)
+for closing lines. Its item stores the deadline and holds the line through
+parked Finish, creator retirement and subsequent hops. Traffic, pressure
+release and later Finish do not extend it. At or after expiry, fresh
+admission checks and the idle sweep both lead to Abort. Registration
+refusal also aborts. Disarm before releasing
 the last participant and lifetime hold. Worker shutdown drains the table
 immediately. A pending deadline alone creates no runnable work. Keep
 timeouts for independent operations such as a DNS lookup, a dial or a
 detached socket flush.
+
+Use `lineHasCloseDeadline(line)` on the owner worker to check whether
+the deadline is registered. For example, [ReverseServer](./protocols/paired-streams.mdx#reverse-activation-and-pairing)
+can recognize a closing user while Finish is still crossing a relay.
+The query reads no clock and grants no permission to start work. A
+registered deadline can already have elapsed.
 
 **Check the deadline when work starts or resumes.** A bounded operation
 admitted before expiry can finish its local work. At `now >= deadline`,
