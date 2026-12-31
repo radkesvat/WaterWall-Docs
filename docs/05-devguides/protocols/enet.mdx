@@ -35,8 +35,8 @@ source edge sealed before dispatch. See `caseRepeatedEst` in `enet_pair_test.c`.
 
 Every attached slot keeps one reference to the session. A refused
 attachment leaves the client responsible for closing the empty creator
-slot. After publication, application Finish detaches the application
-and releases any carrier read hold so acknowledgements can arrive.
+slot. After publication, application Finish detaches the application.
+Carrier reads stay open for acknowledgements throughout the send drain.
 The slot retains its reference through the final native call. WW
 releases it in the registered cleanup after Finish or on Abort.
 The session retains its independent carrier and original close deadline
@@ -77,14 +77,13 @@ The association [translates pressure between lines](../part2-lines-and-callbacks
 The client reads upstream carrier pressure and the server reads
 downstream carrier pressure with `sessionCarrierPaused()`. Sample the
 carrier before submitting service Init so the new producer inherits an
-existing hold. Combine this level with the native send limit. Independently
-apply the application reader's level to the carrier's read direction.
+existing hold. Combine this level with the native send limit.
 
 `sessionOutputLevel()` in `tunnels/Internals/session_output.h` requests a
-one-shot `tunnelNotifyPressure()` for each live output. In
+one-shot `tunnelNotifyPressure()` for the carrier write direction. In
 `endpointProgress()`, recheck the association and sample the level
 again. A closed output cannot arm another notification. A short hold can end between checks.
-Release either producer only after the previous Payload in its direction
+Release the stream producer only after the previous Payload in its direction
 has left the dispatcher and
 [feedback on both lines](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
 has settled. Recheck both send edges, local pressure and the other
@@ -94,17 +93,14 @@ worker quiescence cancel these waits. See `caseSendThreshold`,
 `caseCarrierResumeRevoked`, `caseParkedCarrier` and `caseParkedService`
 in `enet_pair_test.c`.
 
-An application Finish can wait behind a write blocked on native pressure.
-Its earlier pressure withdrawal must let ACKs reach the open carrier
-through `sessionCanResumeCarrier()`, even with a
-[parked adapter write](../reference/protocol-buffers.mdx#session-reader-departure).
-Keep the application slot until WW delivers the write and Finish.
-An ENet reply can precede the ACKs.
-`sessionOutputCheck()` distinguishes temporary pressure from a
-[sealed application edge](../part2-lines-and-callbacks.mdx#managed-close).
-In the sealed case, `sessionFlushInbound()` recycles the staged replies so
-the driver can consume the next datagram. The carrier still needs normal
-output admission.
+Follow the [reliable UDP progress rule](../part2-lines-and-callbacks.mdx#reliable-udp-progress).
+Keep carrier reads open. `sessionReaderOutputCheck()` checks the reader before each
+stream handoff, including the first. Keep pending replies in the session.
+Use `sessionReaderOutputReady()` to resume on pressure changes, delivery
+or [reader departure](../reference/protocol-buffers.mdx#session-reader-departure).
+On departure, `sessionFlushInbound()` discards obsolete private replies.
+Keep the application slot until WW delivers any final write and Finish.
+See `caseLiveReaderPause` and `caseFinishWithPausedReader` in the pair fixture.
 
 While the write and Finish wait, the service timer can wake before the
 [closing deadline sweep](../part2-lines-and-callbacks.mdx#deadline-admission).
@@ -121,16 +117,26 @@ payload allocation, `ENetPacket`, `ENetIncomingCommand` and fragment bitmap in
 `totalWaitingData`. Empty messages still consume this budget. Admission charges
 once after successful allocation; delivery and discard release the same charge.
 Queue moves and subsequent fragments do not charge again. The count excludes
-allocator overhead, other protocol allocations and packets delivered to the
-application; it is not a process-memory measurement.
+allocator overhead, other protocol allocations and packets delivered to
+the WaterWall session.
 
 `EnetCommon` sets the ordinary admission threshold from `receive-buffer-limit`
 and caps packet payloads at half that value. For a datagram carrying the next
 missing reliable command, the driver temporarily doubles the threshold to
-reserve recovery room. ENet checks the current charge before admission, so one
-accepted packet can cross the active threshold by its payload and bookkeeping.
-Keep this native allocation accounting separate from session buffer/work budgets:
-consuming an input datagram does not release native messages still queued in ENet.
+reserve recovery room. Before decoding each datagram, `enetDriverInput()`
+subtracts the full queue charge of the stream buffers waiting in the
+session, down to zero. ENet still checks the current native charge before
+admission. One accepted message can cross the threshold. Decoding can
+also replace native packets with larger padded pool buffers. Count each
+such allocation in `inbound_charge` until handoff or discard.
+
+At capacity, skip new reliable messages and new fragment assemblies
+without ACKing them. Already admitted fragments can still complete.
+During local disconnect, refuse new fragment assemblies the same way.
+In both cases, keep parsing later ACKs and controls in the same datagram.
+The sender retries refused data and its unanswered-command timeout still
+applies. See `ww/vendor/enet/protocol.c`, `testReceiveLimitPreservesFollowingAck`
+in `enet_driver_test.c` and `testStagedReceiveLimit` in `enet_session_test.c`.
 
 Recovery of a missing command can release many ordered messages together.
 `sessionStreamSink()` appends a complete message when it fits in the last
@@ -138,12 +144,11 @@ ordinary stream buffer staged by the same driver call. Preserve left padding
 and keep carrier datagrams separate. `Internals/session_output.h` checks the
 destination before each handoff. A parked handoff retains the suffix in
 the session. After 64 handoffs in a drive, schedule another owner turn.
-Keep staged records until the application releases its hold or closes. Finish the batch
-before admitting another datagram to the decoder. The datagram output
-limit includes any earlier staged packets.
+The driver continues processing datagrams during this wait. The datagram
+output limit includes any earlier staged packets.
 
-A session charges input retained before startup, during a native callback
-or behind an earlier receive batch against a FIFO budget of 2 MiB in
+A session charges input retained before startup or during a callback
+against a separate FIFO budget of 2 MiB in
 payload and 8 MiB in buffer allocation charge.
 An immediately consumable application write goes directly through ordinary
 send admission. The driver refuses a new write if its own outstanding bytes
@@ -154,11 +159,13 @@ for the full configured rate range.
 
 ### Carrier Finish with admitted datagrams {#carrier-finish}
 
-When a reader blocks, WW can hold `A`, ENet can have decoded `B`, and
-the session's work queue can contain the datagram for `C`. On ordinary
-carrier Finish use the [receive drain](../reference/protocol-buffers.mdx#carrier-receive-drain)
-to deliver all three in order. Closing after the staged batch alone
-would report a clean end after `AB`.
+When a reader blocks, WW can hold one write while several decoded
+buffers wait in the session. On ordinary carrier Finish use the
+[receive drain](../reference/protocol-buffers.mdx#carrier-receive-drain)
+to deliver them in order. A peer can also disconnect once its reliable
+commands are acknowledged. If decoded bytes still await a live reader,
+`sessionFlush()` stops native service and calls `tunnelCloseAfterInput()`
+on the carrier. Its Finish then uses the same drain and WW close deadline.
 
 `enetSessionCarrierFinish()` stops the timer and outbound traffic.
 `enetSessionTakeReceived()` hands off the staged batch before giving

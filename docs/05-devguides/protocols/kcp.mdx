@@ -72,25 +72,26 @@ Init never reached its neighbor. See `KcpClient/common/line_state.c` and
 
 ### Pressure and ACK timing {#ack-timing}
 
-An application reader can hold its carrier's reads. Each server
-service contributes at most one hold to the shared carrier count.
-`checkService()` samples the live service's upstream consumer level and
-requests a pressure notification. After delivery settles,
-`sessionRecheckReads()` checks the current level again before
-`sessionProgress()` removes that service's share. Only the last release reopens carrier reads.
-On detachment, set the closing state
-and clear the application link before releasing its hold. A last hold
-release allows a live carrier under normal dispatch to receive
-ACKs during drain. Session-local terminal retirement also clears its hold when
-the shared carrier survives. Before the endpoint receives Finish, withdrawal
-of an application read hold can also let ACKs through so blocked writes
-ahead of that Finish can drain. A
-[parked adapter write](../reference/protocol-buffers.mdx#session-reader-departure)
-must survive that release. Respect other services' holds in both cases.
-Carrier loss and worker shutdown abort the drain.
-The carrier's advisory hold still permits protocol updates, acknowledgements,
-retransmissions, due pings and ready wire output. A parked handoff on the
-actual destination keeps the rest of the batch in the session.
+Follow the [reliable UDP progress rule](../part2-lines-and-callbacks.mdx#reliable-udp-progress).
+Keep carrier input open when either reader pauses.
+[UDP ingress](https://github.com/radkesvat/WaterWall/blob/main/ww/net/udp_ingress.h)
+discards datagrams on a paused association before KCP can identify the
+session. This also affects sibling sessions on a shared carrier.
+
+Check every DATA record, including the first in a datagram. On reader
+pressure, leave the record in KCP and advertise zero space for that
+session. A pending WW handoff or a yield alone does not close the window.
+Keep processing wire input, including recovered FEC packets, reverse ACKs,
+retransmissions and due updates. The [receive allowance](#receive-storage)
+bounds segments that arrive in flight. Once the reader drains the backlog,
+flush the new window promptly. An older batch of wire output still goes
+first. See `caseSharedCarrierSlowService` in `session_fixture.c` and the
+loopback cases `kcp_shared_peer_probe` and `kcp_block_echo_probe`.
+
+A PING occupies a PUSH slot. When the peer advertises zero, send a window
+probe instead at the keepalive deadline and answer incoming probes promptly.
+This lets two paused readers exchange control traffic even if the native
+probe backoff exceeds the idle timeout. See `caseBothReadersPaused`.
 
 A ready, open session wakes for the earliest pending KCP work, eligible ping
 or receive-idle expiry. Keep periodic updates while there are queued or outstanding
@@ -135,6 +136,14 @@ Only KCP acknowledgment of that CLOSE confirms local sending; a flush, empty
 queue before CLOSE, deadline, transport failure or shutdown does not.
 
 A received CLOSE fixes the deadline before the driver publishes its ACK.
+In `ikcp.c`, keep a one-byte CLOSE in the reorder buffer until the earlier
+records leave KCP. Duplicates must wait there too. Advancing `rcv_nxt`
+early would acknowledge CLOSE through the cumulative ACK on an unrelated
+outgoing packet. At a fragment boundary the same byte can be part of DATA.
+Check the previous fragment count before deferring it. The serialized
+driver processes the newly promoted CLOSE before the next flush.
+See `caseCloseBehindHeldData` and `caseFragmentAndAckLimit`.
+
 If the application is open, detach it, cancel writes still waiting to enter
 KCP and close it once after earlier inbound deliveries. Bytes already accepted
 by KCP keep their bounded drain. If the application has already sealed its
@@ -171,8 +180,8 @@ bytes remain. Check the WW input at the KCP slot. In
 the unsent and unacknowledged KCP segments. Each local DATA record fits
 one segment and includes a flag and at least one payload byte. A one-byte
 PING can remain outstanding without affecting delivery. The sender waits
-for DATA acknowledgments before sending CLOSE, and a pending receive
-holds the ACK flush. An empty receive queue alone cannot establish EOF.
+for DATA acknowledgments before sending CLOSE. Only the
+[ordered CLOSE](#close-deadline) establishes the end of the stream.
 
 Abort an attached application on missing CLOSE, lost outgoing DATA or
 forced carrier Abort. The server records each service's outcome before
@@ -208,14 +217,16 @@ and membership. `Internals/session_output.h` waits for delivery and feedback
 before the next handoff in that direction. After 64 handoffs the owner
 schedules another turn. If recovering a gap exposes many stream records,
 leave the suffix in KCP while a live reader is paused or a record waits in
-dispatch. It may contain an ordered CLOSE. Hold the ACK flush until that
-record can be processed. Keep the idle, negotiation and close deadlines
-armed during waits. A due update cannot drain a parked output batch.
+dispatch. In `sessionReaderOutputCheck()`, watch for pressure changes and
+reader departure as well as an outstanding delivery. Recheck on each wake,
+since the preceding handoff can itself pause the reader. These waits leave
+the wire driver running. Keep idle, negotiation and close deadlines armed.
+A due update cannot drain a parked output batch.
 
 A reader can [close its edge](../part2-lines-and-callbacks.mdx#managed-close)
 while its final write still waits for KCP send credit. Finish queues behind
-that write. Waiting for the reader would also block the incoming ACKs that
-release the write. When `sessionOutputCheck()` returns `kSessionOutputDiscard`,
+that write. Preserve any [earlier adapter write](../reference/protocol-buffers.mdx#session-reader-departure).
+When `sessionReaderOutputCheck()` returns `kSessionOutputDiscard`,
 `receiveRecords()` consumes and validates each obsolete DATA record in order
 and recycles it locally. Keep processing PING, CLOSE and ACKs. Malformed
 records still fail the session. See `caseReplyBehindFinish` and
@@ -298,6 +309,45 @@ KCP's 128-segment receive minimum. The minimum lets a fragmented message fit.
 The 16-bit KCP receive-window field advertises available receive segments up to
 65,535. Larger local receive capacities remain in effect. A full queue
 advertises zero and reports newly available space when the receiver drains it.
+
+### Receive storage {#receive-storage}
+
+Charge each unique PUSH before copying or acknowledging it. The allocation
+is `sizeof(struct IKCPSEG) + len`. `ikcp_input()` applies the peer's window
+and cumulative ACK before `ikcp_receive_push()` decides whether to store
+new data. On refusal, skip only that PUSH, withhold its ACK and continue
+parsing the packet. A retry of accepted DATA needs no second allocation.
+A full byte allowance or receive queue advertises zero. Keep room for a
+missing in-order segment even when the reorder buffer is full.
+
+Each worker tracks its own sessions. Let Q be bytes in the contiguous
+`rcv_queue` and O bytes in the out-of-order `rcv_buf`. The amount charged
+against the shared allowance is
+
+```text
+extra = O + max(0, Q - 256 KiB)
+```
+
+- Limit extra to 3.75 MiB per session and its sum to 48 MiB per server
+  carrier. This bounds receive segments at 4 MiB per session and 64 MiB
+  across 64 sessions. No memory is preallocated for these allowances.
+- The private 256 KiB fits a [large record](../reference/buffer-pools.mdx#payload-capacities)
+  and all its fragment headers. A missing head can therefore complete
+  even if other sessions have filled the shared budget. An incomplete
+  head that already exceeds the receive buffer or fills its entire
+  segment window cannot complete. Fail that session.
+- Promotion from O to Q can return credit. Consumption and terminal
+  retirement release the remaining storage. Drop receive queues before
+  removing the session from the carrier count, since a service slot can
+  keep the engine alive after removal.
+
+ACK storage is separate. Even duplicates can request ACKs while an
+earlier output batch is parked. Cap the selective ACK list at 65,536
+pairs (512 KiB per session). At capacity, request a flush and use a
+window update to carry the cumulative ACK. Peers can retry missing ACKs.
+The input queue, send queue, FEC and encoded output have independent
+storage rules. See `caseReceiveBytes`, `caseSharedReceiveBytes` and
+`caseFragmentAndAckLimit` in `session_fixture.c`.
 
 ### Application input and FEC retention {#fec-retention}
 

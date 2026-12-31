@@ -22,8 +22,9 @@ separates context lifetime, input, flow and timers. The shared session maps the
 client's borrowed application to its owned carrier, or the server's borrowed
 carrier to its owned service. An active driver and each
 published slot keep the independent context alive. Node callbacks preserve
-their explicit direction for Init and Finish. The context maps consumer
-pressure between the two lines.
+their explicit direction for Init and Finish. Carrier output pressure holds
+the application producer. A slow application reader uses
+[QUIC stream credit](#receive-credit) while the carrier continues to admit packets.
 
 ## Client trust and verification {#client-trust}
 
@@ -84,8 +85,7 @@ can reach a receiver inline. [Reversals and other-line calls](../part2-lines-and
 from a running handler wait for the outer return. Submit Est once
 and return. Before releasing a live producer, wait for the outstanding Payload
 in the affected direction and feedback on both lines. Resulting input
-and Finish run their own handlers. A [departed reader](#peer-fin)
-can release carrier reads earlier.
+and Finish run their own handlers.
 
 At entry to `quicPump()`, `sessionAdmitDrive()` checks the carrier and
 any attached application. An alarm can wake the pump at the
@@ -98,13 +98,11 @@ destination link before each handoff. See `testLinkedAlarmExpiry` in
 Read `tunnelConsumerPaused()` on the carrier at promotion and when
 [combining pressure](../part2-lines-and-callbacks.mdx#flow-control-roles-and-admission)
 with the local application hold. Carrier data travels upstream on the
-client and downstream on the server. The opposite read hold has its own
-release and reader departure watch. In `context.c`, `quicCarrierPaused()`
-and `checkApplication()` use `sessionOutputLevel()` to sample the current
-level and request a one-shot notification on change.
-`quicProtocolProgress()` checks the association and rechecks both lines
-before releasing either producer. Cancel both watches on detach and
-never rearm on a closed output. Due loss/ACK alarms and ready FIFO output continue
+client and downstream on the server. In `context.c`, `quicCarrierPaused()`
+uses `sessionOutputLevel()` to sample the current level and request a
+one-shot notification on change. In `quicProtocolProgress()`, recheck the
+association and both lines before releasing the application producer.
+Cancel pending notifications on detach. Due loss and ACK alarms continue
 during a carrier hold. Block application input and pause its
 producer when any byte count, entry count or charge exceeds three quarters
 of its limit. The allocation limit is twice the configured byte budget.
@@ -120,9 +118,6 @@ local reason. Release the producer only if the carrier is also clear.
 A carrier hold can be visible before its scheduled notification runs.
 Detaching either side cancels the pending release. See
 `testCarrierPauseWithAck` and `testParkedCarrier` in `quic_node_test.c`.
-
-A hold observed by a UDP adapter can stop ACK ingress. Finite pauses
-recover when deadlines permit, while prolonged pauses can close the association.
 
 ### Peer FIN and application Finish {#peer-fin}
 
@@ -142,42 +137,39 @@ including on Abort. See `quicRetire()` and `quicSlotDestroy()` in `Internals/Qui
 `testBackloggedStartup` and `testNestedFinalReply` in `quic_node_test.c`.
 
 A peer stream FIN can precede the ACKs needed to admit a final write.
-On an open application path, let service Init and earlier plaintext
-handoffs settle before consuming FIN. Either callback can produce a
-reply. Temporary pressure preserves that order. Peer FIN then releases
-any remaining carrier read hold. Keep the application attached
-without restarting its producer until its accepted writes
-reach QUIC.
+Wait for service Init and earlier plaintext handoffs before delivering
+FIN to a live reader. Either callback can produce a reply. Continue
+feeding the carrier while waiting. After peer FIN, keep the application
+attached without restarting its producer until accepted writes reach QUIC.
 
 **A reader can leave while an earlier reply is still queued.** For
 example, a TCP adapter can accept `R`, then report [read EOF](./adapters.mdx#tcp-dispatch)
-while its writer is blocked. WW still owes that adapter `R`. If QUIC
-waits for it before consuming peer FIN, the pump also stops feeding
-the ACKs that would release the last upload. A pending carrier read release
-can block the same ACKs even without FIN.
+while its writer is blocked. WW still owes that adapter `R`.
 
-While waiting for application delivery or holding carrier reads for the
-application, `quicUpdateReaderWait()` registers a single
-[reader departure notification](../part2-lines-and-callbacks.mdx#departed-reader).
-Check downstream for QuicClient and upstream for QuicServer. This sees
-through transparent relays such as TcpConnector's resolved DNS slot and
-stops at a protocol that can still use the bytes.
+In `flow.c`, `waitReader()` registers a
+[reader departure notification](../part2-lines-and-callbacks.mdx#departed-reader)
+alongside any application pressure or delivery wait. Check downstream
+for QuicClient and upstream for QuicServer. This sees through transparent
+relays such as TcpConnector's resolved DNS slot and stops at a protocol
+that can still use the bytes.
 
-On departure, release the read hold once and cancel the wait for the
-application handoff. Preserve any carrier handoff and all bytes already
-submitted to WW. Consume obsolete plaintext and peer FIN in engine order,
-including when EOF preceded FIN. Keep feeding carrier ACKs and let the
-ordered local Finish detach the application. Neither reader departure
-nor progress extends the deadline. See `parkedReply()` and
-`testFinishBehindSendGate()` in `quic_node_test.c` for both roles.
+On departure, preserve any carrier handoff and all bytes already submitted
+to WW. Consume obsolete plaintext and peer FIN in stream order, including
+when EOF preceded FIN. Keep feeding carrier ACKs and let the ordered local
+Finish detach the application. Neither reader departure nor progress
+extends the deadline. See `parkedReply()` and `testFinishBehindSendGate()`
+in `quic_node_test.c` for both roles.
 
 The carrier slot still owns its association. A reply or carrier Finish
 triggered by a producer retry runs after the submitting flow or loop callback.
 
 `close-drain-timeout-ms` defaults to 30,000 and accepts integer values
 1–86,400,000. While the carrier is active, the first local application
-Finish submission or peer FIN fixes the local delivery deadline. Subtract any time already spent in WW when
-translating the remaining allowance to the engine's steady clock. If the
+Finish submission or complete peer FIN fixes the local delivery deadline.
+The peer's FIN counts once QUICHE has received every byte up to the final
+offset, even if the application has yet to consume them. Subtract any time
+already spent in WW when translating the remaining allowance to the
+engine's steady clock. If the
 peer FIN arrived first at the engine, an earlier application Finish
 submission can shorten the deadline when its callback runs. Progress, retries
 and duplicate FIN never extend it. Handshake/idle deadlines, carrier loss and process
@@ -192,11 +184,18 @@ reopening the application; repeated input cannot extend its deadline. Expired
 unconfirmed delivery is logged and retired. Reset or other protocol failure
 aborts the association.
 
+The local engine sends stream FIN only after detaching the application.
+If a peer sends CONNECTION_CLOSE with the application still attached,
+QUICHE closes stream 0 and drops unread data before calling
+`OnSessionClosed()`. In `quicAdvanceClose()`, abort the live application
+and retain the engine's bounded protocol drain. See
+`TestPrematurePeerClose` in `quic_engine_test.cc`.
+
 ### Receiving carrier Finish {#carrier-finish}
 
 An ordinary carrier Finish reaches QuicClient downstream or QuicServer
-upstream. It means the transport has ended. Only the peer's stream FIN
-can establish that QUIC has read through the final stream offset.
+upstream. It means the transport has ended. A complete stream requires
+both the peer's FIN and every preceding byte.
 
 For example, the dispatcher can hold `A` at a blocked TCP writer while
 QUIC has decoded `BC` and still has the packets for `DE` and FIN in its
@@ -211,8 +210,15 @@ before processing those packets would also reject a complete reply.
    the pump work limit. Skip wire events and never start a service or
    send a reciprocal FIN during this drain. Before releasing decoded
    bytes, require a healthy engine and `ww_quic_engine_peer_finished()`.
-   A FIN packet that arrived across a gap cannot satisfy that check.
-3. When a previous handoff is pending, request a
+   QUICHE reports `all_data_received` even with unread bytes, but a FIN
+   across a gap cannot satisfy that check. `ww_quic_engine_unread()`
+   measures the span through the highest received data offset. A standalone
+   FIN can reveal a missing suffix without advancing that offset. Even
+   when the span is zero, `ww_quic_engine_receive_pending()` treats a
+   received FIN with incomplete data as a gap. See `kTailOnlyGap`
+   in `quic_node_test.c`.
+3. If the application is paused, request a pressure notification. When
+   the application is ready but a previous handoff is still pending, request a
    [delivery notification](../part2-lines-and-callbacks.mdx#waiting-for-feedback)
    on the application. Its callback requests a turn with drain permission
    on the carrier. Recheck the reader and delivery on that turn. One checked
@@ -242,22 +248,23 @@ connection carries the datagrams. Startup validates the payload kinds declared
 on those sides. The application stream can be segmented at any callback
 boundary. See the [four working example chains](https://github.com/radkesvat/WaterWall/tree/main/tunnels/QuicClient/examples).
 
-QUICHE borrows input only for the duration of its call. Complete wire packets
-and decoded plaintext are staged in independently bounded owned events and
-delivered after the driver returns. WaterWall buffers use the line's pool and
-full chain padding. Both QUIC nodes advertise zero additional left padding
-and `kNodeFlagBlocksSplice`.
+QUICHE borrows each input datagram only for the duration of its call.
+Keep complete outbound packets, READY and CLOSED in the engine's bounded
+FIFO. Leave unread plaintext in QUICHE's [receive window](#receive-credit).
+WaterWall buffers use the line's pool and full chain padding. Both QUIC
+nodes advertise zero additional left padding and `kNodeFlagBlocksSplice`.
 
-During normal operation, leave the next event in the engine FIFO while
-its destination has an outstanding handoff or queued feedback.
-`waiting_on_line` identifies that destination. A delivery notification on
-the other line cannot release this event. The owner wakes on delivery
-or [application reader departure](#peer-fin). During [carrier Finish](#carrier-finish),
-the same field can identify the carrier whose drain turn must run next.
-The 256-step pump quota schedules another turn for runnable work. Continue
-servicing QUIC alarms during a wait. Once the engine closes, retire a
-blocked association even if the FIFO head precedes its CLOSED event.
-No further engine alarm can wake a closed engine.
+The owner pump drains wire and control events before peeking at the
+application stream. If the previous wire handoff is pending, keep the
+next packet queued until delivery settles. A waiting application handoff
+leaves the pump free to feed carrier packets and make opposite writes.
+Recheck the current level and delivery on the exact output line on each
+wake. During [carrier Finish](#carrier-finish), the application notification
+requests a drain turn on the carrier. The 256-step pump quota schedules
+another turn for runnable work. Continue servicing QUIC alarms during
+a wait. Once the engine closes, retire a blocked association even if
+the FIFO head precedes its CLOSED event. No further engine alarm can
+wake a closed engine.
 
 At [transport admission](../reference/protocol-buffers.mdx#reliable-admission),
 `quicSubmitApplication()` takes the complete write. Count it in the
@@ -298,6 +305,28 @@ global library flags or advertising extra connection options. The peer can
 choose its own sender independently. `TestRoundtrip` in `quic_engine_test.cc`
 checks both active controllers after data transfer.
 
+Follow the [reliable UDP progress rule](../part2-lines-and-callbacks.mdx#reliable-udp-progress).
+Keep carrier reads open and feed accepted datagrams to QUICHE even while
+the application is paused. ACKs and window updates in those packets can
+release an upload while a download is blocked.
+
+On the server, `ReadOpening()` in `quic_engine.cc` consumes just the
+client's opening byte. After readiness, `ww_quic_engine_peek()` borrows a
+contiguous region from QUICHE with `PeekNextReadableRegion()`. A
+peek never returns stream credit. Copy into the application buffer and
+call `ww_quic_engine_consume()` before any other engine mutation. Its
+`SkipBytes()` call returns credit and may produce a wire event.
+When the final bytes also consume FIN, expose PEER_FIN separately
+after them. A FIN with no payload can be consumed with `SkipBytes(0)`.
+
+While the application is paused or has a pending handoff, leave the
+bytes in QUICHE. The sender eventually exhausts that stream's credit.
+A pressure change, delivery or [reader departure](#peer-fin) wakes the
+pump even with no new network input. In `testSlowReader` the real peer
+fills one receive window while the reverse upload requires ACKs to
+reopen its gate. Both roles complete the upload before the reader
+resumes, then deliver the remaining bytes in order.
+
 The fixed stream and connection receive windows are 16 KiB–16 MiB, no greater
 than the configured receive/storage budget, with receive autotuning disabled.
 Both default to 4 MiB. A smaller byte budget requires an explicit window
@@ -315,12 +344,12 @@ separately caps self-issued active plus retiring IDs at ten and may also retain
 the original destination connection ID; the advertised limit does not describe
 total CID storage.
 Fixed descriptor rings require `(max-buffered-buffers + 1) * 24 <= max-buffered-bytes`.
-Send-ledger backing charges 16 bytes per configured entry. Wire backing charges
-`(max-buffered-buffers + 1) * 24` bytes and plaintext/control backing charges
-`(max-buffered-buffers + 2) * 24` bytes, including empty-ring reservations. The
-shared event ring therefore reserves `2 * max-buffered-buffers + 3` descriptors
-for the two payload backlogs and READY/PEER_FIN/CLOSED control events. PEER_FIN
-preserves decoded-byte order; it carries no application payload. Accepted send
+Send-ledger backing charges 16 bytes per configured entry. The event ring
+reserves `max-buffered-buffers + 2` descriptors even when empty. Charge
+the datagrams and CLOSED descriptor to the wire backlog for a total of
+`(max-buffered-buffers + 1) * 24` bytes. The READY descriptor costs
+24 bytes against the application output budget. Unread stream bytes and
+ordered FIN use QUICHE's receive state. Accepted send
 reservations remain owned by the session after its application line detaches,
 until acknowledged or discarded at deadline/abort. Allocate onward buffers from
 the exact surviving destination line's pool with that chain's full padding.
