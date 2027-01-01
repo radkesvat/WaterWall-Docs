@@ -72,8 +72,9 @@ builder. Never call another instance's topology hook. Visit order must have
 no effect on which paths are valid or where they lead. Keep the temporary
 `topology_t` inside the hook and propagate a failed declaration immediately.
 For an entry output such as `&rule->target_tunnel`, supply an initialized
-instance field. A pointer to a local variable would be invalid when
-`onDescribe` returns.
+field in the tunnel state. A local variable expires when `onDescribe`
+returns. Passing `&child.instance` could overwrite the parent's
+[owned child](#private-child-lifetime) with a different entry hop.
 
 The [chain limit](../doc1.mdx#the-runtime-model) includes all branches and
 helpers. The builder also checks aggregate padding and the complete line
@@ -199,13 +200,14 @@ Configured    TlsClient → TcpConnector
 Expanded      TlsClient → StreamFragmenter → DomainResolver → TcpConnector
 ```
 
-With a fragmenter configured, TlsClient registers this hook in its constructor.
+After [constructing the private fragmenter](#private-child-lifetime),
+TlsClient registers this hook in its constructor.
 
 ```c
 bool tlsclientTunnelDescribe(tunnel_t *t, topology_t *graph)
 {
     tlsclient_tstate_t *ts = tunnelGetState(t);
-    return topologyAfter(graph, t, ts->fragment_tunnel);
+    return topologyAfter(graph, t, ts->fragment_node.instance);
 }
 ```
 
@@ -406,9 +408,11 @@ Give an independent stream its own line.
 [Packet lines](../part4-packet-tunnels.mdx#packet-lines-are-shared-worker-state)
 use the physical topology and packet bypass.
 
-For example, the builder fills `tcp_entry` and `udp_entry` on the
-`TcpUdpConnector` instance. Its upstream Init narrows the transport offer
-and selects one entry for the line. `TcpUdpConnector` already uses
+For example, TcpUdpConnector owns the connectors in `tcp_node.instance`
+and `udp_node.instance`. Give the builder separate `tcp_entry` and
+`udp_entry` outputs because a branch can start at the connector's private
+DomainResolver. Upstream Init narrows the transport offer and selects one
+entry for the line. TcpUdpConnector already uses
 [default Payload forwarding](../part2-lines-and-callbacks.mdx#dispatch-through-helpers)
 in its active slot. Payload and pressure follow the selected entry even
 though `self->next` is null. There is no second per-line pointer to maintain.
@@ -445,22 +449,53 @@ hop, a refused or queued Init, a retired gap and 256 descending indices.
 
 ## Owning a private child {#private-child-lifetime}
 
-Keep private children out of the configured node map. `nodeConfigureChild()`
-adopts the template type string, allocates the child's name and borrows
-the settings. Duplicate the type first when using a registry template.
-Leave the child descriptor's `next` and `hash_next` empty. Declare its
-placement in `onDescribe`. On rollback or normal destruction, call
-`tunnelOwnedChildDestroy()` before releasing copied settings and clearing
-descriptor strings with `nodeClearChild()`. The latter accepts zeroed and
-partially configured descriptors.
+Embed a zeroed `node_t` in the parent and keep it at a stable address.
+Keep the child out of the configured node map. Use `child.instance` as the
+sole owning pointer. See `ww/objects/node.h` and `ww/managers/node_manager.c`.
 
-For example, TlsClient copies its nested `fragment` settings and creates
-the [private StreamFragmenter](#inserting-an-internal-helper-before-a-tunnel).
-Both use the same line. The child participates in indexing, layer solving,
-padding and lifecycle traversal. TlsClient still blocks splice. Do not drive
-the child's shutdown hooks twice.
+1. Call `nodeConfigureChild(&child, template_node, owner, suffix, settings)`.
+   It adopts the template's type string, allocates the name and stores the
+   settings pointer. For a registry template, check module availability
+   and duplicate the type first. Configuration returns `void`. Name size
+   overflow and [allocator exhaustion](./allocation.mdx#allocation-results)
+   are fatal. Leave `next` and `hash_next` empty.
+2. Check the boolean result of `nodemanagerCreateTunnelInstance(&child)`.
+   Just as for a configured node, `createHandle` returns the tunnel and
+   NodeManager sets `child.instance` only after validating the callbacks.
+   On failure the pointer stays null and the parent still owns the
+   descriptor. For custom helpers such as the DNS head and WireGuard user
+   binding, check the result of `tunnelCreate()` before installing callbacks
+   and store the instance in the descriptor yourself.
+3. Declare chain placement in `onDescribe`. NodeManager drives quiesce and
+   stop for every finalized member. Follow the
+   [shutdown rules](../part7-shutdown-and-signals.mdx#6-lifecycle-stages-and-external-node-abi)
+   for helpers outside that traversal.
 
-For private DNS branches, see [DomainResolver](../protocols/dns.mdx#domainresolver-dns-side-branches).
+Use the same cleanup on rollback and normal destruction, even if the
+child never joined a chain. Both operations accept an empty descriptor
+or one configured before construction failed.
+
+- `nodeDestroyChild(&child)` destroys any instance while the descriptor and
+  settings are live, frees the name and type, then zeroes the descriptor.
+  The settings owner releases shared or borrowed JSON after the last user.
+- `nodeDestroyChildWithOwnedSettings(&child)` also deletes the settings
+  after destruction. Use it only for a tree owned exclusively by this child,
+  such as TlsClient's copy of its nested `fragment` settings.
+
+See `testPrivateChildOwnership()` in `tests/unittests/core/node_layer_validation_test.c`
+for both settings lifetimes and repeated cleanup.
+
+TlsClient and its [private StreamFragmenter](#inserting-an-internal-helper-before-a-tunnel)
+use the same line. The child participates in indexing, layer solving,
+padding and lifecycle traversal. TlsClient still blocks splice. See
+`tests/unittests/tunnels/tls/tlsclient_fragment_test.c`. For private DNS
+branches, see [DomainResolver](../protocols/dns.mdx#domainresolver-dns-side-branches).
+
+Use `tunnelOwnedChildDestroy()` directly when the parent has no private
+descriptor to clear. [PipeTunnel](../protocols/pipe-tunnel.mdx#pipetunnel-worker-handoff)
+shares its descriptor with its child. The
+[flow affinity helper](../packets/packet-affinity.mdx#consumer-boundary)
+stores its metadata in its own allocation.
 
 ## Choosing an L4 payload kind at Init {#choosing-an-l4-payload-kind}
 
