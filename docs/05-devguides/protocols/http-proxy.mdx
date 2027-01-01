@@ -29,6 +29,41 @@ many empty arrivals. Those arrivals must leave the idle deadline intact.
 See `emptyResponseProgress()` and `cachedTimeoutClock()` in the
 [lifecycle fixtures](#proxy-validation).
 
+## Header parsing and chunked trailers {#proxy-header-storage}
+
+Both proxies use the [shared parser](https://github.com/radkesvat/WaterWall/blob/main/tunnels/Internals/HttpProxyCommon/src/parser.c).
+Leave a partial header in the WW input cursor. A positive result from
+`hpStreamHeader()` transfers one temporary `hp_header_block_t` to the caller
+and resets the scan offset. The allocation holds the parsed fields and a
+mutable copy of the complete header. The text, including its terminating
+NUL, takes at most `max-header-bytes + 1` bytes. The original bytes stay at
+the cursor until the caller consumes or forwards them.
+
+The parsed fields borrow the text. Before releasing the block, copy the
+accepted body state and call `hpCopyTrailerNames()` on the validated header.
+Only a chunked body with at least one token in its `Connection` fields
+needs a copy. A HEAD or 304 response can carry chunked metadata without
+a body. A chunked 205 can still have trailers after its zero chunk.
+
+Call `hpReleaseHeader(block, length)` with the original scan length to
+wipe and free the entire block, including on parse failure. Parsing inserts
+NUL bytes before credentials, so measuring the altered text would miss
+them. Release the block before the server starts a route or the client
+opens its CONNECT gate. Never keep a parsed header in line state.
+
+The owned string combines tokens from every `Connection` field, separated
+by commas. Match whole names ignoring ASCII case. For example, with
+`Connection: X-Hop, close` and `Connection: X-More`, reject `x-hop` and
+`X-MORE` in trailers. `X-Hop-Extra` still passes this check. Always reject
+prohibited trailers such as `Host`, even when the list is absent or the
+receiver discards trailers.
+
+Keep the names separate from `hps_body_t`. Both proxies try a body step
+on a local copy of the parser state. A blocked write leaves the cursor
+and parser unchanged for retry. The step only borrows the names, so they
+survive that retry and split trailers. Use `hpClearTrailerNames(&names)`
+to detach, wipe and free them on completion, cancellation or cleanup.
+
 ## HttpProxyClient single exchange {#httpproxyclient-single-exchange}
 
 For CONNECT with origin DNS, the chain looks like this.
@@ -73,9 +108,10 @@ CONNECT uses `tunnelStartupHold()` from `ww/net/tunnel_startup.h` during Init.
 The [managed hold](../part2-lines-and-callbacks.mdx#release-and-admission)
 closes just this slot's upload input and pauses the source. The request
 travels to the next tunnel. Replies and control events remain eligible.
-On the first successful final response, release the parser and open the
-gate with `tunnelStartupOpen()`. The timeout, rejection and retirement paths cancel waiting uploads
-without entering the upload handler. They cannot extend the idle deadline.
+On the first successful final response, release the header block and open
+the gate with `tunnelStartupOpen()`. The timeout, rejection and retirement
+paths cancel waiting uploads without entering the upload handler.
+They cannot extend the idle deadline.
 
 | Event | Uploads | Source |
 | --- | --- | --- |
@@ -117,9 +153,8 @@ outstanding grants. See `fullQueue()` in `http_proxy_client_queue.h`.
 
 The client streams each body in handoffs of up to 1 MiB. Its
 [WW input](../part2-lines-and-callbacks.mdx#receiving-input) retains a
-partial header or chunk line until the next fragment. The parser
-takes a mutable copy of a complete header. Limit each pass to 64 steps
-or 1 MiB and resume a yielded suffix ahead of a later arrival.
+partial header or chunk line until the next fragment. Limit each pass to
+64 steps or 1 MiB and resume a yielded suffix ahead of a later arrival.
 
 - **Request framing.** Allocate the opening header in a separate best-fit
   ordinary buffer with onward padding. The client advertises ten bytes of
@@ -130,9 +165,10 @@ or 1 MiB and resume a yielded suffix ahead of a later arrival.
   its first piece. Check the advertised allowance and use
   `tunnelStreamEnsureHeadroom()` so a full 1 MiB piece has the entire
   size line in reserved padding. Submit CRLF separately after the last piece.
-- **Response storage.** Release parsed-header storage immediately after
-  accepting CONNECT. Keep a response copy through trailer validation only
-  for a chunked body. Each informational response resets header scanning.
+- **Response storage.** Use `header_scanned != 0` to recognize an incomplete
+  header at timeout or peer EOF. Each complete informational response resets
+  the scan, so the next header gets its own first-byte deadline. Only the
+  final response supplies body state and [trailer names](#proxy-header-storage).
   The idle timer stays live after CONNECT.
 - **Splice input.** The client requests no ordinary reads by default.
   `hpStreamHeader()` and `hpStreamBodyStep()` peek at bounded metadata.
@@ -144,8 +180,7 @@ or 1 MiB and resume a yielded suffix ahead of a later arrival.
 Client callbacks handle startup, upload framing, response decoding and
 registered cleanup. Use `common/settings.c` for strict settings,
 `common/request.c` for request construction and `common/lifecycle.c` for
-timers and resource release. The shared HTTP/1.1 parser lives in
-[`tunnels/Internals/HttpProxyCommon/src/parser.c`](https://github.com/radkesvat/WaterWall/blob/main/tunnels/Internals/HttpProxyCommon/src/parser.c).
+timers and resource release.
 
 ### Ending an exchange {#proxy-client-finish}
 
@@ -311,9 +346,8 @@ Suppress interim responses for HTTP/1.0 clients and remove chunk framing
 when forwarding a chunked response to them.
 
 An early final response stops any remaining upload. Preserve the final
-response for the client and release the unused request buffers and
-trailer context. A bodyless or completely framed response ends the
-exchange. An EOF-delimited response needs downstream Finish.
+response for the client. A bodyless or completely framed response ends
+the exchange. An EOF-delimited response needs downstream Finish.
 
 ### HttpProxyServer fallback association {#httpproxyserver-fallback-association}
 
@@ -321,9 +355,9 @@ Only authentication denial or an unavailable authentication service
 can select `fallback-node-name`. Malformed HTTP, internal lookup errors, storage
 refusal and failures after successful authentication never select it.
 
-1. Keep the original bytes at the WW input cursor while parsing a mutable
-   header copy of at most `max-header-bytes + 1` bytes. On fallback or
-   refusal, wipe the copy before leaving the request handler.
+1. Keep the original bytes at the WW input cursor while parsing the
+   [temporary header](#proxy-header-storage). Wipe the copy and temporary
+   credentials before fallback Init or a local refusal.
 2. Leave the cursor in place through fallback Init. Its unread bytes
    share the [line budget](../part2-lines-and-callbacks.mdx#busy-input-admission)
    and include **rejected credentials**.
@@ -345,11 +379,23 @@ the [TCP close policy](./adapters.mdx#tcp-socket-close-lingering).
 
 ## Server direction state and pressure {#proxy-server-pressure}
 
-The proxy holds two `hps_direction_state_t` objects in its line state.
-Each tracks a header scan offset and deadline, body parser, optional
-trailer owner and one generated header. Both directions borrow their
-delivered cursors from WW on protected turns. `hpsCanWrite()`
-checks the selected output for each direction. When retained bytes
+The session has one body parser and one optional list of
+[trailer names](#proxy-header-storage). Only one body can be active.
+
+- In `kHpsAwaitFinal`, `s->body` and `s->trailer_names` belong to the
+  request. Informational responses leave the upload intact.
+- A final response cancels any unfinished upload. Release the request
+  buffers and names before installing the response body and names in
+  `kHpsResponse`. Discard later request bytes without touching the
+  response parser.
+
+Keep the scan offset, header deadline and generated output in each
+`hps_direction_state_t`. An incomplete upload chunk line can coexist
+with a partial informational response. Use `header_at` for header timing
+because `scanned` also counts incomplete chunk metadata.
+
+Both directions borrow their delivered cursors from WW on protected turns.
+`hpsCanWrite()` checks the selected output for each direction. When retained bytes
 need a later turn, `hpsProgress()` calls `hpsRun()` once to recheck both
 directions and continue from their cursors.
 
@@ -385,13 +431,6 @@ crosses advisory pressure but waits for a closed receiver through
 `tunnelNotifyGateOpen()`. Keep a generated header on the proxy until
 the corresponding receiver permits submission.
 
-Only an effective chunked body allocates a trailer owner before calling out.
-Parsed trailer names borrow its saved raw header, stored with length and parsed
-context. Transfer-Encoding metadata on HEAD/304 responses needs no owner.
-On completion, early final response canceling upload, error or teardown, detach
-the pointer before wiping and freeing the header and owner. Keep its header
-deadline independent. Apply the [heap policy](../part5-tunnel-anatomy.mdx#heap-allocation-failure).
-
 ## HttpProxyServer admission limits {#proxy-server-budgets}
 
 The configured `max-pending-bytes` bounds the combined working window.
@@ -400,7 +439,9 @@ body slice to the remaining room and at most 1 MiB. Header rewriting
 can expand the parsed text, so check the resulting header before
 opening the branch. A working-window refusal produces 503 when a local
 error is still possible. The header deadline and maximum header length
-apply independently.
+apply independently. The [trailer names](#proxy-header-storage) are bounded
+by the input header limit and kept outside the working window. Apply the
+[heap policy](../part5-tunnel-anatomy.mdx#heap-allocation-failure).
 
 WW retains each unprocessed suffix in order under the
 [line budget](../part2-lines-and-callbacks.mdx#busy-input-admission).
@@ -485,8 +526,8 @@ slot retires or when its worker quiesces. A deferred Finish keeps only
 the required drain notifications.
 The original owner drains the borrowed line. Cancel a direction's writer
 and notifications explicitly when discarding work during a live exchange.
-WW revokes them before calling `hpsCleanupLine()`, which only releases
-generated headers and trailer storage and clears the slot.
+WW revokes them before calling `hpsCleanupLine()`, which releases
+generated headers and any remaining trailer names and clears the slot.
 
 ## Focused checks {#proxy-validation}
 
@@ -495,11 +536,15 @@ Select tests from [`tests/cmake/native/http-proxy.cmake`](https://github.com/rad
 In addition to the [combined pressure case](#client-pressure), use
 `waterwall.http_proxy_client_dns_unit` for helper ordering and
 `waterwall.http_proxy_client_no_splice_unit` for ordinary fallback.
-`waterwall.http_proxy_common_parser_unit`, `waterwall.http_proxy_server_parser_unit`
-and `waterwall.http_proxy_server_lifecycle_unit` exercise parsing and ownership.
+`trailerNames()` in `waterwall.http_proxy_common_parser_unit` checks
+empty lists and more than 128 names in a single field. `connectionFields()`
+in `waterwall.http_proxy_server_parser_unit` checks repeated fields,
+exact matches and trailer rejection after the header is gone.
+`responseTrailers()` in `http_proxy_client_lifecycle_test.c` checks a
+split trailer after an informational response and a delivered body.
 
-The server lifecycle fixture in `tests/unittests/tunnels/http_proxy/`
-groups the following checks.
+The `waterwall.http_proxy_server_lifecycle_unit` fixture in
+`tests/unittests/tunnels/http_proxy/` groups the following checks.
 
 | File | What to verify |
 | --- | --- |
