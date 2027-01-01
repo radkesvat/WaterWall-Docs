@@ -66,12 +66,17 @@ The source is `default`, `flow-control`, `wire-version` or `both`.
 Keep these fields out of per-frame logging. The two endpoints can use
 different selectors to choose the same protocol.
 
-For `children-close-pending`, sample the records that survive CID
-retirement. In Reactive Mux, count receive bindings whose child has
-unlinked or whose Mux writer has deferred Finish. WW can still owe
-delivery after `children-count` reaches zero. In Credit Mux, count
-closing sessions that had an attached child, including those waiting
-for DONE. Rejected Opens occupy wire slots without acquiring children.
+`children-count` reports the number of children in the parent's live CID
+map. `wire-session-count` matches it in Reactive Mux. In Credit Mux,
+`muxCreditCount()` also counts sessions that have no child, including
+rejected Opens and sessions waiting for [Done](#session-close).
+
+`children-close-pending` measures unfinished closes. In Reactive Mux,
+count receive bindings whose child has unlinked or whose Mux writer
+has deferred Finish. WW can still owe delivery after `children-count`
+reaches zero. In Credit Mux, count closing sessions that had an
+attached child, including those waiting for Done. Rejected Opens occupy
+wire slots without acquiring children.
 See `caseOpenDataClose` in `muxserver_admission_reentrancy_test.c` and
 `caseWriterShortage` in `mux_writer_cases.h`.
 
@@ -88,25 +93,36 @@ for deployment guidance.
 
 ## Source map {#source-map}
 
-The node entry points in `upstream/payload.c` and `downstream/payload.c`
-borrow [delivered input](../part2-lines-and-callbacks.mdx#receiving-input).
-MuxClient takes one child item upstream. MuxServer takes one downstream.
-The encoder owns that buffer on every outcome. In the opposite direction
-the carrier parser borrows the stream cursor. WW keeps its unread suffix.
-Every owned carrier publishes TCP before Init, so the receiver can borrow
-that stream even while reading the Credit Mux preface.
+Each node's `instance/create.c` registers four shared handlers from
+`MuxCommon/src/mux_flow.c`. Their directions depend on the node.
+
+| Shared handlers | MuxClient | MuxServer |
+| --- | --- | --- |
+| `muxParentPayload()` and `muxParentFinish()` | Downstream from the carrier | Upstream from the carrier |
+| `muxChildPayload()` and `muxChildFinish()` | Upstream from the application | Downstream from the service |
+
+`muxParentPayload()` borrows the [stream cursor](../part2-lines-and-callbacks.mdx#receiving-input).
+WW keeps its unread suffix. Every owned carrier publishes TCP before Init,
+so the receiver can borrow that stream even while reading the Credit Mux
+preface. On a child, the encoder owns each item it takes. The server's
+`activity` callback refreshes the service idle timer for nonempty data.
+Reactive Mux also submits [encoded frames](#batch-publication) to its own
+slot on the carrier. They enter `muxChildPayload()` in the same direction
+as child writes and go straight to `muxReactiveDeliver()`.
 
 | Responsibility | WaterWall source |
 | --- | --- |
 | Choose and register a parent, attach a child | `tunnels/MuxClient/upstream/init.c` and `tunnels/MuxClient/common/helpers.c` |
 | Admit an Open and create the service line | `common/open.c` in MuxServer |
 | Attach endpoint operations and configure Credit Mux | Each node's `common/line_state.c` |
-| Manage line state, index CIDs and track local producer holds | `MuxCommon/src/mux_line.c` |
+| Manage line state and index CIDs | `MuxCommon/src/mux_line.c` |
+| Track local producer holds | `MuxCommon/src/mux_child_flow.c` |
 | Decode carrier input, bind Reactive receive budgets and observe pressure | `MuxCommon/src/reactive/receive.c` and `retention.c` |
 | Park and replay ordered deliveries on a normal line | `tunnel_input.c`, `tunnel_queue.c`, `tunnel_dispatch.c` and `tunnel_progress.c` in `ww/net/` |
 | Check Reactive writer readiness and schedule turns | `MuxCommon/src/reactive/writer.c` and `encode.c` |
 | Bind carrier output, submit Reactive Mux Data and controls, and release writers | `MuxCommon/src/reactive/output.c` |
-| Manage associations, detached queues and teardown | Each node's `common/helpers.c`, `common/line_state.c` and `instance/stop.c` |
+| Transfer and drain detached Credit queues | `MuxCommon/src/credit/detached.c` and `MuxCommon/src/mux_deferred_close.c` |
+| Retire lines and drain worker resources | Each node's `common/helpers.c`, `common/line_state.c` and `instance/stop.c` |
 | Schedule probes and reply deadlines | `tunnels/MuxClient/downstream/est.c` and `tunnels/MuxClient/common/keepalive.c` |
 
 Both nodes use `tunnels/Internals/MuxCommon/src/`. The frame header,
@@ -119,11 +135,13 @@ Credit Mux uses `credit/wire.c` for its preface and controls, `credit/parent.c`
 and `credit/clock.c` for scheduling, `credit/ledger.c` for accounting and
 adaptive windows, and `credit/packed.c` for packed storage.
 
-Both protocols share the node's line ownership, CID lookup, parent
-selection, keepalive and worker lifecycle. Only Credit Mux creates a
-`mux_credit_parent_t`. Its session map tracks closing CIDs after they
-leave the live child index. Keep credit accounting and window updates
-out of the Reactive Mux forwarding path.
+Both protocols use `muxChildCount(parent)` to read the size of the live
+CID map in constant time. `muxIndexChild()` and `muxLeaveConnection()`
+maintain that map and the sibling list together. Use the list for
+ordered traversal during [parent loss](#parent-loss). Only Credit Mux
+creates a `mux_credit_parent_t`. Its session map tracks closing CIDs
+after they leave the live child index. Keep credit accounting and
+window updates out of the Reactive Mux forwarding path.
 
 ## MuxClient fixed-parent selection {#muxclient-fixed-parent-selection}
 
@@ -197,11 +215,14 @@ A duplicate Open on a live CID closes the parent. For a fresh CID, check
 the carrier edge, the per-parent child limit and the memory gate before
 allocating a child.
 
-- `max-children` is a positive per-parent limit. One atomic count tracks live
-  children across all parents and workers of the instance, including detached
-  and draining children. Reserve a slot before allocation. For a Reactive
-  service release it when the receive binding retires, even when CID
-  retirement has already cleared the Mux slot.
+- `max-children` is a positive per-parent limit. Credit Mux also checks
+  for a free [wire session](#session-close).
+- The atomic `live_children_count` tracks service reservations across all
+  parents and workers of the instance. Reserve a slot before allocation.
+  A detached Credit service keeps its reservation and idle item while
+  draining its packed queue. Release the reservation during child cleanup.
+  A Reactive service releases it when the receive binding retires, even if
+  CID retirement has already cleared the Mux slot.
 - `max-live-children` defaults to zero, disabling the configured aggregate
   ceiling. A positive ceiling must be at least both `max-children` and
   `memory-fallback-max-live-children`.
@@ -768,8 +789,8 @@ that buffer waits in WW.
 | `parent-write-buffer-resume-threshold` | 256 KiB–2 MiB charge | Release Reactive Mux producer holds at or below it while transport is writable. |
 | `parent-write-buffer-limit` | 4–512 MiB charge | One ceiling across all queued and retained input in the outgoing Reactive carrier direction. Exact fits pass. Temporary shortages park the child input. See [required controls and impossible batches](#batch-publication). Credit Mux uses this limit for [staging and encoding](#sending-and-feedback). |
 | [`memory-budget`](#node-memory-budget) | Disabled | Total reserved buffer capacity across all workers of one node. An exact fit admits the parent. |
-| `detached-buffer-limit` | 2–256 MiB charge | Per instance and worker. Reaching it rejects the newly blocked detached child. L2 defaults to 256 MiB. |
-| `detached-child-limit` | 4,096–12,000 children | Same scope and rejection rule for blocked children. L2 defaults to 12,000. |
+| `detached-buffer-limit` | 2–256 MiB charge | Per instance and worker. Reaching it aborts the [blocked child](#detached-queues) whose queue grew or became blocked. L2 defaults to 256 MiB. |
+| `detached-child-limit` | 4,096–12,000 children | Same scope. Reaching it aborts the newly blocked child. L2 defaults to 12,000. |
 
 Both constructors require `child-buffer-resume-threshold` to be a JSON
 integer in `0..INT_MAX` for Reactive Mux and `1..INT_MAX` for Credit Mux.
@@ -1249,10 +1270,10 @@ markers and Done](#session-close). Each role registers `onLineCleanup` to
 cancel wakes, release the association and destroy line state exactly once
 on normal retirement or Abort.
 
-On received carrier Finish, both roles call `muxFinishParentInput()` to
-settle the parser before cleanup. A local close starts in
-`muxclientCloseParent()` or `muxserverCloseParent()`. Those helpers stop
-new use of the carrier immediately and let WW order its retirement.
+On received carrier Finish, `muxParentFinish()` settles the parser before
+cleanup. A local close starts in `muxclientCloseParent()` or
+`muxserverCloseParent()`. Those helpers stop new use of the carrier
+immediately and let WW order its retirement.
 [Worker shutdown](#shutdown) cancels outstanding work.
 
 A clean transport EOF can seal the carrier-facing edge while TCP still
@@ -1273,72 +1294,98 @@ contain a complete frame or reveal a truncated one.
 2. Remove all siblings from routing and clear producer holds before the
    first outward callback. Cancel the parser, timers and output wakes.
    Release unusable assembly and unsent carrier output.
-3. In `muxReactiveDetachParent()`, visit every receive binding, including
-   empty directions and retired CIDs. Transfer queued and retained costs
-   together to the worker's stable detached budget under the child ceiling. A 40 MiB backlog cannot
-   simply return to the default line budget. If transfer fails, keep the old
-   budget alive and charged while WW aborts that child and cancels its work.
+3. Transfer [surviving queues](#detached-queues) to their worker before
+   releasing the parent's receive budget. In `muxReactiveDetachParent()`,
+   visit every receive binding, including empty directions and retired CIDs.
+   In `muxDetachCreditParent()`, decide which packed queues can survive
+   while the parser still identifies any unfinished Data frame.
 4. After the whole group is detached, abort any child that lost required
    bytes. Give each other live child one ordered close after its data.
    Avoid duplicating an existing close or restarting a deadline. An
    already-retired endpoint needs no callback. A competing destination
    Finish settles the remaining obligation once.
 
-Both Credit Mux roles check for an unfinished Data body in
-`muxDetachCreditChild()` while the parser still has the frame's CID.
-This covers both orderly EOF after the final input pass and forced
-carrier loss that skips it. For example, if only three of ten declared
-bytes arrived, the first server-bound frame still holds those bytes
-in assembly. A later frame or a client reply may already have delivered
-them. Either way, the recipient cannot see the missing length once Mux
-removes the header. For a live reader, discard that child's packed
-queue and its charge and mark it for Abort. A sibling with complete
-data keeps its own queue and can finish after its receiver unblocks.
+Both Credit Mux roles use `muxCreditHasIncompleteData()` on orderly
+EOF after the final input pass and on forced carrier loss that skips
+it. For example, if only three of ten declared bytes arrived, the first
+server-bound frame still holds those bytes in assembly. A later frame
+or a client reply may already have delivered them. Either way, removing
+the header hides the missing length from the recipient.
+For a live reader, discard that child's packed queue, release its charge
+and mark it for Abort. A sibling with complete data keeps its own queue
+and can finish after its receiver unblocks.
 
 If the [reader has already left](#credit-before-data), discard the private
 suffix and close the child in order. An earlier write accepted by the
-endpoint still has to drain. Recheck the reader in `muxBeginCreditDrain()`
-because it can leave between sibling detachment and a deferred close.
+endpoint still has to drain. `muxDeliverDetachedChild()` rechecks the
+reader because it can leave between detachment and a deferred close.
 See `carrierLossDuringData()` and `checkDepartedReaderLoss()` in
 `tests/unittests/tunnels/mux/mux_credit_pair_test.c`.
 
 ### Detached queues {#detached-queues}
 
-Keep a Reactive binding alive independently of both Mux slots until
-WW releases it. The observer accounts for further forwards even after
-the original parent has gone. Reopening the actual receiver can drain
-the accepted bytes and ordered Finish with no live Mux association.
+The [node reservation](#node-memory-budget) covers every detached queue's
+charge, including writable children waiting for their first turn. Each worker
+also applies the node's `detached-child-limit` and `detached-buffer-limit`
+to the blocked subset. Reaching either enabled limit aborts the child that
+became blocked or increased its blocked charge. Other children keep their
+data. Zero disables each limit independently.
 
-- Charge all outstanding Payloads to their binding and the [node
-  reservation](#node-memory-budget), including writable children awaiting
-  a turn. Check node capacity before detached charge grows.
-- Apply worker quotas only when a receiver hold actually blocks
-  undelivered Payload. An advisory hold, an empty gate or a private
-  flush alone consumes no blocked quota. Count a blocked child once and
-  include the entire direction's charge.
-- Check quotas at transfer, on growth and on every transition to blocked.
-  Reaching either enabled quota aborts the responsible child. Remove
-  blocked quota as soon as the last held Payload becomes eligible or
-  is canceled. Continue charging queued and retained storage. With only a
-  queued Finish, retain the binding at zero charge until WW calls `release`.
+| Protocol | When to count one blocked child | Charge against the blocked buffer limit |
+| --- | --- | --- |
+| Reactive Mux | A receiver holds an undelivered Payload. An empty gate, advisory hold or private flush alone uses no quota. | The entire bound receive direction. |
+| Credit Mux | The destination is paused. Even an empty packed queue can be waiting to send Finish. | The remaining packed queue, which can have zero charge. |
 
-Credit Mux transfers its independent packed queues. Read the child's
-current consumer level when transferring a packed queue. Its
-`detached_blocked` bit records whether the worker has charged a blocked
-quota entry, until the next level check. A detached packed queue keeps its own
-pressure notification until it drains or the destination retires. Only detached children
-enter the deferred close inventory in `mux_deferred_close.c`. For multiple
-children, queue their notifications together so every sibling leaves the
-parent and transfers its charge before the first notification runs. A single
-child can start its own drain as soon as the parent releases its state.
-The worker takes each child off the list before entering that child's
-frame. Requeue a child with older runnable work for a later pass.
-Worker Stop still settles the inventory after admission closes.
-Keep writable queues charged. Recheck the separate blocked
-quotas during detached drain, wait for the child's delivery and pressure
-feedback, and release a popped charge before handoff. Reset cancels the
-undelivered suffix. A child Finish or worker Stop can settle the remaining
-obligation. See [sibling notifications](../part2-lines-and-callbacks.mdx#sibling-notifications-during-finish).
+In **Reactive Mux**, transfer queued and retained costs together under the
+child ceiling. A 40 MiB backlog cannot simply return to the default line
+budget. If transfer fails, keep the original budget alive and charged
+while WW aborts that child and cancels its work. The binding outlives
+both Mux slots and observes subsequent forwards. Check node capacity
+before growth and blocked quotas at transfer, on growth and on every
+transition to blocked. Remove blocked quota as soon as the last held
+Payload becomes eligible or is canceled. With only a queued Finish,
+retain the binding at zero charge until WW calls `release`.
+
+In **Credit Mux**, both roles use `credit/detached.c`. Each node has
+one `mux_detached_t` per worker. `muxMemoryDetachQueues()` deducts the
+retained charge from the parent's reservation without returning it to
+the node. This prevents a concurrent parent from claiming those bytes.
+Rebind each surviving packed queue to that worker's budget once, even
+if the queue is writable or empty.
+
+Sample `tunnelConsumerPaused()` at detachment. Recheck after each handoff
+and on pressure notifications in `muxDetachedProgress()`. Keep the
+notification armed while the destination is open. The child's
+`detached_blocked` bit records whether its count and charge are in the
+blocked totals. No more Data can arrive after detachment and a paused
+child cannot pop a buffer. When the pause clears, subtract one child
+and its unchanged charge. The queue stays on the same worker budget.
+
+Release each popped buffer's charge before handoff. Wait for delivery
+and a writable destination before sending more data or Finish. A child
+Finish or [worker Stop](#shutdown) can cancel the remaining queue.
+`muxReleaseDetachedChild()` settles any pending turn, blocked quota and
+remaining charge once.
+
+The deferred-close FIFO in `mux_deferred_close.c` orders
+[sibling notifications](../part2-lines-and-callbacks.mdx#sibling-notifications-during-finish).
+On quota refusal, discard the queue immediately and deliver Abort on
+the child's turn.
+For multiple children, queue their notifications together so every
+sibling leaves the parent and transfers or releases its charge before
+the first notification runs. A single child can start its drain once
+the parent releases its state. The worker takes each child off the FIFO
+before entering its frame. Requeue a child with older runnable work for
+a later pass. A paused queue can remain charged while off the FIFO.
+
+For example, set `detached-child-limit` to 2. A writable child's packed
+data still counts against the node budget. A paused sibling with an
+empty queue uses the one available blocked slot. If the first child
+pauses before its turn, the count would reach 2. Abort that child and
+let the empty sibling finish when it resumes. See
+`caseCreditDetachedSiblings()` in `muxserver_credit_admission_cases.h`.
+`caseCreditEarlyPause()` in `muxclient_credit_cases.h` checks rejection
+at the exact charge limit.
 
 ## Keepalive and retirement {#keepalive}
 
@@ -1433,7 +1480,9 @@ line. Keep the worker's budget alive until then. See
 source drain followed by Stop on an idle carrier.
 
 **MuxServer** drains the worker's child idle table, including detached
-services. A Reactive service can outlive its Mux slot. Its receive binding
+services waiting for pressure to clear outside the deferred-close FIFO.
+See `caseCreditDetachedFirstRequest()` in `muxserver_credit_admission_cases.h`.
+A Reactive service can outlive its Mux slot. Its receive binding
 keeps the existing idle item and live-child reservation until retirement.
 Natural expiry must remove its own active item. A drain callback receives
 an already detached item and clears its handle without removing it again.
@@ -1472,6 +1521,7 @@ affected roles in both directions.
 | Area | Evidence to keep |
 | --- | --- |
 | Protocol selection | Exercise both constructors with `mux_selector_cases.h`. Check omissions, explicit choices, aliases, conflicts, invalid values, selection source and the independent adaptive setting. |
+| Live CIDs | `muxclient_cid_index_test.c` checks count, lookup and sibling order after alternate removals. `muxserver_admission_limit_test.c` checks the same index on the server. `caseCreditRejectionAndReuse` in `muxserver_credit_admission_cases.h` distinguishes a rejected Open's wire slot from a live child. |
 | Profile defaults | `caseProfileConfiguration` in `mux_parent_output_cases.h` checks both constructors and protocols across all six profiles, independent overrides and infeasible Credit Mux slot counts. The wire probe checks the actual M1 offers. |
 | Node memory budget | `mux_selector_cases.h` checks exact JSON input. `muxclient_capacity_dispatch_test.c` exercises partial fixed pools and rotation. `muxserver_admission_concurrency_test.c` races workers for one reservation and checks reuse after release. Check detached charges and reentrant teardown in `mux_credit_pair_test.c`. |
 | Credit and storage | `muxcommon_credit_test.c` checks boundaries and a reference sum. `mux_packed_cases.h` and `mux_credit_wire_cases.h` cover fragmented input, queue charges and the wire codec. |
