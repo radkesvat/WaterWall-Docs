@@ -366,10 +366,11 @@ dispatcher انتشار `Finish` را بر عهده دارد. سازنده نت�
 می‌کند.
 
 بیت توقف حلقه با ترتیب `memory_order_relaxed` خوانده و نوشته می‌شود و فقط
-بسته‌شدن پذیرش را نشان می‌دهد. mutex کنترل worker از context چرخهٔ عمر و طول
-عمر پیام‌ها محافظت می‌کند. mutex رویداد سفارشی ترتیب درج رویداد و انتشار توقف
-را تعیین می‌کند. worker عملیات پذیرفته‌شدهٔ مالک را پیش از تأیید quiescence
-تسویه می‌کند. [بخش ۷](./part7-shutdown-and-signals.mdx) این مرزها را شرح می‌دهد.
+درخواست توقف را نشان می‌دهد. مالک حلقه این درخواست را پیش و پس از poll
+بررسی می‌کند. هنگام توقف ابتدا پذیرش پیام را زیر قفل کنترل worker می‌بندد
+و سپس پذیرش رویدادهای عادی را زیر قفل رویدادهای سفارشی می‌بندد.
+worker پیش از تأیید quiescence کارهای پذیرفته‌شده را تسویه می‌کند.
+[بخش ۷](./part7-shutdown-and-signals.mdx) این مرزها را شرح می‌دهد.
 
 ### هویت thread مربوط به worker و WID
 
@@ -420,7 +421,7 @@ host و cgroup فقط هنگام مقداردهی همگام global state و د�
 | context | استفاده |
 | --- | --- |
 | callback یک `line_t *` دارد | `lineIsOnCurrentWorker(line)`، ‏`lineGetWID(line)`، ‏`lineGetBufferPool(line)`، ‏`lineReuseBuffer(line, buf)` |
-| callback پیام worker یک `worker_t *worker` دارد | `worker->wid`، ‏`worker->buffer_pool`، ‏`worker->loop`؛ TLS را دوباره نخوانید. |
+| callback پیام worker | آرگومان اول را در بدنهٔ تابع به `worker_t *` تبدیل کنید و از `worker->wid`، ‏`worker->buffer_pool` و `worker->loop` استفاده کنید. |
 | callback مربوط به event/timer/I/O یک loop یا event دارد | یک بار `getLoopWorkerWID(weventGetLoop(ev))` را بگیرید و مقدار محلی را دوباره استفاده کنید. |
 | callback واقعی event loop بدون line یا worker | `getCurrentWorker()`، ‏`getCurrentWorkerWID()`، ‏`getCurrentWorkerBufferPool()`، ‏`getCurrentWorkerLoop()` |
 | callback چرخه‌ی عمر که `wid` صریح دریافت کرده است | `currentThreadOwnsWorker(wid)` |
@@ -452,34 +453,55 @@ callback همیشه روی event worker مالک line اجرا می‌شود. ک
 پس `AcceptedAsync` فقط انتقال مالکیت به مسیر async را ثابت می‌کند، نه armشدن timer
 یا اجرای task. قرارداد کامل نتیجه و لغو در [بخش ۲](./part2-lines-and-callbacks.mdx) آمده است.
 
+در بازه‌ای که دستگیرهٔ زندهٔ line را در اختیار دارید، برای فرستادن کار
+همراه بافر از نمونهٔ زیر استفاده کنید. در هر دو حالت پذیرش و رد، مالکیت
+`buf` به زمان‌بند منتقل می‌شود. `on_cancel` فقط لغو را گزارش می‌کند.
+
 ```c
-// Callback مربوط به Line: هم Affinity و هم مالکیت Pool از خود Line می‌آیند.
-if (! lineIsOnCurrentWorker(l))
-{
-    sendWorkerMessageForceQueueWithCleanup(lineGetWID(l), doWork, cleanup, t, l, buf);
-    return;
-}
-lineReuseBuffer(l, buf);
-
-// Callback پیام Worker: پیام دقیقاً به یک Worker تحویل شده است.
-static void onWorkerMessage(worker_t *worker, void *arg1, void *arg2, void *arg3)
-{
-    line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), worker->wid);
-    ...
-}
-
-// Callback مربوط به Timer: مالک را از Loop بگیرید، یک بار بررسی و دوباره استفاده کنید.
-const wid_t wid = getLoopWorkerWID(weventGetLoop(timer));
-ts->worker_timers[wid] = NULL;
-
-// خروجی lwIP: همسایه‌های دلخواه را حتی روی همان worker در صف بگذارید.
-// PTC فقط می‌تواند sink مستقیم و تأییدشده‌ای را فراخوانی کند که صرفاً enqueue می‌کند.
-queueToPacketWorker();
-
-// Thread دستگاه: فقط منابع متعلق به دستگاه؛ تحویل با WID صریح.
-sbuf_t *buf = bufferpoolGetLargeBuffer(dev->reader_buffer_pool);
-sendWorkerMessageForceQueueWithCleanup(target_wid, deliver, cleanup, dev, buf, NULL);
+const line_task_submit_result_e result =
+    lineScheduleTaskWithBuf(line, run, tunnel, buf, on_cancel);
+return result == kLineTaskSubmitAcceptedAsync;
 ```
+
+برای بافری که به line وابسته نیست، رشتهٔ دستگاه می‌تواند پیام را به یک
+worker مشخص بفرستد. هر چهار پارامتر `WorkerMessageCallback` باید از نوع
+`void *` باشند. تبدیل نوع اشاره‌گر تابع جای امضای درست را نمی‌گیرد.
+در این نمونه گیرنده پس از پردازش محلی، بافر را به pool خودش برمی‌گرداند.
+
+```c
+static void deliver(void *worker_arg, void *arg1, void *arg2, void *arg3)
+{
+    worker_t *worker = worker_arg;
+    sbuf_t   *buf    = arg1;
+    discard arg2;
+    discard arg3;
+    // ... inspect the buffer locally ...
+    bufferpoolReuseBuffer(worker->buffer_pool, buf);
+}
+
+static void cleanup(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
+{
+    discard arg2;
+    discard arg3;
+    discard reason;
+    sbufDestroy(arg1);
+}
+
+static bool submitBuffer(wid_t target_wid, sbuf_t *buf)
+{
+    return sendWorkerMessageForceQueueWithCleanup(target_wid, deliver, cleanup, buf, NULL, NULL) ==
+           kWorkerMessageSubmitAccepted;
+}
+```
+
+اگر `submitBuffer` مقدار `false` برگرداند، پاک‌سازی انجام شده است.
+با `sendWorkerMessageForceQueueRetainOnRefusal()` در صورت رد پیام، مالکیت
+بافر نزد فراخواننده می‌ماند. گیرنده می‌تواند پیش از بازگشت فراخواننده
+روی worker دیگری اجرا شود. [قرارداد تحویل پیام](/05-devguides/runtime/workers.mdx#detached-messages)
+را هنگام انتخاب API در نظر بگیرید.
+
+خروجی lwIP را حتی روی همان worker برای همسایه‌های دلخواه در صف بگذارید.
+PTC فقط می‌تواند گیرندهٔ مستقیم و تأییدشده‌ای را فراخوانی کند که صرفاً داده را در صف می‌گذارد.
 
 پس از تحویل یک buffer معمولی به event worker دیگر، اگر گیرنده مالک انحصاری آن
 باشد، می‌تواند با `reuseBuffer(buf)` آن را به pool فعال خودش برگرداند. این قاعده

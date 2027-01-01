@@ -51,8 +51,9 @@ The terminal callback unpublishes the reader and invalidates the writer
 under the queue mutex before descriptor release. Losing the reader
 during dispatch reports backend failure and leaves unstarted work for
 owner cleanup. A failed wake write reports refusal or degraded progress.
-Bounded polling still observes a published stop request. A failed worker-message
-wake post during a drain uses a bounded owner-local deferred retry.
+Bounded polling still observes a published stop request. For worker messages,
+[wake failure](#message-storage) can refuse a new submission or defer a
+drain of accepted work.
 
 ## Checkpoints and single-step dispatch {#single-step}
 
@@ -142,10 +143,10 @@ A closing checkpoint and an explicit `wloopBeginQuiesce()` use the same order.
 
 1. Close the bound worker's message admission under its control mutex.
    That mutex protects queue and loop lifetime as well as each message
-   transaction, including wake publication.
+   transaction through the [final queue insertion](#message-storage).
 2. Release the control mutex, then close normal raw-event admission under
-   the custom-event mutex. Earlier message transactions have finished posting
-   their wakes. Later ones see closed admission before attempting to wake.
+   the custom-event mutex. Earlier message transactions have finished.
+   Later ones see closed admission before attempting to wake.
 
 The non-owning loop-to-worker binding is installed with message admission and
 cleared before queue and loop detachment. Standalone loops have no bound worker
@@ -158,12 +159,14 @@ Keep the destination loop alive through submission. Worker messages check
 for detachment under the control mutex before posting. The public
 `wloopWakeup(NULL)` returns `-1` before attempting a post.
 
-The custom-event mutex orders acceptance, wake and insertion against
-closure. The queue stores a copy with loop metadata normalized to the
-destination. At each wake the owner captures both queue sizes under
-that mutex. Only the owner removes entries, so it can process exactly
-those counts, control first, and run callbacks outside the lock. Posts
-from callbacks or other threads after the snapshot wait for the next wake.
+The custom-event mutex orders acceptance, wake and insertion against closure.
+`wloopPostEvent()` and `wloopPostControlEvent()` queue a copy with the
+destination loop and never invoke the posted callback inline. The loop
+owner can dispatch the copy before a foreign producer returns. At each
+wake the owner captures both queue sizes under that mutex. Only the owner
+removes entries, so it can process exactly those counts, control first,
+and run callbacks outside the lock. Raw posts after the snapshot wait
+for the next wake.
 
 The control queue accepts
 required WIO cleanup until the owner calls `wloopQuiesceNormalWork()` on
@@ -298,18 +301,43 @@ the final native send to the bounded flush. No receive can restart.
 
 ## Message storage and lifetime {#message-storage}
 
-Ordinary messages live by value in the target worker's deque. One ring slot
-stays empty. STC rounds `capacity + 1` up, so initialization reserves one fewer
-entry than the intended slot count.
+The target worker stores ordinary messages and their optional cleanup
+callbacks by value in a FIFO (`stc/queue.h`). The [ring](./workers.mdx#typed-containers)
+keeps one slot empty and retains its capacity as the backlog drains.
+`workerMessagesInit()` reserves the usable entries for the RAM profile.
 
 | RAM profile | Initial slots | Usable entries |
 | --- | ---: | ---: |
 | L1/L2 (5/6, including `server`) | 2,048 | 2,047 |
 | Smaller profiles | 512 | 511 |
 
-The drain batch stays at 256 messages regardless of initial storage. The deque
-can grow with backlog and retains its capacity during normal delivery.
-`workerMessagesInit()` uses the [fatal heap policy](../part5-tunnel-anatomy.mdx#heap-allocation-failure).
+Hold the worker's `control_mutex` from the final admission and queue size
+checks through insertion. If no drain is pending, **post the first wake
+before appending**. The [loop can dispatch the wake concurrently](#admission-order),
+but the drain must acquire the same mutex to read the FIFO. After size
+validation the append cannot refuse because queue growth follows the
+[fatal heap policy](../part5-tunnel-anatomy.mdx#heap-allocation-failure).
+A refused first wake leaves the FIFO untouched. Release the mutex before
+running any [refusal cleanup](../part7-shutdown-and-signals.mdx#5-run-or-cancel-ownership).
+In `tests/unittests/net/worker/worker_teardown_cases.c`,
+`testFirstWakeBeforeAppend()` lets an idle worker reach the drain while the
+producer still holds the mutex. That single wake must deliver the message.
+
+The worker's `drain_pending` stays set while the drain is queued, running
+or waiting for a retry. Even an empty FIFO can have a batch in progress.
+The loop's `wakeup_pending` tracks the shared wake channel and can clear
+before the worker reads its FIFO.
+
+A message can join the current batch until the worker takes its snapshot.
+The worker pulls up to 256 messages under the mutex, then runs them in order
+outside it. The [admitted batch](../part7-shutdown-and-signals.mdx#4-normal-callback-boundaries)
+runs to completion. The local array stores just each callback and its
+arguments (`worker_msg_t`). Only the queued suffix still needs cleanup callbacks.
+
+After the batch, recheck the FIFO under the mutex. Clear `drain_pending`
+if empty. Otherwise post a successor wake. If that post fails, the worker
+already owns the remaining messages. It schedules an [owner-local deferral](./line-tasks.mdx#owner-local-deferral)
+to give other work and the next stop checkpoint a turn.
 
 Timed messages and line tasks use fixed-size records from
 `GSTATE.masterpool_messages`. The current worker's `message_pool` uses
@@ -321,8 +349,22 @@ constructor.
 A record stores no pointer to its allocating worker's pool. It may return to a
 different worker's cache or settle after the source worker exits. Message
 caches outlive queued-message, engine and loop cleanup. The master outlives all
-workers and external message producers. Timed messages separately use
-[deadline timers](./timers.mdx#deadline-timers).
+workers and external message producers.
+
+Each positive-delay message needs a stable record because its
+[deadline timer](./timers.mdx#deadline-timers) points back to it. A foreign
+producer queues a setup callback with that same record. On expiry, unlink
+the record, clear the timer association and return the record to the pool
+before invoking the callback. Dispatch reclaims the one-shot.
+
+At quiescence, move the FIFO and splice the timed list under the mutex.
+The cleanup owner now has exclusive access, just as at detached queue
+teardown. Outside the mutex, cancel queued work, including any setup
+still awaiting a timer. Unlink each armed record and call
+[`wtimerDeleteAndClear(&msg->timer)`](./timers.mdx#timer-reclamation).
+Return the record to the pool before invoking cleanup so a nested
+submission can reuse it. See the wake failure, batch and cancellation
+cases in `tests/unittests/net/worker/worker_messages_cases.c`.
 
 ## Splice inventory during teardown {#splice-inventory}
 
