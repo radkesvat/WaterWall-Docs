@@ -35,19 +35,29 @@ process request in place of closing a line.
 
 ## 1. Process shutdown controller {#1-process-shutdown-controller}
 
-`requestProgramShutdown(code)` requests orderly shutdown. The controller
-records three independent facts.
+`requestProgramShutdown(code)` requests orderly shutdown. The process phase
+in `ww/instance/application_shutdown.c` tells the coordinator which step
+can run next. `Running` includes startup. Only an accepted request changes
+it to `Requested`.
 
 | Fact | When it becomes fixed |
 | --- | --- |
 | Origin | The first accepted request records the diagnostic reason, such as a signal or a startup failure. |
-| Cleanup scope | The first request accepted before runtime commit selects `StartupRollback`. After commit it selects `ProcessShutdown`. A signal during startup still selects rollback. |
-| Exit status | Repeated requests coalesce. The first nonzero status can raise a successful status until the controller enters `Finalizing` and freezes all three facts. |
+| Cleanup scope | At acceptance, derive the scope and close policy from whether the runtime committed. Before commit use `StartupRollback` with abortive close. After commit use `ProcessShutdown` with graceful close. |
+| Exit status | The first nonzero code can raise success until `Finalizing`. A request that explicitly [preserves an accepted result](./reference/specialized-validation.mdx#synthetic-integrity-testers) leaves that result unchanged. |
 
 After successful startup and required task admissions, the main thread commits
 the runtime before publishing `workers_run_flag`. Commit and request acceptance
-serialize under the controller mutex. If a request wins, the runtime never
-commits.
+serialize under the controller mutex. Once the controller leaves `Running`,
+commit can never change. The controller can therefore derive the same
+cleanup context for worker 0, the coordinator and the final snapshot.
+`applicationShutdownGetSelectedContext()` returns false until acceptance.
+The workers keep their own copies for local cleanup.
+
+For example, a signal accepted halfway through startup keeps `Signal` as
+the reason. Cleanup unwinds whatever startup created. The same signal
+accepted after commit runs ordinary process cleanup. A later error can
+raise a zero exit code without changing why or how cleanup began.
 
 The first request installs worker 0's level-triggered quiesce request and wake
 under that mutex before publishing `Requested`. If worker 0 cannot accept it,
@@ -62,9 +72,11 @@ Acquire locks in this order.
 3. Loop custom-event mutex
 
 Worker failure paths release their worker lock before reporting globally.
-Only SignalManager's OS handoff and the main coordinator inspect the process
-phase. Workers, loops, tunnels and devices follow explicit local lifecycle
-operations. Never introduce a second component-visible stopping flag.
+Process phase belongs to startup checkpoints, the OS handoff and the main
+coordinator. Workers, loops, tunnels and devices follow explicit local
+lifecycle operations. Never poll process phase to admit a callback.
+The [emergency exit status](#immediate-exit) must remain available without
+the controller or its mutex.
 
 ## 2. Request handoff and worker 0 {#2-request-handoff-and-worker-0}
 
@@ -87,7 +99,7 @@ signal publication and `StartupFailure` publication. A captured signal wins
 the origin. A signal deferred after mask acquisition cannot replace an
 accepted startup failure. Both select rollback. Skip all later startup stages.
 
-When the main thread begins coordinating shutdown, `signalmanagerRetireWakeup()`
+After the main thread claims shutdown, `signalmanagerRetireWakeup()`
 disables writes to the self-pipe. Worker 0 destroys the reader before the
 exit observers run. A first signal during cleanup must leave those observers
 and the application finalizer free to finish. Writing to the closed pipe
@@ -177,6 +189,25 @@ A worker publishes **`Quiesced`** only after all of the following hold.
 
 See [wake setup and backend failure](./runtime/event-dispatch.mdx#wake-setup)
 for startup rollback and standalone loops.
+
+### What a tunnel can rely on {#worker-quiescence}
+
+In `ww/instance/worker.c`, `workerPerformQuiesce()` closes normal and
+message admission and calls `tunnelDispatchQuiesce()` **before** any
+`onWorkerQuiesce` hook. From that point the worker can still run cancellation,
+terminal callbacks and forced cleanup. It cannot deliver another ordinary
+Init, Est, Payload, Finish, retry or protocol notification.
+
+| What the tunnel owns | What it must do |
+| --- | --- |
+| Only managed slot wakes and progress requests | Rely on WW to revoke them. Omit a local worker-stop flag and an empty quiesce hook. Keep the work and buffers they represented available for cleanup. |
+| A raw timer, idle table, watcher or library callback | Detach the root on its owner. Follow [timer reclamation](./runtime/timers.mdx#timer-reclamation) and keep the affected state alive until settlement. |
+| Admission that can close during an admitted turn | Keep the component check at the operation it protects. For example, each [lwIP bridge](./packets/lwip.mdx#bridge-drain) can stop accepting new handoffs while another worker finishes its turn. |
+| A producer outside the event workers | Close its admission and wait for admitted users before reclaiming anything they can reach. The [GNS port](./protocols/gns.mdx#gns-port-admission-and-shutdown) has a native service thread. |
+
+The worker barrier covers only work on that worker. It cannot replace a
+protocol decision such as a peer closing one session, or prove that a
+foreign callback has returned.
 
 ## 4. Normal callback boundaries {#4-normal-callback-boundaries}
 
@@ -303,7 +334,12 @@ from global state. This lifecycle does not support live configuration removal.
 | `onDestroy` | Main thread | Reclaim the instance after callbacks, messages, lines, external threads and worker references have settled. |
 
 NodeManager runs quiesce and stop hooks on finalized chains in storage
-order. Never assume that order matches callback direction. The central
+order. It records entry to each main-thread pass before calling hooks.
+Repeating a request, wait or stop pass therefore cannot run it twice.
+Destruction uses the context supplied to Stop, or startup rollback if
+Stop never ran. Worker hooks run separately on each owner and follow the
+[worker quiescence contract](#worker-quiescence).
+Never assume storage order matches callback direction. The central
 traversal includes every private member. Use the owned-child lifecycle
 helpers for children outside that traversal and never drive a child twice.
 For example, IpManipulator installs forwarding hooks for prepare, start,
@@ -332,7 +368,22 @@ for the required layouts and signatures.
 
 ## 7. Ordered shutdown sequence {#7-ordered-shutdown-sequence}
 
-The coordinator follows this order in `globalstateRunShutdownSequence()`.
+The main thread enters `applicationShutdownCoordinate()` outside dispatch.
+If the loop stopped without a request, the coordinator reports worker
+failure. This fallback preserves any accepted result. It then calls
+`globalstateRunShutdownSequence()`.
+Under the controller mutex, `applicationShutdownBeginCoordination()`
+changes `Requested` to `ClosingAdmissions` and returns the selected context.
+This transition gives one caller responsibility for cleanup. It means
+admission closure is starting. Each worker still closes its own gates.
+
+Check the Boolean result of `globalstateRunShutdownSequence()`. A true
+result means this caller ran the sequence through the application finalizer.
+Only that caller may proceed to signal arbitration and finalization.
+The function returns false before a request or on reentry. In either
+case the caller must return without finalizing. The sequence itself
+returns without exiting the process.
+
 The worker column includes the main thread acting as worker 0. Each return
 arrow from the workers represents a barrier across all participating workers.
 
@@ -364,8 +415,11 @@ sequenceDiagram
 
 </details>
 
-The controller advances monotonically from `Running` through `Requested`.
-Only the coordinator advances through the remaining process phases.
+`applicationShutdownAdvancePhase()` advances exactly one row and can
+enter only `QuiescingWorkers` through `DestroyingWorkers`. An invalid
+transition is fatal. The [worker-0 handoff](#1-process-shutdown-controller),
+coordinator claim and [final status arbitration](#2-request-handoff-and-worker-0)
+have dedicated entry points.
 
 | Phase | Boundary |
 | --- | --- |
@@ -375,7 +429,7 @@ Only the coordinator advances through the remaining process phases.
 | `DrainingWorkers` | Each worker settles queued flow events, drains SocketManager's UDP owner table, then runs NodeManager's worker stop hooks. Wait for every `Drained` acknowledgment. |
 | `StoppingComponents` | Stop shared components after all worker drains. |
 | `DestroyingWorkers` | Settle detached messages and release each engine before destroying the saved loop and local pools. Wait for worker exit and join non-main workers. Finalize shared lwIP resources and erase the ISN secret. Run exit observers and the application finalizer. |
-| `Finalizing` | Freeze origin, scope and status. Destroy managers, nodes, master pools, shortcuts, worker synchronization, signal infrastructure and global storage. Exit with the frozen status. |
+| `Finalizing` | From `DestroyingWorkers`, freeze the exit code and take the final snapshot under the controller mutex. Destroy managers, nodes, master pools, shortcuts, worker synchronization, signal infrastructure and global storage. Exit with the frozen status. |
 
 Logging remains available during late cleanup. Exit observers can emit
 diagnostics and raise the unfrozen exit status. They own no workers, nodes,
@@ -644,7 +698,7 @@ ctest --preset linux-unit-release --output-on-failure --no-tests=error \
 
 | Changed boundary | Evidence to select |
 | --- | --- |
-| Controller and signals | `shutdown_manager`, `shutdown_signal` and signal-registration fixtures. Check coalescing, degraded and saturated wakes, first origin, final status and coordination after the worker-0 callback returns. |
+| Controller and signals | `shutdown_manager`, `shutdown_signal` and signal-registration fixtures. Check both orders of runtime commit and acceptance, coalescing, degraded and saturated wakes, first origin, a single coordinator after worker 0 returns, ordered transitions and the final status freeze. |
 | Turn admission and time | `wloop_stop_request`, `wloop_wakeup_*`, `wloop_timer_fairness` and `timer_pool`. Check zero-timeout turns, work admitted during a request, bounded replenishing drains, poll fairness, cancellation, timer reuse across profiles and deferred reclamation. |
 | Message and line settlement | `worker_context_helpers` and `line_task_scheduling`. Check direct and foreign submission, dead lines, refusal, cancellation, buffer ownership and exactly one terminal result. |
 | Worker barriers | Exercise multiworker quiescence, drain, teardown and join. Verify every component request precedes the wait pass and UDP source drain precedes tunnel worker hooks. Check that leaves never poll process phase. |
