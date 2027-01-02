@@ -60,17 +60,22 @@ in the FEC budget. Never size a send from free WW space. Each direction
 uses [`tunnelWrite()`](../part2-lines-and-callbacks.mdx#producer-and-writer-turns)
 before taking a datagram and `tunnelYieldWriter()` at its turn limit.
 Register `deliverWritable` for both `onRetryUpstream` and
-`onRetryDownstream`. The shared pump checks pressure and
-[`tunnelRetryPending()`](../part2-lines-and-callbacks.mdx#resume-operation)
-separately for each data direction. Decoded traffic can proceed
-while the wire writer waits. A timer or the other direction must
-leave a pending writer's cursor alone. Cancel both writer turns when
-changing peer. WW revokes them on retirement and worker quiescence.
-When a writer loses its consumer edge,
-cancel only that direction's retry with `tunnelCancelRetry()`, discard
-obsolete datagrams and release the corresponding input.
-For a wire writer also drop the partial parity block and its
-flush deadline. Preserve the opposite path and its receive expiry.
+`onRetryDownstream`. Each turn visits the wire queue and then the decoded
+queue, sharing the same handoff allowance. Skip a direction with a
+[pending retry](../part2-lines-and-callbacks.mdx#resume-operation).
+WW clears the retry before invoking its owner. Only a handoff repeats the
+writer loop. Waiting or releasing input ends that direction's turn, so
+decoded traffic can proceed while the wire writer waits.
+
+On `kTunnelFlowStopped`, check `lineCanStartWork(line, t)` before treating a
+[sealed edge](../part2-lines-and-callbacks.mdx#departed-reader) as the cause.
+A closing deadline can expire during the final retry on an already sealed
+edge. On Abort, return and leave both queues to cleanup. An input hold can
+remain set until the callback returns, so polling it would stall the worker.
+On a live slot with a sealed edge, discard only that direction's obsolete
+datagrams and release its input. For a wire writer also drop the partial
+parity block and its flush deadline. Preserve the opposite path and its
+receive expiry. WW revokes both retries on retirement and worker quiescence.
 See `caseBlockedParity`,
 `caseWriterHolds`, `caseWriterYield`, `caseRestartBlockedWriter`,
 `caseSealedWriter` and `caseGatedParity` in
@@ -106,7 +111,7 @@ payloads so recovered trailing zeros remain unambiguous. Zero-pad rows
 to the maximum width only for coding. Validate the packet against the
 protocol size limit independently of the local outgoing MTU.
 
-Send each original as it arrives. The first original fixes the flush
+Stage each original as it arrives. The first original fixes the flush
 deadline. At K originals or deadline, generate `ceil(A × R / K)` repair rows
 using the matrix for the actual counts. A singleton repair is identical
 to the coded original. Parity always begins at wire index K even on a
@@ -120,10 +125,16 @@ can receive unaddressed service-first data. Once it sends, accept only
 replies that echo its own ID. These fields identify FEC peers and provide
 no authentication.
 
-Changing to a new sender ID retires the previous receive history. Remember
-the last eight retired IDs so delayed packets cannot switch back immediately.
-When a client restarts on a surviving UDP line, discard old staged output
-and incomplete reverse parity before binding any replies to the new client.
+The encoder owns the local sender ID. The decoder owns the remote sender
+ID and remembers the last eight retired IDs. Check the reply field before
+calling `fecDecoderSelectSender()`. The decoder reports whether the sender
+is current, first, changed or retired. Ignore a retired sender. Keep the
+client's partial request block on the first reply. On the first request,
+the server discards any pending unaddressed replies and their partial parity.
+
+On a sender change the decoder resets its receive history. The tunnel
+cancels both writer retries and discards old staged output and incomplete
+reverse parity before binding any replies to the new client.
 Otherwise the new client can use parity to reconstruct the previous client's
 response. Skip a discarded partial block number before resuming transmission.
 An original or repair that has already left the server can remain queued
@@ -137,8 +148,9 @@ Applications that need to distinguish these replies must correlate requests
 and responses across restarts.
 
 Track seen indices in a 64-block window using unsigned sequence distances
-across wrap. Deliver each original or recovered index once, without waiting for
-earlier missing packets. A repair can be the first indication that a short
+across wrap. Mark an original or recovered index seen before attempting
+to queue it for delivery. If local admission fails, a duplicate still
+cannot retry that delivery. A repair can be the first indication that a short
 block has already received all originals. Release that block immediately.
 Expiration or eviction closes the repair opportunity but preserves the
 duplicate record. An unseen original can still pass within the window.
@@ -156,8 +168,9 @@ Each active sender retains at most one partial block. Temporary padded
 working storage scales with the total shard count and largest row. Each row
 is bounded by the protocol packet size.
 
-Enforce the per-line RAM profile limits in the node references. Track
-incomplete blocks in arrival order with a fixed deadline per block.
+Enforce the [per-line RAM profile limits](../../02-noderefs/FecClient.mdx#line-state-and-limits)
+on both peers. Track incomplete blocks in arrival order with a fixed deadline
+per block.
 Apply the retained byte limit to stored receive rows. The two output queues
 share a separate budget for logical bytes and allocation charges.
 Release those charges on delivery, discard or cleanup. Drop an
@@ -210,6 +223,8 @@ cleanup releases the line's codec state, decrements the count and clears the slo
   pressure cannot release a timed repair. `caseSealedWriter` blocks one
   direction on actual wire capacity and the other on reader pressure.
   Losing the wire must preserve the recovered reply through its final handoff.
+  The deadline variant expires the line inside the final retry, checks
+  Abort cleanup and exercises another line on the same worker.
   `caseTimerNestedInput` queues a new original during a repair handoff.
   In `caseTimerQueuedFinish`, the source closes during the first of two
   repairs. The wire is open, so it gets three originals and both repairs.
@@ -219,6 +234,8 @@ cleanup releases the line's codec state, decrements the count and clears the slo
   blocks in both directions. `caseReplyRecovery` covers original
   and recovered reply buffers. `caseOutputBudget` checks exact fit,
   refusal one byte over the limit and release of the final charge.
+  `caseDecodedRefusal` checks duplicate handling after an output drop.
+  `caseFirstPeer` checks both directions of the first exchange.
   `caseRestartReplies` checks that old parity and replies cannot reach
   the new client once they have been encoded for the previous one.
 - `tests/cases/fec_roundtrip/` checks both directions through UDP sockets.
