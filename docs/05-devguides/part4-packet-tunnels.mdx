@@ -37,23 +37,59 @@ Read this chapter for layer-3 work. Compare the contract with
 When `contains_packet_node` is set, `tunnelchainFinalize()` creates one
 persistent packet line per worker with
 `lineCreateForWorker(0, tc, i)`.
-Use `tunnelchainGetWorkerPacketLine(chain, wid)` to retrieve it.
 The chain keeps the [initial logical hold and reference](./part2-lines-and-callbacks.mdx#line-lifetime-refcount-and-alive)
 even if startup fails before Init. Several heads can share the same line.
 Init in either direction, Finish and bypass leave the chain hold intact
 and the participant count at zero.
 
-Each synchronous delivery takes a temporary hold. Two nested callbacks
-bring the count to three, then return it to one without changing the
-physical reference count. Queued work, publication and asynchronous
-handoffs still need their own references. Only `tunnelchainDestroy()`
-calls `lineReleaseUnregistered()` on the packet line, after producers and workers
-settle and only the chain hold remains. See `ww/net/chain.c` and
-`tests/unittests/net/packet_tunnel_test.c`.
+Choose the operation by what the caller knows.
 
-`tunnelchainIsWorkerPacketLine(chain, line)` compares the actual pointer
-with the chain's slot for the line's worker. A worker ID or the presence of
-a packet node in the chain cannot establish this identity.
+| Caller | Check |
+| --- | --- |
+| A lifecycle hook requires its worker line | `tunnelchainCheckedPacketLine(chain, wid, kPacketLineRequired)` requires the exact persistent line. A missing line is fatal. |
+| A lifecycle hook can also run on a stream-only chain | `tunnelchainCheckedPacketLine(chain, wid, kPacketLineOptional)` permits an empty slot only on a chain without packet nodes. |
+| A handler already has a line | `tunnelchainIsWorkerPacketLine(chain, line)` tests the actual pointer against the line's worker slot. A normal companion can share the same chain and worker. |
+| A runtime path already has a finalized chain and a valid worker index | `tunnelchainGetWorkerPacketLine(chain, wid)` reads that slot directly. The caller establishes the preconditions. |
+
+NodeManager runs [worker hooks](./part7-shutdown-and-signals.mdx#6-lifecycle-stages-and-external-node-abi)
+only on finalized chains. In `onWorkerQuiesce` and `onWorkerStop`,
+call [`workerRequireOwner(wid)`](./runtime/workers.mdx#choosing-a-worker-context-helper)
+before inspecting packet slots. An ownership mismatch is fatal in every
+build. Choose the `packet_line_requirement_t` argument at the call site.
+UserController, DomainResolver and SpeedLimit use `kPacketLineOptional`
+because they can also run on a stream-only chain. A packet-mode TesterServer
+always requires the line.
+
+The checked lookup uses the finalized chain's worker count, packet role
+and pool family. It can run during exclusive teardown after the worker
+registry is gone. Only `onDestroy` must also handle rollback before
+finalization. If the chain is missing or unfinished, skip the packet-slot
+inspection and still release any resources already acquired.
+
+If worker Stop clears the entire packet-line state, `onDestroy` can call
+`packettunnelVerifyStateDrained(t, requirement)` in `ww/net/packet_tunnel.c`.
+It skips missing or unfinished chains. Otherwise it checks each worker's
+line and requires every byte in the tunnel's own aligned slot, including
+padding, to be zero. PacketsToStream uses `kPacketLineRequired`, as do
+TesterClient and TesterServer in packet mode. Disturber uses `kPacketLineOptional`.
+
+Synchronous dispatch takes a temporary logical hold. Two nested callbacks
+bring the count to three, then return it to one. The chain protects the
+allocation throughout publication, so the sender needs no extra reference
+or survival check. A [Finish can still disable a path](#replies-produced-after-forwarding).
+The [dispatch backlog](./part2-lines-and-callbacks.mdx#busy-input-admission)
+holds a separate reference while nonempty. [Scheduled line tasks](./runtime/line-tasks.mdx#submission-precondition)
+keep their references through delivery or cancellation.
+
+Only `tunnelchainDestroy()` can release a worker packet line. After producers
+and workers settle, `destroyPacketLines()` in `ww/net/chain.c` validates
+every slot before freeing any line. This catches a second slot pointing at
+the same line while its storage is still valid. Each line must have only
+the chain's initial hold and physical reference, with no creator, participants,
+dispatch queue or pending progress. A pending notification can outlive a
+turn without taking a reference. Once all slots pass, teardown clears each
+slot and releases its line. `lineReleaseUnregistered()` rejects packet
+lines even when idle.
 
 A worker packet line can request a [protected turn, idle or delivery
 notification](./part2-lines-and-callbacks.mdx#waiting-for-feedback).
@@ -198,9 +234,10 @@ installs fatal Finish handlers for both directions. The tunnel must reserve
 zero line-state bytes and place `packet_lifecycle_anchor_t` at offset zero
 in tunnel state. Check the configuration result in the constructor, then check
 `packettunnelLifecycleAnchorBind()` after chain finalization. `packettunnelLifecycleAnchorPublish()`
-checks the exact packet line, holds a reference during publication and
-requires the line to remain alive on return. `lineDeliverPayload()` in
-`ww/net/line.h` preserves the [operation boundary](./part2-lines-and-callbacks.mdx#callback-boundary)
+checks the exact packet line and the bound publication target. The
+[chain hold](#what-a-packet-line-is) covers synchronous submission.
+`lineDeliverPayload()` in `ww/net/line.c` preserves the
+[operation boundary](./part2-lines-and-callbacks.mdx#callback-boundary)
 for independent publication. A queued return packet carries its own bytes.
 See `rawsocket_ipv4_boundary_unit`
 and `tundevice_writer_refusal_log_unit`.
@@ -412,8 +449,8 @@ Otherwise pass a pointer to the origin's `atomic_bool`. The worker
 message borrows the flag until delivery or cancellation. Keep it in
 the tunnel state, which outlives the messages. An acquire load on the
 receiving worker skips Init when the flag is false. Once admitted, the
-worker resolves its own packet line and submits Init. A dead persistent
-line on return from `lineCallWithRef()` is fatal. See `instance/prepare.c`
+worker [checks its own slot](#what-a-packet-line-is) with
+`kPacketLineRequired` and submits Init directly. See `instance/prepare.c`
 in ConnectionToPackets and WireGuardServer.
 
 See `tests/unittests/tunnels/packet_bridges/streamtopackets_ownership_test.c`
@@ -579,7 +616,7 @@ the files that own native I/O, steering and lifecycle coordination.
 1. Identify the packet line, any owned or borrowed normal lines, and the worker for each.
 2. Trace the source of `Init` and the order of reader activation.
 3. For each callback direction, classify Finish and check every payload transfer or drop.
-4. Verify that controls, reentry and teardown leave the packet line alive and release all local work.
+4. Verify that controls, reentry and worker Stop leave the packet line alive. Settle all local work before [chain teardown](#what-a-packet-line-is).
 5. Check packet geometry, padding, fragment policy, checksum intent and the consumer's worker selection.
 
 ## Testing packet tunnels {#testing-packet-tunnels}
@@ -601,6 +638,14 @@ frames, and malformed lengths, checksums, and sender roles. Exercise checksum
 adjustment with carrier address rewriting, including a received tuple that
 differs from the original. Ping6 Echo reply and duplicate handling belong to
 the Ping6 frame tests.
+
+Check synchronous publication in `tests/unittests/net/packet_tunnel_test.c`.
+In `tests/unittests/net/tunnel_bypass_test.c`, `testPacketStartupRollback()`
+covers teardown before Init after the worker registry has gone away.
+On Linux, `testPacketOwnershipGuards()` checks raw release, swapped,
+duplicate and foreign slots, the wrong role, outstanding holds and
+references, and a pending progress request. It also checks that no
+line is released before a bad slot on a later worker is detected.
 
 Cover new packet-side handlers with focused `Finish` tests.
 
