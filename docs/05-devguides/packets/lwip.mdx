@@ -185,10 +185,45 @@ before normal-line Init. Neither bridge re-enables Nagle.
 Both use the same [write admission rules](../reference/device-buffer-storage.mdx#lwip-engine-and-shared-buffer-storage)
 for the live line and any independent drain.
 
+### TCP sender selection and pacing {#tcp-sender}
+
+Each bridge selects its own TCP sender. `wwLwipBridgeReadCongestionControl()`
+validates `tcp-congestion-control` once during construction. The two
+directions can use different controllers on the same connection. The Linux
+kernel setting `misc.try-enabling-bbr` is independent of these raw stacks.
+
+Call `tcp_set_congestion_control()` on the owner engine before publishing
+the new PCB. If selection fails, release the PCB on the normal setup failure path.
+
+- [ConnectionToPackets](../../02-noderefs/ConnectionToPackets.mdx#configuration)
+  sets the active sender in `common/tcp.c` before reserving a port or connecting.
+- [PacketsToConnection](../../02-noderefs/PacketsToConnection.mdx#configuration)
+  sets the sender in `common/netif.c` before converting the PCB to a listener.
+  Each child inherits the choice on SYN. This includes the private bridge in
+  [WireGuardServer connection mode](./wireguard.mdx#binding-retirement).
+
+Both BBR models are compiled into the common stack. When the setting is
+omitted, the bridge uses `TCP_DEFAULT_CC` from `ww/lwip/lwipopts.h`, which
+selects BBRv3. An explicit `"classic"` or `"bbr"` overrides that default.
+A successful `tcp_output()` may leave data and FIN queued for a pacing
+deadline, even with no outstanding ACK. Keep the [owner wakeup](./shutdown.mdx#lwip-shutdown)
+active through [ordered close](#ordered-bridge-close). A transient interface
+refusal can schedule a retry after one millisecond without a new packet.
+
+Use the stack's millisecond clock with the worker's millisecond timer.
+Defining `LWIP_HOOK_TCP_NOW_US` disables SYNapse's millisecond burst adjustment.
+Finer timing also needs a worker that can honor `lwip_instance_next_timeout_us()`.
+
 ### Shared capacity and port ownership {#port-ownership}
 
-lwIP allocation pools remain process-wide and grow on demand under startup
-`misc.lwip-memory-budget` (default 512 MiB). Independent startup limits default to
+lwIP pools grow on demand under one process-wide `misc.lwip-memory-budget`.
+When the byte count is omitted, `core/core_settings.c` uses the resolved
+[RAM profile](../../01-getting-started/tutorial-part1.mdx#ram-profile).
+An explicit byte count takes precedence. `core/main.c` passes the result to
+`wwLwipCapacityConfigure()` before workers start. See `testLwipCapacity()` in
+`tests/unittests/core/core_configuration_test.c`.
+
+Independent startup limits default to
 655,360 TCP PCBs, 65,536 UDP PCBs, 1,024 TCP listeners, 1,048,576 TCP segments and
 262,144 PTC RX wrappers. These count protocol objects, including handshakes and
 closing states. They are not user counts or guaranteed simultaneous throughput.
@@ -337,11 +372,15 @@ for the reordering allowance. RACK multiplies the minimum RTT by this multiplier
 before dividing by four, then caps the allowance at the smoothed RTT.
 
 Ordinary recovery retries stay on the unacknowledged queue, where later SACKs and
-timeout recovery can still find them. ACK- and timer-driven retries check the
-peer's advertised window and remaining PRR send credit before each send. Credit
-is charged on successful output. Recovery can start with one retry when needed
-to elicit feedback. Later timer ticks and ACKs without new delivery do not refill
-spent credit. A closed peer window uses lwIP's ordinary zero-window handling.
+timeout recovery can still find them. ACK- and timer-driven retries respect the
+peer's advertised window. A closed peer window uses lwIP's zero-window handling.
+
+The [sender](#tcp-sender) determines how much data can go out during recovery.
+Classic TCP charges Proportional Rate Reduction (PRR) credit on successful
+output. Timer ticks and ACKs without new delivery do not refill spent credit.
+Both BBR models check bytes in flight against the congestion window and pace
+retries. `tcp_cc_sendable()` allows an initial repair even with a full
+congestion window so the sender can elicit feedback.
 
 ### Tail loss probes {#tail-loss-probes}
 
@@ -363,9 +402,10 @@ leaves the congestion decision pending unless it confirms duplicate delivery.
 Duplicate delivery can be confirmed by a matching duplicate SACK (DSACK) or by
 a duplicate ACK without SACK that repeats the window advertised in the previous
 valid ACK.
-If an ACK advances beyond the probe without that evidence, TCP reduces its
-congestion window once. Fast recovery or retransmission timeout recovery also
-retires the probe's congestion decision.
+If an ACK advances beyond the probe without that evidence, classic TCP
+reduces its congestion window once. For BBR, `tcp_cc_probe_repaired()`
+reports the loss to the selected controller. Fast recovery or retransmission
+timeout recovery also retires the probe's congestion decision.
 
 ## Packet batches and receive credit {#ack-batching}
 
@@ -530,6 +570,18 @@ write failure while attached must Abort before orderly completion.
 The worker packet line and unrelated flows keep running. See
 `caseWindowAndFin` and the real ACK and FIN cases in both
 `caseSegmentPressure` fixtures under `tests/unittests/tunnels/packet_bridges/`.
+
+CTP must keep the return route in the draining state while TCP still
+owes payload. A peer FIN ends reads. In `LAST_ACK` or `CLOSING`, pacing
+or a closed window can still hold data ahead of the queued FIN. An
+evictable tombstone could lose the ACK or window update needed to send
+the rest. After the FIN is queued, wait for peer FIN and full payload
+credit (`pcb->snd_buf == TCP_SND_BUF`) or a graceful transition to
+`TIME_WAIT`. The 16-bit `tcp_sndbuf()` cannot establish that all bytes
+were acknowledged. Leave a FIN-only ACK to lwIP, which can enter
+`TIME_WAIT` without another sent callback. The 60-second closing
+deadline still bounds this wait. See `caseClosingRoute()` in
+`connectiontopackets_schedule_rejection_test.c`.
 
 ## Worker drain and teardown {#bridge-drain}
 

@@ -143,8 +143,12 @@ See [Configuration](#configuration) for defaults and conditional requirements an
 | `port` | no | `dest_context->port` | Integer destination port in `1` .. `65535`, or the exact string `dest_context->port` to keep the incoming destination port. |
 | `mtu` | no | core `misc.mtu` | Raw IP MTU of the virtual netifs. Valid range `576` .. `9000`. TCP derives its send MSS from it; UDP fragments above it. An inherited core value outside the range is a configuration error, not something to round into range. Core `misc.mtu` is itself validated as a whole number in `68` .. `65535` before it is stored, so it can no longer wrap into a different MTU or into zero. |
 | `dns-behaviour` | no | Native lookup with `only-ipv4` | Controls local lookup and DNS transport. Enabled resolution requires `only-ipv4`, or `core-settings` when core also selects it. |
+| `tcp-congestion-control` | no | `"bbr3"` | Selects the TCP congestion controller for uploads toward the packet network. Specify the field at most once using the exact string `"classic"`, `"bbr"` (BBRv1) or `"bbr3"` (BBRv3). |
 | `tcp-connect-timeout-ms` | no | `30000` | Deadline for the active TCP open. On expiry the line is closed toward the previous node. |
 | `max-pending-bytes` | no | `262144` | Pending-data budget before connection establishment or while lwIP's send window is full. Valid range `1024` .. `67108864`. Admission adds 2–16 MiB of delivery headroom based on the RAM profile. Passing the combined bound closes that flow. |
+
+Each peer chooses its own TCP congestion controller. `tcp-congestion-control` leaves UDP unchanged
+and works independently of `misc.try-enabling-bbr`, which configures the Linux kernel.
 
 Every optional number is validated rather than defaulted on error. A wrong type, a fractional value, and an
 out-of-range value all fail configuration with the field named; only an *absent* field takes the default.
@@ -233,7 +237,7 @@ under `misc` in `core.json`, not in the node's `settings`:
 
 | Core setting | Standard default | Resource |
 | --- | ---: | --- |
-| `lwip-memory-budget` | `536870912` (512 MiB) | Pool storage and charged retained packet storage |
+| `lwip-memory-budget` | By [RAM profile](../01-getting-started/tutorial-part1.mdx#ram-profile) | Pool storage and charged retained packet storage |
 | `lwip-max-tcp-flows` | `655360` | TCP connection-state objects, including handshake and closing states |
 | `lwip-max-udp-flows` | `65536` | UDP connection-state objects |
 | `lwip-max-tcp-listeners` | `1024` | TCP listener objects |
@@ -243,9 +247,9 @@ under `misc` in `core.json`, not in the node's `settings`:
 Object limits accept whole numbers in `1..4294967295`. The byte budget accepts
 whole numbers from `1048576` to the smaller of the target's `SIZE_MAX` and
 `9223372036854775807`. Invalid values fail startup; changes require a restart.
-Custom builds can change TCP, UDP and listener defaults; explicit core settings
-win. More workers do not multiply these process-wide limits, and `ram-profile`
-does not change them.
+Custom builds can change TCP, UDP and listener defaults. Explicit core settings
+take precedence. The RAM profile sets the default byte budget and leaves the five
+object limits unchanged. All workers share these limits.
 
 Storage grows on demand within both the byte ceiling and the relevant object
 limit. The budget charges pool slabs, their headers and alignment, free objects
@@ -270,6 +274,13 @@ recovery wrappers. API pool counts and limits include both classes. CTP's fixed
 recovery partition, leaving 15 MiB/3840 for ordinary handoffs. Packet input and
 handoff first try ordinary admission, then eligible recovery packets may fall
 back to their reserved capacity. SYN, FIN and application payload remain ordinary.
+
+When opening TCP, each CTP instance reserves room for one MTU-sized
+outgoing packet, including padding, within its ordinary handoff and
+shared memory limits. This lets a full TCP send queue emit a packet
+so the peer can acknowledge it. All flows share the reservation.
+The `external_bytes` field in `stack-stats` includes the unused portion until Stop.
+If the reservation cannot fit, CTP refuses the new TCP flow.
 
 The budget is not a process RSS limit. Application pending/ACK queues, receive
 staging after pbuf ownership ends, line/node state, engine/port control tables,
@@ -407,7 +418,7 @@ using budget storage that can outlive the tunnel. Egress copies into one padded
 buffer sized to the packet with the engine owner's chain padding and charges its
 complete allocation. The queued message transfers that same buffer; after the neighbor takes ownership, that
 receiver enforces its own retention budget. The first refusal in each direction logs
-a warning, and destruction logs accumulated return/output refusal counters.
+a warning, and Stop logs accumulated return/output refusal counters.
 
 ### Destination And Protocol Selection
 
@@ -519,17 +530,19 @@ handed off to WaterWall can still reach its receiver. See the [bridge delivery r
   with no queued application bytes. The peer may still send data and ACKs.
   Return outstanding receive credit once when the closer takes ownership.
   A refused handoff aborts that flow.
-- The closer writes until the peer has every accepted byte and then requests a TX-only shutdown. Its tuple stays
-  registered as *draining* - neither active nor a tombstone - so it cannot be evicted while this node still owns the
-  PCB. A `30` second deadline covers both queued-byte delivery and a FIN that lwIP has accepted but cannot yet allocate.
-  In that latter state `tcp_shutdown()` returns success with `TF_CLOSEPEND`; the closer keeps its callbacks, registry
-  ownership, and deadline, and records peer EOF without retiring. An actual transition to `FIN_WAIT_1`, `FIN_WAIT_2`,
-  `CLOSING`, or `LAST_ACK` with `TF_CLOSEPEND` clear means the FIN was queued; this real state is reconciled before the
-  pending-FIN deadline, so a transition made by the same timer tick wins at deadline equality. `TIME_WAIT` is graceful
-  terminal reconciliation and retires the closer without aborting the PCB. A separate `60` second peer-close deadline
-  covers active closing states. Closers are also bounded by a shared `16 MiB` byte budget and a `4096` object count;
-  past any bound, the PCB is aborted exactly once rather than reporting a clean but truncated EOF or leaving an
-  untracked PCB.
+- The closer requests TX-only shutdown once lwIP accepts the remaining bytes.
+  The tuple stays *draining* until the peer sends FIN and acknowledges the
+  payload. This keeps window updates and ACKs routable even if other closes
+  fill the tombstone ring. A `30` second deadline covers both queued-byte
+  delivery to lwIP and a FIN that lwIP has accepted but cannot yet allocate.
+  In the latter case, `tcp_shutdown()` sets `TF_CLOSEPEND`. The closer keeps
+  its callbacks, registry entry and deadline, even after peer EOF. A transition
+  to `FIN_WAIT_1`, `FIN_WAIT_2`, `CLOSING` or `LAST_ACK` with `TF_CLOSEPEND`
+  clear takes precedence over expiry on the same tick. The queued FIN starts
+  a separate 60-second wait for peer FIN and payload acknowledgment.
+  `TIME_WAIT` ends the drain gracefully. Closers share a 16 MiB byte budget
+  and a limit of 4,096 objects per node. Exceeding a limit or missing a
+  deadline aborts the affected PCB once.
 - The FIN is sent with a TX-only shutdown, never `tcp_close()`. lwIP resets and frees a PCB whenever `tcp_close()` runs
   in `ESTABLISHED` or `CLOSE_WAIT` with receive credit outstanding - and this node returns credit from an owner-worker
   task, and withholds it entirely while the previous tunnel is paused, so that is the ordinary state rather than an
