@@ -1,12 +1,12 @@
 ---
 sidebar_position: 1
-title: "Buffer containers and readers"
-description: "Use a borrowed input cursor for normal lines and choose a queue or reader for independently owned storage."
+title: "Stream input and buffer containers"
+description: "Read normal streams through a borrowed cursor. Use BufferQueue or BufferStream for independently owned storage."
 ---
 
-# Buffer containers and readers
+# Stream input and buffer containers
 
-Choose a helper using [Part 3](../part3-buffers-and-padding.mdx#choosing-a-container-or-reader).
+Choose a helper using [Part 3](../part3-buffers-and-padding.mdx#choosing-a-cursor-or-container).
 The incoming representation, ownership on refusal and reason for retaining bytes
 are the key decisions. Check the [node's own limits](./protocol-buffers.mdx)
 before deciding how much input to accept.
@@ -15,10 +15,7 @@ before deciding how much input to accept.
 | --- | --- |
 | [Directional send](../part2-lines-and-callbacks.mdx#receiving-input) | WW owns the submitted buffer on every result. The receiver borrows the admitted input. |
 | [BufferQueue try-push](#bufferqueue-splice-ownership) | The caller retains the original buffer. |
-| [Staged reader try-push](#staged-buffer-reader) | The caller retains the original buffer. |
 | [BufferStream push](#bufferstream-representation-inspection-and-extraction-contracts) | Push takes ordinary input. There is no recoverable push refusal. |
-| [Splice stream push](#fixed-header-splice-stream) | The stream recycles refused input. |
-| [Frame reader admission](#fixed-header-frame-reader) | The reader consumes the input in every case. The caller must close and destroy the reader upon refusal. |
 
 ## Borrowed stream input {#stream-input}
 
@@ -50,7 +47,7 @@ updating activity or feeding new bytes once to a library. A borrowed
 buffer grants no permission to mutate, recycle or save it. A pipe-backed
 arrival still has the [resident-prefix restriction](./splice-buffers.mdx#splice-payloads-ksbufflagsplice).
 
-**Byte-only readers.** Call `streamDiscardEmpty(stream)` at the start
+**Byte-oriented decoders.** Call `streamDiscardEmpty(stream)` at the start
 of each decoding turn to retire empty arrivals everywhere in the cursor.
 This also permits WW to coalesce segments when gathering or retaining
 bytes. WW combines small tails up to 64 KiB. When retained overhead
@@ -75,7 +72,8 @@ When forwarding inspected bytes, including an opaque fallback or bytes
 after a delimiter, use `streamTakeBytes()` for full onward padding.
 `inputTake()` and `inputForward()` keep the current representation.
 
-`streamConsume()` can skip pipe bytes without copying the entire body.
+`streamConsume()` can [discard pipe bytes](./splice-buffers.mdx#discard-range)
+without copying the entire body.
 `streamTakeBytes()` transfers a suitable whole
 segment directly, or returns an exact padded range. It can assemble
 [pipe-backed output](./splice-buffers.mdx#read-into-destination) when
@@ -158,6 +156,15 @@ through [buffer replacement](../protocols/socks.mdx#datagrams).
 Pop transfers ownership back to the caller. A peek gives a borrowed view.
 To consume a queued splice body, pop first, use the splice helpers and reinsert
 any remainder so the cached totals stay correct.
+
+For an ordinary front entry, `bufferqueueConsumeFrontPrefix(queue, bytes)`
+requires `0 < bytes < length`. It advances the entry in place without
+calling out. The queue retains the same allocation, position and entry
+count. The queue and any attached budget release only the consumed logical
+bytes. Both keep the full allocation charge. Leave the front untouched
+on zero progress. Pop a whole entry, including an empty one, to take
+ownership. See [QUIC](../protocols/quic.mdx#raw-quic-carrier-and-retention)
+for synchronous writes.
 
 To pack small arrivals into an existing ordinary tail, check
 `bufferqueueBackTailroom()`. It returns zero for an empty queue or a splice
@@ -292,81 +299,6 @@ clears its payload pointer in every build configuration. It does not free the
 buffer. `contextReusePayload()` and `bufferStreamPushContextPayload()` perform
 this bookkeeping so later context destruction cannot recycle the payload again.
 
-## Staged buffer reader {#staged-buffer-reader}
-
-`buffer_reader_t` in `ww/bufio/buffer_reader.{h,c}` owns an active buffer and an
-unbound input queue for ordinary or splice bytes. It borrows the line's pool and
-caller-owned header storage. Both remain valid through destruction. Initialize
-it in its final line-state location and keep it there. The reader makes no
-callbacks and owns no line reference or reentry guard. Nodes validate protocol
-fields, choose admission limits, serialize access to the reader and apply
-the [callback lifetime rules](../part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks)
-to their line and any independently detachable association.
-For a normal Payload parser, gather through the
-[borrowed stream cursor](#stream-input) instead.
-
-### Gather metadata and extract a body {#gather-and-extract}
-
-`bufferreaderTryPush()` accepts an inclusive logical-byte limit counting cached
-header bytes as well as unread sources. Success transfers input ownership.
-Refusal changes neither input ownership nor reader state. Empty input is a valid
-queue entry, so the node retains its own empty-delivery policy.
-
-`bufferreaderGather()` consumes only the requested metadata extent, including
-private-pipe bytes, and recycles exhausted sources through the reader's pool.
-Partial progress stays cached and charged. The requested extent must fit the
-caller-provided header capacity. An already-satisfied extent, including zero,
-is a successful no-op. Following body bytes remain untouched. Gathering itself
-allocates no storage. The node chooses the next field and validates its contents.
-
-`bufferreaderTakeBody()` requires complete body availability and representable
-ordinary output geometry, including full pool large-buffer padding. It returns
-one exact body with that padding available, removing both the cached header and
-body from the logical count before returning. A suitable whole head transfers
-directly. Otherwise, any contributing splice wrapper selects splice assembly,
-even when the requested bytes lie only in its resident prefix. Pipe refusal
-falls back to complete ordinary output, preserving any partial transfer progress.
-Unrequested suffix bytes stay owned by the reader. A zero-byte request returns an empty
-ordinary buffer and consumes cached metadata without consuming source body bytes.
-
-`bufferreaderConsumeHeader()` removes only validated metadata.
-`bufferreaderTakeChunk()` requires no cached header and
-transfers the next opaque storage chunk, including an admitted empty chunk, or
-returns `NULL` when none remains. Storage boundaries need not match admissions.
-
-### Settle retained queue charge {#reader-settlement}
-
-`bufferreaderSettle()` checks the queue charge of active and queued buffers.
-Within the inclusive charge bound it leaves storage unchanged. Otherwise
-it combines unread bytes in FIFO order, reusing append room and growing assembly
-geometrically within the charge allowance. It preserves splice assembly where
-possible, with complete ordinary fallback on pipe refusal and full onward padding.
-If even ordinary fallback cannot fit, it returns false before consuming input.
-The caller closes and releases retained storage.
-Cached metadata and logical-byte accounting stay intact. The fixed header cache
-is separate from queue-capacity charge. This charge does not measure RSS or kernel
-pipe memory.
-
-For the limits of an individual protocol, see
-[Trojan](../protocols/trojan.mdx), [VLESS](../protocols/vless.mdx)
-and [VMess](../protocols/vmess.mdx). Keep wire framing distinct from
-the [WW data charge](../part2-lines-and-callbacks.mdx#busy-input-admission).
-
-### Move to replay or output {#reader-replay}
-
-`bufferreaderMoveToQueue()` transfers input into an initialized, empty, unbound
-destination. With `restore_header=true`, the inspected prefix is restored before
-the unread suffix for exact fallback replay. Otherwise metadata must already be
-consumed. Success empties the reader. Refusal leaves the destination unchanged
-and all bytes owned by the reader, although its active head may have moved into
-its queue. The caller closes and cleans up. Attach an output budget or transfer
-the transcript to a separate replay owner only after this ownership handoff.
-
-Clear releases all input while preserving the pool/cache binding. Destroy also
-zeroes the reader. The node owns wiping its header storage. All operations run
-on the pool's owner worker, and the node retains responsibility for callback
-lifetime checks and for recycling extracted buffers it has not transferred onward.
-
 ## BufferStream for ordinary bytes {#bufferstream-representation-inspection-and-extraction-contracts}
 
 `buffer_stream_t` accepts **ordinary resident buffers only**. Use its inspection,
@@ -428,7 +360,7 @@ Push takes ownership. It may append up to 4 KiB of nonempty input to a tail
 with sufficient spare space. Exact reads
 preserve checked lengths and the explicit `split_headroom_budget` budget. Deque
 insertion failure terminates during push or exact-read remainder retention.
-BufferStream and splice streams operate exclusively on bytes and owned buffers.
+BufferStream operates exclusively on ordinary bytes and owned buffers.
 Fragment assembly belongs to the device reader session. No claim, callback, sidecar token,
 or hidden padding metadata follows a packet through buffer transforms.
 
@@ -442,170 +374,13 @@ can still yield an empty result. The chunk is neither an original Push boundary
 nor a protocol frame. `split_headroom_budget` is an exact byte allowance that
 split exact-read allocations may consume, not a boolean or current headroom.
 
-## Fixed-header splice stream {#fixed-header-splice-stream}
+## Protocol examples {#protocol-examples}
 
-`splice_stream_t` in `ww/bufio/splice_stream.{h,c}` owns a FIFO, an explicit active
-head, an immutable header size and a trailing resident header cache. It borrows
-its owner-worker pool. Construction checks object
-allocation arithmetic. Use it for independently owned byte storage.
-[Mux parent input](../protocols/mux.mdx#mux-parent-streams-and-decoded-child-queues)
-is delivered through the WW cursor.
-
-### Admit and inspect input {#splice-stream-admission}
-
-`splicestreamPush()` takes ownership on every result. It checks accounting and
-reserves FIFO metadata before consuming any new header bytes. Representability
-refusal recycles the submitted input while preserving existing bytes and costs.
-Heap exhaustion is fatal. Empty inputs recycle immediately.
-Ordinary bytes, real resident splice prefixes and private pipe bodies maintain
-FIFO order. Push physically removes only missing header bytes from sources and
-recycles exhausted sources. The header cache owns only bytes.
-
-`splicestreamCanAdmit()` conservatively checks current logical bytes (including
-the cached header) plus incoming length and source queue charge against explicit
-limits. Equality is accepted. Zero is a literal bound. Empty input adds no charge.
-It borrows both inputs, performs no mutation or reservation, and does not guarantee
-that a later Push succeeds. `splicestreamSettleCharge()` attempts beneficial
-compaction at most once when over its charge limit, then reports whether the
-result fits. It may allocate, materialize pipe bytes and recycle sources even when
-returning false, but preserves header/payload order and makes no callbacks.
-Both helpers require the stream's owner worker. Never use these
-checks to reject an entire admitted batch of ready frames before
-processing the bytes that can already advance.
-
-`splicestreamPeekHeader()` returns a borrowed cache pointer only when complete.
-The pointer expires on mutation. Repeated peeks perform no I/O or allocation.
-`splicestreamLength()` includes cached header bytes. `splicestreamBodyBytes()`
-returns zero until the header is complete, then counts all following bytes.
-Neither peeking nor waiting for a body refills a second header.
-
-### Extract frames or chunks {#splice-stream-extraction}
-
-`splicestreamMoveFrame(stream, destination, N)` consumes the current cached header
-**and exactly N body bytes**. Header readiness and complete body availability are
-caller preconditions, together with an empty destination. Debug asserts these
-without repeating the decoder's availability checks in Release. The supplied
-destination becomes stream-owned during extraction. Use the returned pointer
-because fallback can recycle or replace the supplied allocation.
-A NULL destination selects ordinary output, including after failed pipe checkout.
-The result preserves full onward pool padding. Resident-only ranges remain
-ordinary, including real prefixes of splice wrappers. Representation selection
-examines only the requested body bytes, in the active head and queued buffers.
-Later pipe bytes do not make an earlier resident-only body use a pipe.
-`splicestreamMoveFrameToOrdinary()` has the same caller preconditions
-and retains fatal checks for ordinary destination type and sufficient storage
-before consuming. It never grows or replaces the destination.
-After the body completes, the stream clears its cache and gathers only the next
-header. N=0 consumes one zero-body frame. With header size zero, extraction is an
-exact body move with no header discard or look-ahead.
-
-`splicestreamMoveFrameChunk(stream, destination, N, finish_frame)` moves exactly
-N available body bytes using the same ownership, representation and padding
-rules. The caller tracks the declared remaining body length. With `finish_frame`
-false, the complete header stays cached and no next header is gathered. Only the
-final body chunk may set it true. `splicestreamDiscardFrameChunk()` follows the
-same header-completion rule without producing a buffer. A zero-byte final discard
-consumes an empty frame without allocating a payload. Stream length continues to
-include the cached header until completion. Body bytes already consumed do not
-remain in its logical length. Source capacity and charge follow the ordinary and
-splice [queue-charge rules](./buffer-budgets.mdx#payload-length-versus-retained-allocation-charge).
-
-`splicestreamDiscardFrame()` consumes the cached header and exactly the requested
-body bytes without producing a payload buffer. Its complete-header/body preconditions
-match frame extraction. Resident bytes are skipped. Linux private-pipe bodies drain
-to a lazily opened, close-on-exec `/dev/null` descriptor owned by the stream. Short
-transfers and EINTR preserve progress. Unavailable sink/unsupported splice falls back
-to bounded 4 KiB scratch reads. Missing claimed pipe contents remain fatal. The next
-header refills only after the selected body is consumed. Destruction closes the sink
-and releases every retained input through the owner-worker pool.
-
-### Preserve order on partial transfer {#splice-stream-fallback}
-
-Pipe-backed extraction can split one source pipe or combine several independently
-owned sources into a new private pipe. Whole suitable wrappers transfer directly.
-Ordinary ranges and real prefixes copy/write in order. Pipe bodies use nonblocking
-pipe-to-pipe `splice()`. Positive short progress accumulates and EINTR retries.
-Only successful transfers advance lengths. Body consumption never moves the cursor
-into metadata at `head + initial_headroom`. No descriptors have two owning wrappers.
-
-The nominal capacity from `F_GETPIPE_SZ` cannot prove slot availability.
-On creation or growth failure, unsupported destinations or destination
-pressure, fall back to ordinary storage. Allocate the
-final best-fit result first, drain only the actual assembled destination bytes,
-then append the still-unmoved source range. Return exactly N ordered bytes once,
-leaving unrequested suffixes intact. Missing claimed source bytes or invalid owned
-descriptors remain fatal invariants. Exact transfer primitives live in
-`splice_buffer`, independently of Mux and the event loop.
-
-## Fixed-header frame reader {#fixed-header-frame-reader}
-
-`splice_frame_reader_t` in `ww/bufio/splice_frame_reader.{h,c}` owns a
-`splice_stream_t`, the active-drain guard, incremental-frame progress, nested
-logical-byte and retained-charge limits, empty-input disposal and output-buffer
-selection. It runs on the borrowed pool's owner worker and makes no callbacks
-or line-reference changes. Its `nested_byte_limit` and `retained_charge_limit`
-fields are immutable limits, not usage counters. Incoming buffer length uses
-`size_t` for admission accounting. Declared frame progress remains bounded
-`uint32_t`, independently of aggregate byte and charge totals.
-Initialize it in stable storage with a nonzero fixed header size, limits and
-the selected splice-output capability. The pool must outlive reader destruction.
-
-### Nested admission and refusal {#nested-admission}
-
-`spliceframereaderAdmit()` takes ownership of input on every result. Empty input is recycled
-without starting another drain. While a drain is active, admission first checks
-the stream's existing logical bytes, including cached header bytes, plus incoming
-length against the nested-byte limit. Equality is allowed. A byte-limit refusal
-recycles only the new input, preserving the existing stream. Otherwise Push
-appends input behind older bytes, then charge settlement attempts at most one
-beneficial compaction if retained charge exceeds its limit. This permits a small
-frame in an oversized backing buffer to fit after coalescing or compaction.
-For a direct reader user, `kSpliceFrameQueued` leaves that input for the
-existing drain.
-
-On a normal line, [directional dispatch](../part2-lines-and-callbacks.mdx#directional-dispatch)
-already orders submissions behind the active normal slot. Use the
-[receiving cursor](#stream-input) for those bytes. The independent
-reader's nested limits do not apply to a normal inline batch.
-
-### Deliver complete frames or a stream {#frame-delivery}
-
-The node still decodes and validates headers, chooses whether to deliver or
-discard each body or chunk, emits callbacks and closes the line. A borrowed
-header pointer expires on any reader mutation. Decode required fields before
-taking or discarding the frame. Frame extraction returns the sole owned body
-buffer with full onward padding. It requests splice output only for a nonempty
-body when enabled. The underlying stream still returns resident-only ranges as
-ordinary buffers and falls back to ordinary output on pipe pressure. Discard
-consumes the complete header and body without producing a payload buffer.
-
-Complete-frame operations require no active incremental frame. For byte-stream framing,
-call `spliceframereaderBeginFrame()` after validating a complete header and its
-declared body length. It records that length without consuming the header or
-requiring the whole body to be present. `spliceframereaderFrameActive()`,
-`spliceframereaderFrameRemaining()` and `spliceframereaderFrameAvailable()` expose
-progress. Available bytes are capped at this frame's remainder, excluding any
-following frame. `spliceframereaderTakeChunk()` and
-`spliceframereaderDiscardChunk()` consume a caller-selected available range and
-publish the new remainder before returning. The header remains cached until the
-last chunk. Consuming that chunk completes the frame and permits the next header
-to be gathered. Complete a zero-length frame explicitly with a zero-byte chunk.
-An active frame may span multiple drains. Do not start another frame or use
-complete-frame extraction while it remains active.
-
-Use `spliceframereaderEndDrain()` on normal completion to settle the
-charge and clear the guard. On refusal clean up the reader. It already
-owns the input. Destruction releases retained storage and clears the
-attached marker. Any independent line operation also needs
-[admission and lifetime protection](../part2-lines-and-callbacks.mdx#protecting-a-line-across-re-entrant-callbacks).
-
-For an ordinary Payload handler, see the
+For a stream Payload handler, see the
 [split-frame walkthrough](../part3-buffers-and-padding.mdx#decoding-across-payload-deliveries).
 [KeepAlive](../protocols/keepalive.mdx#framing) and [BGP](#bgp-framing)
 keep their remaining body length in the protocol, allowing WW to
 release each consumed segment before the complete frame has arrived.
-
-## Protocol examples {#protocol-examples}
 
 ### BGP framing and ordering {#bgp-framing}
 
@@ -686,7 +461,7 @@ For the lower-level helpers start in `tests/unittests/bufio/`.
 - `waterwall.bufio_contract_unit` and `waterwall.bufio_contract_no_splice_unit`
   cover ordinary geometry, views and copies, with and without platform splice support.
 - `waterwall.bufio_queue_failure_unit` exercises queue failure paths.
-- For reader changes, check the owning fixture's cases in `buffer_reader_cases.h`,
-  `buffer_reader_storage_cases.h`, `splice_stream_cases.h` and
-  `splice_frame_reader_cases.h`. Select affected node tests for callback
+- `splice_range_cases.h` exercises [splice range transfers](./splice-buffers.mdx#range-transfers)
+  with partial progress, slot exhaustion and discard with and without
+  inventory. Select affected node tests for callback
   ordering and line lifetime.
